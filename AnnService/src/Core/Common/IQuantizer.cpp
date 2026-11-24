@@ -34,7 +34,7 @@ std::shared_ptr<IQuantizer> IQuantizer::LoadIQuantizer(std::shared_ptr<Helper::D
         {
 #define DefineVectorValueType(Name, Type)                                                                              \
     case VectorValueType::Name:                                                                                        \
-        ret.reset(new PQQuantizer<Type>());                                                                            \
+        ret = std::allocate_shared<PQQuantizer<Type>>(ResidentAllocator<PQQuantizer<Type>>());                         \
         break;
 
 #include "inc/Core/DefinitionList.h"
@@ -52,7 +52,7 @@ std::shared_ptr<IQuantizer> IQuantizer::LoadIQuantizer(std::shared_ptr<Helper::D
         {
 #define DefineVectorValueType(Name, Type)                                                                              \
     case VectorValueType::Name:                                                                                        \
-        ret.reset(new OPQQuantizer<Type>());                                                                           \
+        ret = std::allocate_shared<OPQQuantizer<Type>>(ResidentAllocator<OPQQuantizer<Type>>());                       \
         break;
 
 #include "inc/Core/DefinitionList.h"
@@ -68,7 +68,7 @@ std::shared_ptr<IQuantizer> IQuantizer::LoadIQuantizer(std::shared_ptr<Helper::D
         if (reconstructType != VectorValueType::Float) {
             return ret;
         }
-        ret = std::make_shared<RaBitQQuantizer>();
+        ret = std::allocate_shared<RaBitQQuantizer>(ResidentAllocator<RaBitQQuantizer>());
         if (ret->LoadQuantizer(p_in) != ErrorCode::Success) {
             ret.reset();
         }
@@ -103,7 +103,7 @@ std::shared_ptr<IQuantizer> IQuantizer::LoadIQuantizer(SPTAG::ByteArray bytes)
         {
 #define DefineVectorValueType(Name, Type)                                                                              \
     case VectorValueType::Name:                                                                                        \
-        ret.reset(new PQQuantizer<Type>());                                                                            \
+        ret = std::allocate_shared<PQQuantizer<Type>>(ResidentAllocator<PQQuantizer<Type>>());                         \
         break;
 
 #include "inc/Core/DefinitionList.h"
@@ -120,7 +120,7 @@ std::shared_ptr<IQuantizer> IQuantizer::LoadIQuantizer(SPTAG::ByteArray bytes)
         {
 #define DefineVectorValueType(Name, Type)                                                                              \
     case VectorValueType::Name:                                                                                        \
-        ret.reset(new OPQQuantizer<Type>());                                                                           \
+        ret = std::allocate_shared<OPQQuantizer<Type>>(ResidentAllocator<OPQQuantizer<Type>>());                       \
         break;
 
 #include "inc/Core/DefinitionList.h"
@@ -137,7 +137,7 @@ std::shared_ptr<IQuantizer> IQuantizer::LoadIQuantizer(SPTAG::ByteArray bytes)
         if (reconstructType != VectorValueType::Float) {
             return ret;
         }
-        ret = std::make_shared<RaBitQQuantizer>();
+        ret = std::allocate_shared<RaBitQQuantizer>(ResidentAllocator<RaBitQQuantizer>());
         if (ret->LoadQuantizer(raw_bytes) != ErrorCode::Success || bytes.Length() < ret->BufferSize())
             ret.reset();
         return ret;
