@@ -20,6 +20,7 @@
 #include "inc/Quantizer/Training.h"
 #include "inc/Test.h"
 #include "inc/TestDataGenerator.h"
+#include "inc/SPFreshWorkerSearch.h"
 
 #include <algorithm>
 #include <atomic>
@@ -581,15 +582,6 @@ float Search(std::shared_ptr<VectorIndex> &vecIndex, std::shared_ptr<VectorSet> 
     return TestUtils::TestDataGenerator<T>::EvaluateRecall(results, truth, k, k, batch, totalbatches);
 }
 
-template <typename T>
-double ExecutePartitionedSearch(VectorIndex* index,
-                                std::shared_ptr<VectorSet>& queryset,
-                                int myStart, int myCount,
-                                int searchK, int numThreads,
-                                std::vector<QueryResult>& results,
-                                std::vector<float>* latenciesOut,
-                                std::vector<SPANN::SearchStats>* statsOut);
-
 template <typename ValueType>
 void InsertVectors(SPANN::Index<ValueType> *p_index, int insertThreads, int step,
                    std::shared_ptr<VectorSet> addset, std::shared_ptr<MetadataSet> &metaset, int searchThreads = 0, std::shared_ptr<VectorSet> queryset = nullptr, int numQueries = 0, int k = 5, std::ostream* benchmarkData = nullptr, int start = 0,
@@ -682,11 +674,11 @@ void InsertVectors(SPANN::Index<ValueType> *p_index, int insertThreads, int step
 
     std::vector<float> latencies;
     std::vector<QueryResult> results;
-    double searchWallSeconds = 0.0;
+    PartitionSearchOutcome searchOutcome{ErrorCode::Success, 0.0};
     std::thread searchThread;
     if (withSearch) {
         searchThread = std::thread([&]() {
-            searchWallSeconds = ExecutePartitionedSearch<ValueType>(
+            searchOutcome = ExecutePartitionedSearch<ValueType>(
                 p_index, queryset, /*myStart=*/0, numQueries, k, searchThreads,
                 results, &latencies, /*statsOut=*/nullptr);
         });
@@ -698,6 +690,9 @@ void InsertVectors(SPANN::Index<ValueType> *p_index, int insertThreads, int step
     }
     if (withSearch) {
         searchThread.join();
+        if (searchOutcome.status != ErrorCode::Success)
+            throw std::runtime_error("Benchmark search failed: " +
+                                     std::to_string(static_cast<int>(searchOutcome.status)));
 
         // Calculate statistics
         float mean = 0, minLat = (std::numeric_limits<float>::max)(), maxLat = 0;
@@ -714,7 +709,7 @@ void InsertVectors(SPANN::Index<ValueType> *p_index, int insertThreads, int step
         float p90 = latencies[static_cast<size_t>(numQueries * 0.90)];
         float p95 = latencies[static_cast<size_t>(numQueries * 0.95)];
         float p99 = latencies[static_cast<size_t>(numQueries * 0.99)];
-        float qps = numQueries / std::max(static_cast<float>(searchWallSeconds), 1e-6f);
+        float qps = numQueries / std::max(static_cast<float>(searchOutcome.seconds), 1e-6f);
 
         *benchmarkData << "        \"numQueries\": " << numQueries << ",\n";
         *benchmarkData << "        \"meanLatency\": " << mean << ",\n";
@@ -820,9 +815,13 @@ void BenchmarkQueryPerformance(std::shared_ptr<VectorIndex> &index, std::shared_
     std::vector<QueryResult> results;
     std::vector<float> latencies;
     std::vector<SPANN::SearchStats> searchStats;
-    double localWallTime = ExecutePartitionedSearch<T>(
+    const auto localOutcome = ExecutePartitionedSearch<T>(
         index.get(), queryset, myStart, myCount, searchK, numThreads,
         results, &latencies, &searchStats);
+    const double localWallTime = localOutcome.seconds;
+    if (localOutcome.status != ErrorCode::Success)
+        throw std::runtime_error("Local search partition failed: " +
+                                 std::to_string(static_cast<int>(localOutcome.status)));
     float batchLatency = static_cast<float>(localWallTime);
     auto* spannIndex = dynamic_cast<SPANN::Index<T>*>(index.get());
 
@@ -834,6 +833,8 @@ void BenchmarkQueryPerformance(std::shared_ptr<VectorIndex> &index, std::shared_
         }
         // Collect worker timings via TCP; QPS is governed by the slowest node.
         auto workerTimes = dispatcher->WaitForAllResults(dispatchId, 300);
+        if (workerTimes.size() != static_cast<size_t>(nodeCount - 1))
+            throw std::runtime_error("Search round missing successful worker results");
         for (double wt : workerTimes) {
             batchLatency = std::max(batchLatency, static_cast<float>(wt));
         }
@@ -992,61 +993,6 @@ void BenchmarkQueryPerformance(std::shared_ptr<VectorIndex> &index, std::shared_
     benchmarkData << prefix << "        \"numQueries\": " << numQueries << "\n";
     benchmarkData << prefix << "      }\n";
     benchmarkData << prefix << "    }";
-}
-
-// Run [myStart, myStart+myCount) queries against `index` using `numThreads` workers.
-// Returns wall time in seconds. Fills `results` and (when non-null) per-query
-// `latenciesOut` (ms) and `statsOut` (SPANN SearchStats). When `statsOut` is
-// non-null and the index is a SPANN index, the stats overload of SearchIndex
-// is used; otherwise the plain SearchIndex path runs.
-template <typename T>
-double ExecutePartitionedSearch(VectorIndex* index,
-                                std::shared_ptr<VectorSet>& queryset,
-                                int myStart, int myCount,
-                                int searchK, int numThreads,
-                                std::vector<QueryResult>& results,
-                                std::vector<float>* latenciesOut,
-                                std::vector<SPANN::SearchStats>* statsOut)
-{
-    auto* spannIndex = dynamic_cast<SPANN::Index<T>*>(index);
-    bool useStats = (statsOut != nullptr && spannIndex != nullptr);
-
-    results.resize(myCount);
-    for (int i = 0; i < myCount; i++) {
-        results[i] = QueryResult((const T*)queryset->GetVector(myStart + i), searchK, false);
-    }
-    if (useStats) statsOut->assign(myCount, SPANN::SearchStats());
-    if (latenciesOut) latenciesOut->assign(myCount, 0.0f);
-
-    std::atomic_size_t queriesSent(0);
-    int nThreads = std::min(numThreads, std::max(myCount, 1));
-    std::vector<std::thread> threads;
-    threads.reserve(nThreads);
-
-    auto t0 = std::chrono::high_resolution_clock::now();
-    for (int i = 0; i < nThreads; i++) {
-        threads.emplace_back([&]() {
-            size_t qid;
-            while ((qid = queriesSent.fetch_add(1)) < static_cast<size_t>(myCount)) {
-                auto t1 = std::chrono::high_resolution_clock::now();
-                if (useStats) {
-                    spannIndex->SearchIndex(results[qid], &(*statsOut)[qid]);
-                } else if (spannIndex != nullptr) {
-                    spannIndex->SearchIndex(results[qid]);
-                } else {
-                    index->SearchIndex(results[qid]);
-                }
-                auto t2 = std::chrono::high_resolution_clock::now();
-                if (latenciesOut) {
-                    (*latenciesOut)[qid] =
-                        std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count() / 1000.0f;
-                }
-            }
-        });
-    }
-    for (auto& t : threads) t.join();
-    auto t3 = std::chrono::high_resolution_clock::now();
-    return std::chrono::duration_cast<std::chrono::microseconds>(t3 - t0).count() / 1000000.0;
 }
 
 ErrorCode QuantizeVectors(const std::shared_ptr<COMMON::IQuantizer>& quantizer,
@@ -2977,40 +2923,12 @@ void RunWorker(const std::string& indexPath, int dimension, int baseVectorCount,
         }
 
         if (cmd.m_type == SPANN::DispatchCommand::Type::Search) {
-            int myStart = (int)((long long)nodeIndex * numQueries / numNodes);
-            int myEnd = (int)((long long)(nodeIndex + 1) * numQueries / numNodes);
-            int myCount = myEnd - myStart;
-
-            SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Worker %d: Search round %u - %d queries [%d, %d)\n",
-                         nodeIndex, cmd.m_round, myCount, myStart, myEnd);
-
-            std::vector<QueryResult> results;
-            double wallTime = ExecutePartitionedSearch<T>(
-                index.get(), queryset, myStart, myCount, searchK,
-                std::min(numSearchThreads, myCount),
-                results, /*latenciesOut=*/nullptr, /*statsOut=*/nullptr);
-
-            // Cross-validation dump: this worker's contiguous query slice.
-            // Overwritten each round, so the file reflects the final index
-            // state (last search round before Stop), aligned with the driver.
-            if (!searchResultPath.empty()) {
-                DumpSearchResultFile(searchResultPath + ".node" + std::to_string(nodeIndex),
-                                     results, myCount, topK, searchK);
-            }
-
-            // Drain merge hints accumulated during this search round.
-            // Search-side AsyncMergeInSearch on remote-owned heads enqueues
-            // notifications via QueueRemoteMerge; auto-flush only fires when
-            // a per-target bucket reaches kMergeAutoFlushThreshold, so the
-            // tail of every round (and any sparse rounds) needs an explicit
-            // drain to guarantee no hint is dropped.
-            router->FlushRemoteMerges();
-
-            SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Worker %d: Search round %u done - %.1fms\n",
-                         nodeIndex, cmd.m_round, wallTime * 1000);
-            result.m_status = SPANN::DispatchResult::Status::Success;
-            result.m_wallTime = wallTime;
-            return result;
+            return ExecuteWorkerSearch<T>(cmd, nodeIndex, numNodes, numQueries, searchK, numSearchThreads,
+                index.get(), queryset, router, [&](const std::vector<QueryResult>& rows, int count) {
+                    if (!searchResultPath.empty())
+                        DumpSearchResultFile(searchResultPath + ".node" + std::to_string(nodeIndex),
+                                             rows, count, topK, searchK);
+                });
         }
 
         if (cmd.m_type == SPANN::DispatchCommand::Type::Insert) {

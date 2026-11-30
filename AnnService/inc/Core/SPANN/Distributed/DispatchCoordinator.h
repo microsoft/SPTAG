@@ -4,6 +4,9 @@
 #pragma once
 
 #include "inc/Core/SPANN/Distributed/DistributedProtocol.h"
+#ifdef SPTAG_FAILURE_TESTS
+#include "inc/FailureTestAPI.h"
+#endif
 #include "inc/Socket/Client.h"
 #include "inc/Socket/Packet.h"
 #include "inc/Socket/SimpleSerialization.h"
@@ -110,6 +113,9 @@ namespace SPTAG::SPANN {
                 type != DispatchCommand::Type::Heartbeat &&
                 remoteWorkers > 0) {
                 auto state = std::make_shared<PendingDispatch>();
+#ifdef SPTAG_FAILURE_TESTS
+                state->isSearch = type == DispatchCommand::Type::Search;
+#endif
                 state->remaining.store(remoteWorkers);
                 for (int i = 0; i < numNodes; i++) {
                     if (!shouldSkip(i)) state->pendingNodes.insert(i);
@@ -188,6 +194,10 @@ namespace SPTAG::SPANN {
             }
 
             if (status == std::future_status::timeout) {
+#ifdef SPTAG_FAILURE_TESTS
+                if (state->isSearch) FailureTest::Hit("search.dispatch.timeout", dispatchId);
+
+#endif
                 std::string nodeList;
                 {
                     std::lock_guard<std::mutex> lock(state->mutex);
@@ -215,7 +225,7 @@ namespace SPTAG::SPANN {
         // ---- Worker side ----
 
         /// Send a dispatch result back to the driver (worker side).
-        void SendDispatchResult(const DispatchResult& result) {
+        void SendDispatchResult(const DispatchResult& result, DispatchCommand::Type type) {
             int driverNode = 0;
             if (driverNode == m_network->GetLocalNodeIndex()) return;
 
@@ -236,7 +246,10 @@ namespace SPTAG::SPANN {
             pkt.AllocateBuffer(bodySize);
             result.Write(pkt.Body());
             pkt.Header().WriteBuffer(pkt.HeaderBuffer());
-
+#ifdef SPTAG_FAILURE_TESTS
+            if (type == DispatchCommand::Type::Search &&
+                FailureTest::Hit("search.dispatch.before-send-result", result.m_dispatchId)) return;
+#endif
             m_network->SendPacket(connID, std::move(pkt), nullptr);
         }
 
@@ -283,7 +296,7 @@ namespace SPTAG::SPANN {
 
                 if (cmd.m_type != DispatchCommand::Type::Stop &&
                     cmd.m_type != DispatchCommand::Type::Heartbeat) {
-                    self->SendDispatchResult(result);
+                    self->SendDispatchResult(result, cmd.m_type);
                 }
 
                 {
@@ -324,6 +337,16 @@ namespace SPTAG::SPANN {
                 state = it->second;
             }
 
+#ifdef SPTAG_FAILURE_TESTS
+            // The real packet has traversed the socket and decoded successfully.
+            // Dropping here must not complete the pending dispatch or its promise.
+            if (state->isSearch) {
+                const auto point = "search.dispatch.received." +
+                    std::to_string(static_cast<int>(result.m_status)) + "." +
+                    std::to_string(result.m_errorCode);
+                FailureTest::Hit(point.c_str(), result.m_dispatchId);
+            }
+#endif
             if (result.m_status != DispatchResult::Status::Success) {
                 state->errors++;
                 SPTAGLIB_LOG(Helper::LogLevel::LL_Error,
@@ -334,7 +357,8 @@ namespace SPTAG::SPANN {
 
             {
                 std::lock_guard<std::mutex> lock(state->mutex);
-                state->wallTimes.push_back(result.m_wallTime);
+                if (result.m_status == DispatchResult::Status::Success)
+                    state->wallTimes.push_back(result.m_wallTime);
                 if (result.m_nodeIndex >= 0)
                     state->pendingNodes.erase(result.m_nodeIndex);
             }
@@ -346,6 +370,9 @@ namespace SPTAG::SPANN {
 
     private:
         struct PendingDispatch {
+#ifdef SPTAG_FAILURE_TESTS
+            bool isSearch = false;
+#endif
             std::atomic<int> remaining{0};
             std::atomic<int> errors{0};
             std::promise<void> done;

@@ -72,7 +72,7 @@ namespace SPTAG
                 centers = (T*)ALIGN_ALLOC(sizeof(T) * _K * _D);
                 newTCenters = (T*)ALIGN_ALLOC(sizeof(T) * _K * _D);
                 newCenters = (float*)ALIGN_ALLOC(sizeof(float) * _TH * _K * _RD);
-                counts = new SizeType[_K];
+                counts = new SizeType[_K]();
                 newCounts = new SizeType[_TH * _K];
                 label = new int[datasize];
                 clusterIdx = new SizeType[_TH * _K];
@@ -145,6 +145,10 @@ namespace SPTAG
                 }
             }
 
+            if (maxcluster < 0 || size <= 0) {
+                lambda = 0;
+                return;
+            }
             float avgDist = args.newWeightedCounts[maxcluster] / args.newCounts[maxcluster];
             //lambda = avgDist / 10 / args.counts[maxcluster];
             //lambda = (args.clusterDist[maxcluster] - avgDist) / args.newCounts[maxcluster];
@@ -365,6 +369,7 @@ namespace SPTAG
                     SizeType randid = COMMON::Utils::rand(last, first);
                     std::memcpy(args.centers + k*args._D, data[indices[randid]], sizeof(T)*args._D);
                 }
+                args.ClearCenters();
                 args.ClearCounts();
                 args.ClearDists(-MaxDist);
                 currDist = KmeansAssign<T, R>(data, indices, first, batchEnd, args, true, 0);

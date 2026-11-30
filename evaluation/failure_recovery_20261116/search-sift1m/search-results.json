@@ -1,0 +1,68 @@
+{
+  "run_id": "sptag-fr-fce924142bc2",
+  "image_id": "sha256:e18259e5d9551ce4227ce1f63bb4dfa0cc93f6e64175c1c0fc5275cb333379cc",
+  "status": "VIOLATION",
+  "raw_evidence": "GCRSANDBOX121:/data/zhangt/search-sift1m-Lc5vC6pR/run-001",
+  "results": [
+    {
+      "case": "control",
+      "status": "PASS",
+      "failed_checks": []
+    },
+    {
+      "case": "search_s1_store_error",
+      "status": "PASS",
+      "failed_checks": []
+    },
+    {
+      "case": "search_s1_store_reply_lost",
+      "status": "PASS",
+      "failed_checks": []
+    },
+    {
+      "case": "search_s1_store_disconnect",
+      "status": "PASS",
+      "failed_checks": []
+    },
+    {
+      "case": "search_s1_store_deadline",
+      "status": "PASS",
+      "failed_checks": []
+    },
+    {
+      "case": "search_s2_resource_rejection",
+      "status": "PASS",
+      "failed_checks": []
+    },
+    {
+      "case": "search_s2_node_crash",
+      "status": "VIOLATION",
+      "failed_checks": [
+        "dead_node_not_still_acknowledged_member"
+      ],
+      "interpretation": "Search timed out after two healthy workers replied. The membership check expected a smaller ring or all_acked=false by the deadline; the dispatcher still reported three members, all of which had acknowledged the current ring version. That ACK records prior ring delivery, not current worker health. The retry used a new dispatcher, so this run does not establish a membership sync failure or show where the original dispatcher would send the next query.",
+      "at_deadline": {
+        "timed_out": true,
+        "all_acked": true,
+        "ring_nodes": 3,
+        "received_node_status_error": [
+          [
+            3,
+            0,
+            0
+          ],
+          [
+            2,
+            0,
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "case": "search_s3_dispatch_result_lost",
+      "status": "PASS",
+      "failed_checks": []
+    }
+  ]
+}

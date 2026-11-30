@@ -52,8 +52,6 @@
 
 #ifdef ROCKSDB
 #include "ExtraRocksDBController.h"
-// enable rocksdb io_uring
-extern "C" bool RocksDbIOUringEnable() { return true; }
 #endif
 
 #ifdef TIKV
@@ -297,6 +295,14 @@ namespace SPTAG::SPANN {
         // Expose the underlying KV handle so a standalone WorkerNode can be wired to the
         // same DB this searcher already opened, instead of opening a second one.
         std::shared_ptr<Helper::KeyValueIO> GetDB() const { return db; }
+#ifdef SPTAG_FAILURE_TESTS
+        // Fixture must be idle. This decorates posting IO only; version/WAL
+        // handles already captured during initialization are not replaced.
+        void SetPostingIOForTest(std::shared_ptr<Helper::KeyValueIO> io) {
+            if (!io) throw std::invalid_argument("test posting IO cannot be null");
+            db = std::move(io);
+        }
+#endif
 
     private:
         std::shared_ptr<Helper::KeyValueIO> db;

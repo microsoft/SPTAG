@@ -15,6 +15,9 @@ file(GLOB SOCKET_HDR_FILES ${AnnService}/inc/Socket/*.h)
 file(GLOB SOCKET_SRC_FILES ${AnnService}/src/Socket/*.cpp)
 list(APPEND HDR_FILES ${SOCKET_HDR_FILES})
 list(APPEND SRC_FILES ${SOCKET_SRC_FILES})
+if (SPTAG_FAILURE_TESTS)
+    list(APPEND SRC_FILES ${PROJECT_SOURCE_DIR}/Test/src/FailureTestAPI.cpp)
+endif()
 
 list(REMOVE_ITEM HDR_FILES
     ${AnnService}/inc/Core/Common/DistanceUtils.h

@@ -7,6 +7,9 @@
 #include "inc/Helper/KeyValueIO.h"
 #include "inc/Helper/StringConvert.h"
 #include "inc/Core/SPANN/Options.h"
+#ifdef SPTAG_FAILURE_TESTS
+#include "inc/FailureTestAPI.h"
+#endif
 
 #include <grpcpp/grpcpp.h>
 #include "kvproto/tikvpb.grpc.pb.h"
@@ -310,6 +313,9 @@ namespace SPTAG::SPANN
         // successful. The caller handles sync fallback for failed groups after
         // AsyncBatch::Wait().
         struct AsyncBatchGetTag : AsyncTagBase {
+#ifdef SPTAG_FAILURE_TESTS
+            bool postingRead = false;
+#endif
             grpc::ClientContext ctx;
             kvrpcpb::RawBatchGetRequest request;
             kvrpcpb::RawBatchGetResponse response;
@@ -318,6 +324,9 @@ namespace SPTAG::SPANN
             std::vector<std::pair<size_t, std::string>> keys;
             std::vector<std::string>* out_values = nullptr;
             bool OnComplete(bool ok) override {
+#ifdef SPTAG_FAILURE_TESTS
+                if (postingRead && !status.ok()) FailureTest::Hit("tikv.raw-batch-get.grpc-error", int(status.error_code()));
+#endif
                 if (!ok || !status.ok()) return false;
                 if (response.has_region_error()) {
                     if (owner) {
@@ -956,8 +965,11 @@ namespace SPTAG::SPANN
             for (size_t i = 0; i < groups.size(); i++) {
                 kvrpcpb::Context context;
                 SetContextFromRegion(&context, groups[i].region);
+#ifdef SPTAG_FAILURE_TESTS
+                FailureTest::Hit("search.tikv.before-posting-rpc", groups[i].keys.size());
+#endif
                 AsyncRawBatchGetPrefixed(groups[i].leaderAddr, context, groups[i].keys,
-                                         &tmpValues, batch, &okFlags[i], timeout);
+                                         &tmpValues, batch, &okFlags[i], timeout, true);
             }
             auto waitBegin = std::chrono::high_resolution_clock::now();
             batch->Wait();
@@ -2709,7 +2721,7 @@ namespace SPTAG::SPANN
                                       std::vector<std::string>* out_values,
                                       std::shared_ptr<AsyncBatch> batch,
                                       std::atomic<int>* result_slot,
-                                      const std::chrono::microseconds& timeout)
+                                      const std::chrono::microseconds& timeout, bool postingRead = false)
         {
             if (!m_asyncPumpRunning.load(std::memory_order_acquire) || group.empty()) {
                 if (result_slot) result_slot->store(0, std::memory_order_release);
@@ -2731,6 +2743,11 @@ namespace SPTAG::SPANN
             }
 
             auto* tag = new AsyncBatchGetTag();
+#ifdef SPTAG_FAILURE_TESTS
+            tag->postingRead = postingRead;
+#else
+            (void)postingRead;
+#endif
             tag->batch = batch;
             tag->result_slot = result_slot;
             tag->keyForCacheInvalidation = group.front().second;

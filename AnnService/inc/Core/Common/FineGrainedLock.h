@@ -90,12 +90,6 @@ namespace SPTAG
                 return *iter->second;
             }
 
-            static inline std::uint64_t BucketIndex(SizeType idx)
-            {
-                std::uint64_t key = (std::uint64_t)idx;
-                return (key * 99991 + _rotl64(key, 2) + 101) & BucketSize;
-            }
-
             static const std::uint64_t BucketSize = 32767;
             mutable std::unique_ptr<Bucket[]> m_buckets;
         };
