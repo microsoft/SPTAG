@@ -23,6 +23,7 @@ if (NOT LIBRARYONLY)
 
     file(GLOB TEST_HDR_FILES ${PROJECT_SOURCE_DIR}/Test/inc/Test.h)
     file(GLOB TEST_SRC_FILES ${PROJECT_SOURCE_DIR}/Test/src/*.cpp)
+    list(REMOVE_ITEM TEST_SRC_FILES ${PROJECT_SOURCE_DIR}/Test/src/FailureTestAPI.cpp)
 
     if (NOT RABITQ)
         list(REMOVE_ITEM TEST_SRC_FILES
@@ -41,4 +42,19 @@ if (NOT LIBRARYONLY)
       RUNTIME DESTINATION bin  
       ARCHIVE DESTINATION lib
       LIBRARY DESTINATION lib)
+endif()
+
+if (SPTAG_FAILURE_TESTS)
+    find_package(Threads REQUIRED)
+
+    add_executable(FailureTestAPITest failure_recovery/FailureTestAPITest.cpp src/FailureTestAPI.cpp)
+    target_include_directories(FailureTestAPITest PRIVATE ${PROJECT_SOURCE_DIR}/Test)
+    target_link_libraries(FailureTestAPITest Threads::Threads)
+    add_test(NAME FailureTestAPI COMMAND FailureTestAPITest)
+
+    add_executable(FailureStorageAPITest failure_recovery/FailureStorageAPITest.cpp src/FailureTestAPI.cpp)
+    target_include_directories(FailureStorageAPITest PRIVATE
+        ${PROJECT_SOURCE_DIR}/AnnService ${PROJECT_SOURCE_DIR}/Test)
+    target_link_libraries(FailureStorageAPITest Threads::Threads)
+    add_test(NAME FailureStorageAPI COMMAND FailureStorageAPITest)
 endif()

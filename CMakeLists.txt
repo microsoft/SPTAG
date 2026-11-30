@@ -133,6 +133,13 @@ option(TBB "TBB" ON)
 option(URING "URING" OFF)
 option(LARGEVID "LARGEVID" OFF)
 option(RABITQ "RABITQ" OFF)
+option(SPTAG_FAILURE_TESTS "Build isolated failure-recovery instrumentation and cases" OFF)
+
+if (SPTAG_FAILURE_TESTS)
+    enable_testing()
+    add_definitions(-DSPTAG_FAILURE_TESTS)
+    include_directories(${PROJECT_SOURCE_DIR}/Test)
+endif()
 
 if (URING)
     find_path(uring_INCLUDE_DIR NAMES liburing.h)
