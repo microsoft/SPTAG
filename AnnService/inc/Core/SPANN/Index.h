@@ -101,6 +101,10 @@ namespace SPTAG
             std::thread m_resizeThread;
             bool m_stopResizeThread = false;
             std::chrono::steady_clock::time_point m_lastLayerResize{};
+            std::atomic<SizeType> m_shrinkRejectedRoutingFloor{0};
+            std::atomic<std::uint64_t> m_shrinkRejectedTargetWatermark{0};
+            std::atomic_int m_shrinkRejectedLayers{0};
+            std::atomic_uint64_t m_layerMaintenanceDrainCount{0};
 
             std::function<float(const T*, const T*, DimensionType)> m_fComputeDistance;
             int m_iBaseSquare;
@@ -396,6 +400,7 @@ namespace SPTAG
             ErrorCode ValidateDynamicLayers() const;
             void StartLayerResizeWorker();
             void RequestLayerResize();
+            bool ShouldAttemptAutomaticShrink() const;
             bool PostingMaintenanceFinished();
             ErrorCode ResizeTopLayer(bool shrink, bool automatic = false);
             ErrorCode DrainLayerMaintenance(const std::chrono::steady_clock::time_point& deadline);
@@ -420,6 +425,7 @@ namespace SPTAG
             ErrorCode ShrinkTopLayer();
             std::uint64_t GetHeadMemoryUsage() const;
             ErrorCode GetLayerResizeStatus() const { return m_layerResizeStatus.load(); }
+            std::uint64_t GetLayerMaintenanceDrainCount() const { return m_layerMaintenanceDrainCount.load(std::memory_order_relaxed); }
             bool AllowSearchMaintenance() const { return !m_resizingLayers.load(); }
             void PrepareDB(std::shared_ptr<Helper::KeyValueIO>& db, int layer = 0);
             

@@ -27,7 +27,7 @@ def interrupt(signum, frame):
 
 
 def run_phase(directory, mode, thresholds, test_case="AutomaticLifecycle", calibration_index=None,
-              pivot=10_000_000, merge_threshold=10, phase_timeout_seconds=None):
+              pivot=10_000_000, merge_threshold=10, phase_timeout_seconds=None, disk_reserve_gib=None):
     output = directory / f"{mode}-index"
     environment = os.environ.copy()
     environment.update({
@@ -49,7 +49,8 @@ def run_phase(directory, mode, thresholds, test_case="AutomaticLifecycle", calib
     environment["LD_LIBRARY_PATH"] = str(libraries) + ":" + environment.get("LD_LIBRARY_PATH", "")
     command = [str(REPO / "Release/SPTAGTest"), f"--run_test=SiftLifecycleTest/{test_case}",
                "--log_level=test_suite", "--color_output=no"]
-    disk_floor = (20 if pivot == 16384 else 30) * GIB
+    reserve_gib = (20 if pivot == 16384 else 30) if disk_reserve_gib is None else disk_reserve_gib
+    disk_floor = reserve_gib * GIB
     deadline = phase_timeout_seconds
     if deadline is None:
         deadline = 600 if pivot == 16384 else (2 if mode == "pilot" else 8) * 3600
@@ -60,7 +61,8 @@ def run_phase(directory, mode, thresholds, test_case="AutomaticLifecycle", calib
         process = subprocess.Popen(command, cwd=REPO, env=environment, stdout=log, stderr=subprocess.STDOUT)
         atomic_json(directory / "status.json", {"phase": mode, "pid": process.pid, "state": "running",
                                               "thresholds": thresholds, "started_unix": time.time(),
-                                              "phase_timeout_seconds": deadline})
+                                              "phase_timeout_seconds": deadline,
+                                              "disk_stop_bytes": disk_floor})
         print(f"Started {mode}: pid={process.pid}, log={log.name}", flush=True)
         try:
             while process.poll() is None:
@@ -136,9 +138,13 @@ def main():
                         help="Remove only this run's successful growth-calibration index before formal build")
     parser.add_argument("--phase-timeout-seconds", type=int, default=None,
                         help="Override each phase's wall-clock limit; 0 disables it, retaining resource guards")
+    parser.add_argument("--disk-reserve-gib", type=int, default=None,
+                        help="Override minimum free disk reserve in GiB during execution")
     args = parser.parse_args()
     if args.phase_timeout_seconds is not None and args.phase_timeout_seconds < 0:
         parser.error("--phase-timeout-seconds must be non-negative")
+    if args.disk_reserve_gib is not None and args.disk_reserve_gib < 1:
+        parser.error("--disk-reserve-gib must be at least 1")
     if args.merge_pilot_only and not args.growth_calibration:
         raise ValueError("merge-pilot-only requires growth-calibration")
     if args.merge_pilot_only and args.pivot_count == 16384:
@@ -218,7 +224,7 @@ def main():
                                       else 600 if small else 7200),
             "formal_timeout_seconds": (args.phase_timeout_seconds if args.phase_timeout_seconds is not None
                                        else 600 if small else 28800),
-            "disk_stop_bytes": (20 if small else 30) * GIB,
+            "disk_stop_bytes": ((20 if small else 30) if args.disk_reserve_gib is None else args.disk_reserve_gib) * GIB,
             "disk_monitor_interval_seconds": 1,
         })
         if args.growth_calibration:
@@ -226,7 +232,8 @@ def main():
             growth_index = run_phase(directory, growth_mode,
                                      {"high": 10**12, "target": 9 * 10**11, "low": 8 * 10**11},
                                      pivot=args.pivot_count, merge_threshold=args.merge_threshold,
-                                     phase_timeout_seconds=args.phase_timeout_seconds)
+                                     phase_timeout_seconds=args.phase_timeout_seconds,
+                                     disk_reserve_gib=args.disk_reserve_gib)
             metrics_name = "pilot-metrics.jsonl" if args.merge_pilot_only else "growth-metrics.jsonl"
             snapshots = [json.loads(line) for line in (directory / metrics_name).read_text().splitlines()]
             thresholds = thresholds_from_growth(snapshots, args.pivot_count // 10 if args.merge_pilot_only else args.pivot_count)
@@ -244,7 +251,8 @@ def main():
             print(f"Frozen measured-growth thresholds: {thresholds}", flush=True)
             run_phase(directory, "merge-pilot" if args.merge_pilot_only else "formal", thresholds,
                       pivot=args.pivot_count, merge_threshold=args.merge_threshold,
-                      phase_timeout_seconds=args.phase_timeout_seconds)
+                      phase_timeout_seconds=args.phase_timeout_seconds,
+                      disk_reserve_gib=args.disk_reserve_gib)
             atomic_json(directory / "status.json", {"state": "passed", "phase": "complete", "thresholds": thresholds})
             return
         if args.fullscale_calibration_run:
@@ -260,7 +268,8 @@ def main():
                 raise ValueError("Invalid full-scale calibration thresholds")
             atomic_json(directory / "frozen-thresholds.json", thresholds)
             print(f"Frozen full-scale thresholds: {thresholds}", flush=True)
-            run_phase(directory, "formal", thresholds, phase_timeout_seconds=args.phase_timeout_seconds)
+            run_phase(directory, "formal", thresholds, phase_timeout_seconds=args.phase_timeout_seconds,
+                      disk_reserve_gib=args.disk_reserve_gib)
             atomic_json(directory / "status.json", {"state": "passed", "phase": "complete", "thresholds": thresholds})
             return
         calibration = directory
@@ -273,7 +282,8 @@ def main():
                 raise ValueError("Calibration profile differs from matched configuration; recalibrate from scratch")
         else:
             run_phase(directory, "pilot", {"high": 10**12, "target": 9 * 10**11, "low": 8 * 10**11},
-                      phase_timeout_seconds=args.phase_timeout_seconds)
+                      phase_timeout_seconds=args.phase_timeout_seconds,
+                      disk_reserve_gib=args.disk_reserve_gib)
         snapshots = [json.loads(line) for line in (calibration / "pilot-metrics.jsonl").read_text().splitlines()]
         if not any(row.get("phase") == "complete" and row.get("live") == 1100000 and row.get("layers") == 1
                    for row in snapshots):
@@ -288,7 +298,8 @@ def main():
             shutil.copy2(calibration / "pilot-metrics.jsonl", directory / "pilot-metrics.jsonl")
         atomic_json(directory / "frozen-thresholds.json", thresholds)
         print(f"Frozen formal thresholds: {thresholds}", flush=True)
-        run_phase(directory, "formal", thresholds, phase_timeout_seconds=args.phase_timeout_seconds)
+        run_phase(directory, "formal", thresholds, phase_timeout_seconds=args.phase_timeout_seconds,
+                  disk_reserve_gib=args.disk_reserve_gib)
         atomic_json(directory / "status.json", {"state": "passed", "phase": "complete", "thresholds": thresholds})
     except BaseException as error:
         status_path = directory / "status.json"

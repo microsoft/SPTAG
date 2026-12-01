@@ -397,6 +397,16 @@ namespace SPTAG::SPANN {
             return m_versionMap->GetContainedIDs(globalIDs);
         }
 
+        virtual bool TryGetLiveCount(SizeType& count) override
+        {
+            return m_versionMap && m_versionMap->TryGetLiveCount(count);
+        }
+
+        virtual void RecordLiveCount(SizeType count) override
+        {
+            if (m_versionMap) m_versionMap->RecordLiveCount(count);
+        }
+
         bool ShouldCheckVersionMapInSearch(bool p_checkVersionMap) const
         {
             if (!(m_opt->m_storage == Storage::TIKVIO &&

@@ -156,17 +156,25 @@ watermark. Both an early minimum-footprint check and the constructed head's
 `MemoryOverFlow` without publishing. Automatic budget rejection is an ordinary
 no-op, not a latched resize failure.
 
-Automatic shrinking is opt-in. The coordinator checks resize requests and,
-when shrinking is enabled, reevaluates every five seconds so a request suppressed
-by cooldown is not lost. It drains writes and maintenance before enumerating the
-highest layer's live routing IDs. It estimates the promoted head by scaling the
-current head's bytes per allocated head slot by that routing count, and only constructs a
+Automatic shrinking is opt-in. The coordinator coalesces resize notifications
+and, when shrinking is enabled, reevaluates periodically (shortening the wait to
+the remaining cooldown when a recent resize is still cooling down) so a deferred
+opportunity is not lost. Before pausing writes or draining posting maintenance,
+it pre-screens the highest posting layer's live routing count in memory against
+`HeadMemoryLowWatermark` and the minimum per-vector footprint against
+`HeadMemoryTarget`; base-layer user deletions that do not retire routing entries
+do not wake the coordinator. Only when this lightweight pre-screen passes (or on
+the first check after reloading a distributed TiKV version map whose live count
+has not yet been cached) does the coordinator acquire the write gate, drain
+maintenance, and enumerate live routing IDs. If a constructed shrink candidate
+still exceeds `HeadMemoryTarget`, automatic shrinking suppresses repeat
+construction at that target until the routing count falls further or head
+parameters change. It estimates the promoted head by scaling the current head's
+bytes per allocated head slot by that routing count, and only constructs a
 candidate below the low watermark. This estimate is conservative in some
 topologies and can defer an otherwise feasible shrink; manual shrinking uses the
-actual candidate budget instead. Checking a sparse distributed TiKV version map
-can require scanning its VID range, so enable this policy only after measuring
-its write-pause cost. User deletion alone does not necessarily reduce routing:
-posting merges must first retire unneeded heads.
+actual candidate budget instead. User deletion alone does not necessarily reduce
+routing: posting merges must first retire unneeded heads.
 Deleted head slots are included in the estimate's denominator because rebuilding
 compacts them away; dividing their retained memory by only the live head count
 would inflate the estimate as merges retire heads and could prevent shrinking.

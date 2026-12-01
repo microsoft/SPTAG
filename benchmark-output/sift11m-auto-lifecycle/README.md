@@ -4,6 +4,44 @@
 
 ### Current policy: existing ordinary merge only
 
+### 2026-11-30: shrink pre-screening result -- small SIFT passed; 5M runtime cut 18.3x
+
+With lightweight in-memory routing-count pre-screening and coalesced resize
+notifications (`ShouldAttemptAutomaticShrink`, leaving ordinary merge and
+watermark semantics unchanged):
+
+- **Small real SIFT (`small-sift32k-ordinary32-prescreen-900s`, 4096 -> 32768 -> 1024, `MergeThreshold=32`, `--phase-timeout-seconds 900`):**
+  passed end-to-end (`state="passed"`, exit `0`) in **553.15s** formal wall
+  time. It grew `1 -> 2` automatically at 17408 live vectors, shrank `2 -> 1`
+  automatically at 3072 live vectors (`delete-29`, 459.2s), and achieved
+  Recall@5 **0.99902** at 32768 peak and **0.9933** both after deletion to 1024
+  and after reload (two 10000-query rounds each, zero deleted hits, `Check()`
+  passed). Note: an initial run with the default 600s cap hit 600s during
+  `reloaded` round 1 due to single-threaded 6x20000 verification query volume.
+- **Matched 5M SIFT (`sift-20261130-5m-ordinary32-prescreen-15g`, 4.5M -> 5.5M -> 4.5M, `MergeThreshold=32`, `--phase-timeout-seconds 0 --disk-reserve-gib 15`):**
+  completed all insertion and deletion batches in **3903.6s (1h 05m 04s)**
+  versus **71255s (19h 47m 35s)** previously (**18.3x faster overall**). The
+  1M random-deletion phase (`insert-20` -> `delete-20`) dropped from **67549.1s
+  (18h 46m)** to **721.9s (12m 02s, 93.6x faster)** once per-delete write-gate
+  and maintenance-drain stalls were eliminated. Minimum free disk was **29.58
+  GiB** and peak sampled RSS **6.89 GiB** (an earlier attempt with the default
+  30 GiB guard stopped at 29.68 GiB when the index reached 83 GiB).
+
+| 5M checkpoint (`2026-11-30`) | Live users | Layers | Routing heads | Elapsed (s) | Recall@5 round 1 / 2 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Initial | 4500000 | 1 | 904404 | 408.5 | 0.96686 / 0.96650 |
+| Insert batch 10 | 5000000 | 1 | 779807 | 842.3 | 0.97066 / 0.97066 |
+| Insert batch 11 (auto grow) | 5050000 | 2 | 779672 | 1448.7 | Not a recall checkpoint |
+| Insert batch 20 | 5500000 | 2 | 784627 | 2110.6 | 0.96678 / 0.96700 |
+| Delete batch 10 | 5000000 | 2 | 777949 | 2612.3 | 0.96622 / 0.96622 |
+| Delete batch 20 | 4500000 | 2 | 776773 | 2832.6 | 0.96474 / 0.96476 |
+| Final convergence sweep 112 | 4500000 | 2 | 776137 | 3866.2 | Not separately evaluated |
+
+Under 18.2% uniform random deletion with ordinary `MergeThreshold=32` and
+reassignment enabled, routing heads retired by **8490 (1.08%)** and stabilized
+at two layers (exit `201`), so 5M random-deletion shrinking remains not
+accepted.
+
 ### 2026-11-26: unlimited-duration 5M result -- shrinking not accepted
 
 Run `sift-20261125-5m-ordinary32-unlimited` used fresh full-size growth
@@ -63,7 +101,9 @@ python3 run_experiment.py --run-id UNIQUE_5M_RUN_ID --pivot-count 5000000 \
 ```
 
 `--phase-timeout-seconds` overrides each calibration/formal phase's wall-clock
-limit; zero means unlimited. Omitting it preserves the existing defaults.
+limit; zero means unlimited. `--disk-reserve-gib` optionally overrides the
+runtime free-disk floor (default 30 GiB for full-scale, 20 GiB for the 16K
+small workload). Omitting them preserves the existing defaults.
 Disk/RSS guards and the driver's maintenance, resize and convergence deadlines
 remain active. This starts fresh, not from an interrupted deletion checkpoint.
 

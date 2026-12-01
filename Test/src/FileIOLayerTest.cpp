@@ -830,6 +830,72 @@ BOOST_AUTO_TEST_CASE(ShrinkAutomaticThresholdAndCooldown)
     fixture.Check();
 }
 
+BOOST_AUTO_TEST_CASE(ShrinkPreScreensIneligibleDeletionsAndTargetRejections)
+{
+    FileLayerFixture fixture(1, true, 2, true);
+    fixture.Set("Ratio", "0.9", "SelectHead");
+    fixture.Set("HeadMemoryTarget", std::to_string(fixture.index->GetHeadMemoryUsage()));
+    BOOST_REQUIRE(fixture.index->GrowTopLayer() == ErrorCode::Success);
+    fixture.Wait();
+    BOOST_REQUIRE_EQUAL(fixture.index->GetParameter("Layers", "BuildSSDIndex"), "2");
+
+    fixture.Set("LayerResizeCooldownSeconds", "0");
+    fixture.Set("HeadMemoryLowWatermark", "1");
+    const auto drainsAfterGrow = fixture.index->GetLayerMaintenanceDrainCount();
+    for (SizeType id = 0; id < 8; ++id) {
+        BOOST_REQUIRE(fixture.index->DeleteIndex(id) == ErrorCode::Success);
+    }
+    fixture.NotifyResize();
+    BOOST_CHECK_EQUAL(fixture.index->GetLayerMaintenanceDrainCount(), drainsAfterGrow);
+    BOOST_CHECK_EQUAL(fixture.index->GetParameter("Layers", "BuildSSDIndex"), "2");
+
+    const auto headSlots = (std::max)(SizeType{1}, fixture.index->GetMemoryIndex()->GetNumSamples());
+    const auto estimatedPromoted = static_cast<std::uint64_t>(
+        static_cast<long double>(fixture.index->GetHeadMemoryUsage()) * 64 / headSlots);
+    fixture.Set("NeighborhoodSize", "64", "BuildHead");
+    const auto lowWatermark = estimatedPromoted + 1024;
+    const auto tightTarget = lowWatermark + 512;
+    fixture.Set("HeadMemoryHighWatermark", std::to_string(tightTarget + 1000000));
+    fixture.Set("HeadMemoryTarget", std::to_string(tightTarget));
+    fixture.Set("HeadMemoryLowWatermark", std::to_string(lowWatermark));
+
+    fixture.NotifyResize();
+    const auto drainsAfterTargetReject = fixture.index->GetLayerMaintenanceDrainCount();
+    BOOST_CHECK_EQUAL(drainsAfterTargetReject, drainsAfterGrow + 1);
+    BOOST_CHECK_EQUAL(fixture.index->GetParameter("Layers", "BuildSSDIndex"), "2");
+    BOOST_CHECK(fixture.index->GetLayerResizeStatus() == ErrorCode::Success);
+
+    fixture.NotifyResize();
+    fixture.NotifyResize();
+    BOOST_CHECK_EQUAL(fixture.index->GetLayerMaintenanceDrainCount(), drainsAfterTargetReject);
+    BOOST_CHECK_EQUAL(fixture.index->GetParameter("Layers", "BuildSSDIndex"), "2");
+
+    auto base = std::dynamic_pointer_cast<SPANN::ExtraDynamicSearcher<uint8_t>>(fixture.index->GetDiskIndex());
+    BOOST_REQUIRE(base);
+    base->MergeAsync(0);
+    fixture.Wait();
+    std::vector<SizeType> routesAfterMerge;
+    BOOST_REQUIRE(fixture.index->GetHeadIndexMapping(1, routesAfterMerge) == ErrorCode::Success);
+    BOOST_CHECK_LT(routesAfterMerge.size(), 64);
+    const auto drainsAfterRoutingDrop = fixture.index->GetLayerMaintenanceDrainCount();
+    BOOST_CHECK_EQUAL(drainsAfterRoutingDrop, drainsAfterTargetReject + 1);
+    fixture.NotifyResize();
+    BOOST_CHECK_EQUAL(fixture.index->GetLayerMaintenanceDrainCount(), drainsAfterRoutingDrop);
+    base.reset();
+
+    fixture.Set("HeadMemoryTarget", std::to_string(tightTarget + 750000));
+    fixture.NotifyResize();
+    BOOST_CHECK_EQUAL(fixture.index->GetLayerMaintenanceDrainCount(), drainsAfterRoutingDrop + 1);
+    BOOST_CHECK_EQUAL(fixture.index->GetParameter("Layers", "BuildSSDIndex"), "1");
+    BOOST_CHECK(fixture.index->GetLayerResizeStatus() == ErrorCode::Success);
+    for (int i = 8; i < 64; ++i) {
+        COMMON::QueryResultSet<uint8_t> query(fixture.vectors.data() + fixture.dimension * i, 1);
+        BOOST_REQUIRE(fixture.index->SearchIndex(query) == ErrorCode::Success);
+        BOOST_CHECK_EQUAL(query.GetResult(0)->VID, i);
+        BOOST_CHECK_EQUAL(query.GetResult(0)->Dist, 0);
+    }
+}
+
 BOOST_AUTO_TEST_CASE(ShrinkRejectsInvalidConfiguration)
 {
     SPANN::Index<uint8_t> invalid;

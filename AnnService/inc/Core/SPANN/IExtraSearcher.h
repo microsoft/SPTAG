@@ -702,6 +702,17 @@ namespace SPTAG {
                 return ErrorCode::Undefined;
             }
 
+            virtual bool TryGetLiveCount(SizeType& count)
+            {
+                (void)count;
+                return false;
+            }
+
+            virtual void RecordLiveCount(SizeType count)
+            {
+                (void)count;
+            }
+
             virtual bool AllFinished() { return false; }
             virtual void GetDBStats() { return; }
             virtual int64_t GetNumBlocks() { return 0; }

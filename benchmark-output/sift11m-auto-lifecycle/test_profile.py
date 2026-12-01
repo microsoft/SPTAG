@@ -189,6 +189,23 @@ class DiskGuardTest(unittest.TestCase):
         child.terminate.assert_called_once()
         child.wait.assert_called_once_with(timeout=30)
 
+    def test_explicit_disk_reserve_overrides_default_guard(self):
+        child = mock.Mock()
+        child.pid = 1234
+        child.poll.return_value = None
+        with tempfile.TemporaryDirectory(prefix="sptag-custom-disk-guard-") as directory:
+            with mock.patch("run_experiment.subprocess.Popen", return_value=child), \
+                    mock.patch("run_experiment.shutil.disk_usage",
+                               side_effect=[mock.Mock(free=20 * GIB), mock.Mock(free=14 * GIB)]), \
+                    mock.patch("run_experiment.pathlib.Path.read_text", return_value="VmRSS: 1024 kB\nVmHWM: 1024 kB\n"), \
+                    mock.patch("run_experiment.time.sleep"):
+                with self.assertRaisesRegex(RuntimeError, "disk free 14.00 GiB below 15 GiB guard"):
+                    run_phase(pathlib.Path(directory), "formal",
+                              {"high": 1000, "target": 980, "low": 940},
+                              pivot=5_000_000, merge_threshold=32,
+                              phase_timeout_seconds=0, disk_reserve_gib=15)
+        child.terminate.assert_called_once()
+
 
 class FullscaleThresholdTest(unittest.TestCase):
     def trajectories(self, before, after, final):

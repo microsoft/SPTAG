@@ -206,36 +206,79 @@ template <typename T> std::uint64_t Index<T>::GetHeadMemoryUsage() const
     return bytes;
 }
 
+template <typename T> bool Index<T>::ShouldAttemptAutomaticShrink() const
+{
+    if (!m_bReady || !m_options.m_enableDynamicLayers || !m_options.m_enableDynamicLayerShrink ||
+        m_layerResizeStatus != ErrorCode::Success || m_extraSearchers.size() <= 1 || !m_topIndex) {
+        return false;
+    }
+    if (m_lastLayerResize != std::chrono::steady_clock::time_point{} &&
+        std::chrono::steady_clock::now() - m_lastLayerResize <
+            std::chrono::seconds(m_options.m_layerResizeCooldownSeconds)) {
+        return false;
+    }
+    SizeType routingCount = 0;
+    if (!m_extraSearchers.back() || !m_extraSearchers.back()->TryGetLiveCount(routingCount)) {
+        return true;
+    }
+    if (routingCount <= 0) return false;
+    const auto headSlots = m_topIndex->GetNumSamples();
+    const long double estimate = static_cast<long double>(GetHeadMemoryUsage()) * routingCount /
+        (std::max)(SizeType{1}, headSlots);
+    if (estimate > m_options.m_headMemoryLowWatermark) return false;
+    const long double minimumBytes = static_cast<long double>(routingCount) *
+        (GetValueSize() + 2 * sizeof(SizeType) + 2 * sizeof(void*));
+    if (minimumBytes > m_options.m_headMemoryTarget) return false;
+    const SizeType rejectedFloor = m_shrinkRejectedRoutingFloor.load(std::memory_order_acquire);
+    if (rejectedFloor > 0 && routingCount >= rejectedFloor &&
+        m_shrinkRejectedTargetWatermark.load(std::memory_order_relaxed) == m_options.m_headMemoryTarget &&
+        m_shrinkRejectedLayers.load(std::memory_order_relaxed) == static_cast<int>(m_extraSearchers.size())) {
+        return false;
+    }
+    return true;
+}
+
 template <typename T> void Index<T>::StartLayerResizeWorker()
 {
     if (!m_options.m_enableDynamicLayers || m_resizeThread.joinable()) return;
     m_layerLockEnabled = true;
     m_resizeThread = std::thread([this, automaticShrink = m_options.m_enableDynamicLayerShrink]() {
         std::unique_lock<std::mutex> lock(m_resizeRequestMutex);
+        auto waitDuration = std::chrono::milliseconds(5000);
         while (true) {
             const auto ready = [this]() { return m_stopResizeThread || m_resizeRequested.load(); };
             bool requested = true;
-            if (automaticShrink) requested = m_resizeRequestCV.wait_for(lock, std::chrono::seconds(5), ready);
+            if (automaticShrink) requested = m_resizeRequestCV.wait_for(lock, waitDuration, ready);
             else m_resizeRequestCV.wait(lock, ready);
             if (m_stopResizeThread) break;
             m_resizeWorkerBusy = true;
             m_resizeRequested = false;
             lock.unlock();
+            waitDuration = std::chrono::milliseconds(5000);
             ErrorCode ret = ErrorCode::Success;
             bool shouldGrow = false;
             bool shouldShrink = false;
             try {
                 LayerReadLock topology(m_layerMutex, m_layerLockEnabled);
                 if (m_bReady && m_options.m_enableDynamicLayers && m_layerResizeStatus == ErrorCode::Success) {
-                    const bool coolingDown = m_options.m_enableDynamicLayerShrink &&
-                        m_lastLayerResize != std::chrono::steady_clock::time_point{} &&
-                        std::chrono::steady_clock::now() - m_lastLayerResize <
-                            std::chrono::seconds(m_options.m_layerResizeCooldownSeconds);
+                    bool coolingDown = false;
+                    if (m_options.m_enableDynamicLayerShrink &&
+                        m_lastLayerResize != std::chrono::steady_clock::time_point{}) {
+                        const auto elapsed = std::chrono::steady_clock::now() - m_lastLayerResize;
+                        const auto cooldown = std::chrono::seconds(m_options.m_layerResizeCooldownSeconds);
+                        if (elapsed < cooldown) {
+                            coolingDown = true;
+                            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                cooldown - elapsed) + std::chrono::milliseconds(1);
+                            if (remaining < waitDuration) {
+                                waitDuration = (std::max)(std::chrono::milliseconds(10), remaining);
+                            }
+                        }
+                    }
                     if (!coolingDown) {
                         shouldGrow = (requested || m_options.m_enableDynamicLayerShrink) &&
                             GetHeadMemoryUsage() >= m_options.m_headMemoryHighWatermark;
-                        shouldShrink = !shouldGrow && m_options.m_enableDynamicLayerShrink &&
-                            m_extraSearchers.size() > 1;
+                        shouldShrink = !shouldGrow && ShouldAttemptAutomaticShrink();
                     }
                 }
             } catch (const std::exception& error) {
@@ -245,8 +288,8 @@ template <typename T> void Index<T>::StartLayerResizeWorker()
             if (shouldGrow) ret = ResizeTopLayer(false, true);
             else if (shouldShrink) ret = ResizeTopLayer(true, true);
             if (ret != ErrorCode::Success) m_layerResizeStatus = ret;
-            m_resizeWorkerBusy = false;
             lock.lock();
+            m_resizeWorkerBusy = false;
         }
     });
 }
@@ -254,8 +297,11 @@ template <typename T> void Index<T>::StartLayerResizeWorker()
 template <typename T> void Index<T>::RequestLayerResize()
 {
     if (!m_layerLockEnabled || !m_options.m_enableDynamicLayers || m_resizingLayers ||
-        m_layerResizeStatus != ErrorCode::Success) return;
-    m_resizeRequested = true;
+        m_layerResizeStatus != ErrorCode::Success || m_resizeRequested.load()) return;
+    {
+        std::lock_guard<std::mutex> lock(m_resizeRequestMutex);
+        if (m_stopResizeThread || m_resizeRequested.exchange(true)) return;
+    }
     m_resizeRequestCV.notify_one();
 }
 
@@ -273,6 +319,16 @@ template <typename T> ErrorCode Index<T>::ResizeTopLayer(bool shrink, bool autom
 {
     std::unique_lock<std::mutex> coordinator(m_resizeMutex);
     if (automatic && m_layerResizeStatus != ErrorCode::Success) return m_layerResizeStatus.load();
+    if (automatic) {
+        LayerReadLock configuration(m_layerMutex, m_layerLockEnabled);
+        if (!m_options.m_enableDynamicLayers || !m_bReady) return ErrorCode::Success;
+        if (m_options.m_enableDynamicLayerShrink &&
+            m_lastLayerResize != std::chrono::steady_clock::time_point{} &&
+            std::chrono::steady_clock::now() - m_lastLayerResize <
+                std::chrono::seconds(m_options.m_layerResizeCooldownSeconds)) return ErrorCode::Success;
+        if (shrink ? !ShouldAttemptAutomaticShrink()
+                   : GetHeadMemoryUsage() < m_options.m_headMemoryHighWatermark) return ErrorCode::Success;
+    }
     m_resizingLayers = true;
     const auto resize = [&]() -> ErrorCode {
         int timeout;
@@ -298,8 +354,7 @@ template <typename T> ErrorCode Index<T>::ResizeTopLayer(bool shrink, bool autom
                 m_lastLayerResize != std::chrono::steady_clock::time_point{} &&
                 std::chrono::steady_clock::now() - m_lastLayerResize <
                     std::chrono::seconds(m_options.m_layerResizeCooldownSeconds)) return ErrorCode::Success;
-            if (automatic && ((shrink && (!m_options.m_enableDynamicLayerShrink ||
-                m_extraSearchers.size() <= 1)) ||
+            if (automatic && ((shrink && !ShouldAttemptAutomaticShrink()) ||
                 (!shrink && GetHeadMemoryUsage() < m_options.m_headMemoryHighWatermark))) return ErrorCode::Success;
         }
         return shrink ? ShrinkTopLayerInternal(automatic) : GrowTopLayerInternal();
@@ -322,6 +377,7 @@ template <typename T> ErrorCode Index<T>::ResizeTopLayer(bool shrink, bool autom
 
 template <typename T> ErrorCode Index<T>::DrainLayerMaintenance(const std::chrono::steady_clock::time_point& deadline)
 {
+    m_layerMaintenanceDrainCount.fetch_add(1, std::memory_order_relaxed);
     while (true) {
         while (!PostingMaintenanceFinished()) {
             if (std::chrono::steady_clock::now() >= deadline) {
@@ -550,6 +606,7 @@ template <typename T> ErrorCode Index<T>::ShrinkTopLayerInternal(bool automatic)
     std::vector<SizeType> ids;
     ret = upper->GetContainedIDs(ids);
     if (ret != ErrorCode::Success) return ret;
+    upper->RecordLiveCount(static_cast<SizeType>(ids.size()));
     std::sort(ids.begin(), ids.end());
     if (ids.empty()) {
         if (automatic) return ErrorCode::Success;
@@ -658,6 +715,11 @@ template <typename T> ErrorCode Index<T>::ShrinkTopLayerInternal(bool automatic)
         for (SizeType i = 0; i < static_cast<SizeType>(ids.size()); ++i)
             candidate.m_topGlobalToLocalID[ids[i]] = i;
         if (candidate.GetHeadMemoryUsage() > m_options.m_headMemoryTarget) {
+            if (automatic) {
+                m_shrinkRejectedTargetWatermark.store(m_options.m_headMemoryTarget, std::memory_order_relaxed);
+                m_shrinkRejectedLayers.store(layers, std::memory_order_relaxed);
+                m_shrinkRejectedRoutingFloor.store(static_cast<SizeType>(ids.size()), std::memory_order_release);
+            }
             SPTAGLIB_LOG(automatic ? Helper::LogLevel::LL_Info : Helper::LogLevel::LL_Error,
                 "Promoted head exceeds HeadMemoryTarget; retaining existing topology.\n");
             return automatic ? ErrorCode::Success : ErrorCode::MemoryOverFlow;
@@ -788,6 +850,9 @@ template <typename T> ErrorCode Index<T>::PublishLayerCandidate(Index<T>& candid
     m_options.m_layerStoragePrefixes.swap(candidate.m_options.m_layerStoragePrefixes);
     m_options.m_layers = layers;
     m_lastLayerResize = std::chrono::steady_clock::now();
+    m_shrinkRejectedRoutingFloor.store(0, std::memory_order_release);
+    m_shrinkRejectedTargetWatermark.store(0, std::memory_order_relaxed);
+    m_shrinkRejectedLayers.store(0, std::memory_order_relaxed);
     for (auto& searcher : m_extraSearchers) {
         auto dynamic = std::static_pointer_cast<ExtraDynamicSearcher<T>>(searcher);
         if (dynamic->GetHeadIndex() != this) dynamic->RebindHeadIndex(this, m_options);
@@ -2640,6 +2705,9 @@ template <typename T> ErrorCode Index<T>::SetParameter(const char *p_param, cons
     if (SPTAG::Helper::StrUtils::StrEqualIgnoreCase(p_section, "BuildHead") &&
         !SPTAG::Helper::StrUtils::StrEqualIgnoreCase(p_param, "isExecute"))
     {
+        m_shrinkRejectedRoutingFloor.store(0, std::memory_order_release);
+        m_shrinkRejectedTargetWatermark.store(0, std::memory_order_relaxed);
+        m_shrinkRejectedLayers.store(0, std::memory_order_relaxed);
         if (m_topIndex != nullptr)
             return m_topIndex->SetParameter(p_param, p_value);
         else
@@ -2915,11 +2983,15 @@ template <typename T> ErrorCode Index<T>::DeleteIndex(const SizeType &p_id, int 
             return ErrorCode::VectorNotFound;
         }
         auto ret = m_topIndex->DeleteIndex(it->second);
-        if (ret == ErrorCode::Success) RequestLayerResize();
+        if (ret == ErrorCode::Success && ShouldAttemptAutomaticShrink()) RequestLayerResize();
         return ret;
     }
     auto ret = m_extraSearchers[tolayer]->DeleteIndex(p_id);
-    if (ret == ErrorCode::Success) RequestLayerResize();
+    if (ret == ErrorCode::Success &&
+        tolayer + 1 == static_cast<int>(m_extraSearchers.size()) &&
+        ShouldAttemptAutomaticShrink()) {
+        RequestLayerResize();
+    }
     return ret;
 }
 
