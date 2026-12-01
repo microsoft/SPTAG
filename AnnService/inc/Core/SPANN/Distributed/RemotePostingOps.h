@@ -5,6 +5,9 @@
 
 #include "inc/Core/SPANN/Distributed/DistributedProtocol.h"
 #include "inc/Core/SPANN/Distributed/BatchAppendWAL.h"
+#ifdef SPTAG_FAILURE_TESTS
+#include "inc/FailureTestAPI.h"
+#endif
 #include "inc/Helper/ThreadPool.h"
 #include "inc/Socket/Client.h"
 #include "inc/Socket/Server.h"
@@ -46,6 +49,15 @@ namespace SPTAG::SPANN {
     /// *where* to send, RemotePostingOps handles *how*.
     class RemotePostingOps {
     public:
+#ifdef SPTAG_FAILURE_TESTS
+        // Install before network start. Binds the real pool task, not the
+        // submitting socket thread (an Accepted ACK can precede this work).
+        using BatchTaskForTest = std::function<void(std::function<void()>)>;
+        void SetBatchTaskForTest(BatchTaskForTest task) { m_batchTaskForTest = std::move(task); }
+    private:
+        BatchTaskForTest m_batchTaskForTest;
+    public:
+#endif
         // fencingToken is forwarded from the request: a nonzero token means
         // the caller (Split) holds an authoritative bucket lease and is
         // publishing a brand-new head — the callback may resurrect/create
@@ -531,8 +543,13 @@ namespace SPTAG::SPANN {
                     "RemotePostingOps: BatchAppendChunk -> node %d (resID=%u, attempt=%d, items=%u) wait_start\n",
                     targetNodeIndex, resID, attempt + 1, batchReq.m_count);
 
-                m_net->GetClient()->SendPacket(connID, std::move(packet),
-                    MakeSendFailHandler(resID));
+#ifdef SPTAG_FAILURE_TESTS
+                // Drop only the outgoing packet. Do not short-circuit the real
+                // pending-response deadline, retry, or queue bookkeeping.
+                if (!FailureTest::Hit("remote.before-send", resID))
+#endif
+                    m_net->GetClient()->SendPacket(connID, std::move(packet),
+                        MakeSendFailHandler(resID));
 
                 // Wait window comes from SPANN option RemoteAppendTimeoutSec
                 // (default 180s). Sized so a normal-load chunk (chunk_size
@@ -957,6 +974,9 @@ namespace SPTAG::SPANN {
                 "RemotePostingOps: Received batch of %u appends\n", batchReq->m_count);
 
             const size_t total = batchReq->m_items.size();
+#ifdef SPTAG_FAILURE_TESTS
+            FailureTest::Hit("insert.rpc.received", packet.Header().m_resourceID);
+#endif
             if (total == 0) {
                 SendBatchAppendResponse(packet, 0, 0);
                 return;
@@ -1433,6 +1453,9 @@ namespace SPTAG::SPANN {
 
         void SendBatchAppendResponse(Socket::Packet& srcPacket,
             std::uint32_t successCount, std::uint32_t failCount) {
+#ifdef SPTAG_FAILURE_TESTS
+            if (FailureTest::Hit("remote.before-response", srcPacket.Header().m_resourceID)) return;
+#endif
             BatchRemoteAppendResponse resp;
             resp.m_successCount = successCount;
             resp.m_failCount = failCount;
@@ -1648,6 +1671,16 @@ namespace SPTAG::SPANN {
 
         private:
             void run() {
+#ifdef SPTAG_FAILURE_TESTS
+                if (m_ops->m_batchTaskForTest) {
+                    m_ops->m_batchTaskForTest([this] { applyAndComplete(); });
+                    return;
+                }
+#endif
+                applyAndComplete();
+            }
+
+            void applyAndComplete() {
                 std::vector<RemoteAppendRequest*> items;
                 items.reserve(m_indices.size());
                 for (size_t idx : m_indices) {
@@ -1659,6 +1692,11 @@ namespace SPTAG::SPANN {
                     std::shared_lock<std::shared_timed_mutex> cbLock(m_ops->m_callbackLifetimeMutex);
                     const auto* cb = m_ops->LookupBatchAppendCallback_Locked(m_layer);
                     if (cb) {
+#ifdef SPTAG_FAILURE_TESTS
+                        if (FailureTest::Hit("remote.before-apply", m_batchID)) {
+                            fail = static_cast<std::uint32_t>(items.size());
+                        } else
+#endif
                         (*cb)(items, succ, fail);
                     } else {
                         // Searcher detached between dispatch and run; mark

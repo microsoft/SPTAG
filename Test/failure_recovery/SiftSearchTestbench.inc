@@ -33,13 +33,15 @@ std::shared_ptr<VectorSet> SiftRead(const char* name, int count) {
     return std::make_shared<BasicVectorSet>(bytes, VectorValueType::Float, kSiftDimension, count);
 }
 
-void SiftBuild(const std::string& pd, const std::string& prefix) {
+constexpr int kSiftInsertBaseCount = 900000, kSiftInsertCount = 100000;
+
+void SiftBuild(const std::string& pd, const std::string& prefix, int count = kSiftBaseCount) {
     const auto root = SiftIndexRoot(), path = root / "index";
     Require(!fs::exists(root / "build.json") && !fs::exists(path),
             "sift-build requires a fresh index directory and TiKV prefix");
     fs::create_directories(path);
     fs::create_directories(root / "scratch");
-    auto base = SiftRead("base.fbin", kSiftBaseCount);
+    auto base = SiftRead("base.fbin", count);
     auto owner = VectorIndex::CreateInstance(IndexAlgoType::SPANN, VectorValueType::Float);
     Require(bool(owner), "CreateInstance SPANN/Float");
     auto set = [&](const char* section, const char* key, const std::string& value) {
@@ -75,10 +77,12 @@ void SiftBuild(const std::string& pd, const std::string& prefix) {
     set("BuildSSDIndex", "EnableWAL", "false");
     Check(owner->BuildIndex(base, nullptr, false, false, true), "build full SIFT1M SPANN/TiKV");
     Check(owner->SaveIndex(path.string()), "save SIFT SPANN index");
-    Require(owner->GetNumSamples() == kSiftBaseCount, "built SIFT index has wrong cardinality");
-    Save(root / "build.json", {{"pd", pd}, {"prefix", prefix}, {"index_path", path.string()},
+    Require(owner->GetNumSamples() == count, "built SIFT index has wrong cardinality");
+    Json manifest{{"pd", pd}, {"prefix", prefix}, {"index_path", path.string()},
         {"base_count", owner->GetNumSamples()}, {"dimension", owner->GetFeatureDim()},
-        {"storage", "TIKVIO"}, {"query_count", kSiftQueryCount}, {"k", kSiftK}});
+        {"storage", "TIKVIO"}, {"query_count", kSiftQueryCount}, {"k", kSiftK}};
+    if (count == kSiftInsertBaseCount) manifest["insert_count"] = kSiftInsertCount;
+    Save(root / "build.json", manifest);
 }
 
 std::uint64_t SiftFNV(const void* data, size_t size) {

@@ -24,6 +24,10 @@
 #include "Distributed/HeadSyncLog.h"
 #include "Distributed/SplitWAL.h"
 #include "Distributed/BatchAppendWAL.h"
+#ifdef SPTAG_FAILURE_TESTS
+#include "inc/FailureTestAPI.h"
+#include <stdexcept>
+#endif
 #include "Distributed/DelayedJobScheduler.h"
 #include <chrono>
 #include <cstdint>
@@ -302,6 +306,7 @@ namespace SPTAG::SPANN {
             if (!io) throw std::invalid_argument("test posting IO cannot be null");
             db = std::move(io);
         }
+        int PostingSizeLimitForTest() const { return m_postingSizeLimit; }
 #endif
 
     private:
@@ -2985,6 +2990,16 @@ namespace SPTAG::SPANN {
                 if (m_worker && m_worker->IsEnabled()) {
                     int ownerNode = -1;
                     if (IsRemoteOwnedHead(headID, &ownerNode)) {
+#ifdef SPTAG_FAILURE_TESTS
+                        if (std::strcmp(caller, "AddIndex") == 0) {
+                            const auto point = "insert.routed." + std::to_string(headID);
+                            for (size_t i = 0; i < totalRec; ++i) {
+                                SizeType vid;
+                                std::memcpy(&vid, posting.data() + i * m_vectorInfoSize, sizeof(vid));
+                                FailureTest::Hit(point.c_str(), vid);
+                            }
+                        }
+#endif
                         const void* headVecBytes = FindSelfEntryVectorBytes(
                             headID, posting, (int)totalRec);
                         EnqueueRemoteAppend(ownerNode, headID, (int)totalRec,

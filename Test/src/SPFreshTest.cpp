@@ -21,6 +21,7 @@
 #include "inc/Test.h"
 #include "inc/TestDataGenerator.h"
 #include "inc/SPFreshWorkerSearch.h"
+#include "inc/SPFreshWorkerInsert.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2937,25 +2938,19 @@ void RunWorker(const std::string& indexPath, int dimension, int baseVectorCount,
             SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Worker %d: Batch %u - inserting %d vectors (offset %d)\n",
                          nodeIndex, cmd.m_round + 1, perNodeBatch, insertStart);
 
-            auto t1 = std::chrono::high_resolution_clock::now();
-            std::string workerTag =
-                "Worker " + std::to_string(nodeIndex) + " batch=" + std::to_string(cmd.m_round + 1);
-            LoadAndInsertBatch<T>(spannIndex, paddset, paddmeta, paddmetaidx, dimension,
-                                  insertStart, loadCount, perNodeBatch,
-                                  numInsertThreads, router,
-                                  /*quantizer=*/nullptr,
-                                  /*searchDuringInsertThreads=*/0,
-                                  /*queryset=*/nullptr,
-                                  /*numQueries=*/0, /*searchK=*/5,
-                                  /*benchmarkData=*/nullptr,
-                                  workerTag.c_str());
-            auto t2 = std::chrono::high_resolution_clock::now();
-            double secs = std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count() / 1000000.0;
+            result = SPFreshTest::ExecuteWorkerInsert(cmd, [&] {
+                std::string workerTag =
+                    "Worker " + std::to_string(nodeIndex) + " batch=" + std::to_string(cmd.m_round + 1);
+                LoadAndInsertBatch<T>(spannIndex, paddset, paddmeta, paddmetaidx, dimension,
+                                      insertStart, loadCount, perNodeBatch, numInsertThreads, router,
+                                      /*quantizer=*/nullptr, /*searchDuringInsertThreads=*/0,
+                                      /*queryset=*/nullptr, /*numQueries=*/0, /*searchK=*/5,
+                                      /*benchmarkData=*/nullptr, workerTag.c_str());
+            });
+            double secs = result.m_wallTime;
             SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Worker %d: Batch %u done - %d vectors in %.2f s (%.1f vec/s)\n",
                          nodeIndex, cmd.m_round + 1, perNodeBatch, secs, perNodeBatch / secs);
 
-            result.m_status = SPANN::DispatchResult::Status::Success;
-            result.m_wallTime = secs;
             return result;
         }
 

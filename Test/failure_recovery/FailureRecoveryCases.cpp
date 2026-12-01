@@ -1,8 +1,10 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 #include "inc/FailureTestAPI.h"
+#include "inc/SPFreshWorkerInsert.h"
 #include "inc/Core/SPANN/Index.h"
 #include "inc/Core/SPANN/ExtraDynamicSearcher.h"
+#include "inc/Core/SPANN/ExtraTiKVController.h"
 #include "inc/Core/SPANN/Distributed/NetworkNode.h"
 #include "inc/Core/SPANN/Distributed/DispatcherNode.h"
 #include "inc/Core/SPANN/Distributed/WorkerNode.h"
@@ -15,7 +17,10 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iomanip>
 #include <random>
+#include <set>
+#include <sstream>
 #include <stdexcept>
 
 using namespace SPTAG;
@@ -25,6 +30,8 @@ using Json = nlohmann::json;
 namespace fs = std::filesystem;
 
 namespace {
+constexpr auto kTimeout = std::chrono::seconds(30);
+
 void Require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
@@ -60,6 +67,14 @@ void EventsTo(const fs::path& path) {
     });
 }
 
+void Wait(const std::function<bool()>& ready, const char* what) {
+    auto deadline = std::chrono::steady_clock::now() + kTimeout;
+    while (!ready()) {
+        Require(std::chrono::steady_clock::now() < deadline, std::string("timeout: ") + what);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+
 struct Fixture {
     std::shared_ptr<VectorIndex> owner;
     Index<float>* index = nullptr;
@@ -80,6 +95,8 @@ struct Fixture {
         index->InitWorkSpace(&workspace);
         extra->SetPostingIOForTest(std::make_shared<FaultStorage>(db));
     }
+
+    void Idle() { Wait([&] { return index->AllFinished(); }, "index idle"); }
 
     std::vector<SizeType> Heads() {
         std::vector<SizeType> heads;
@@ -103,6 +120,7 @@ const char* SearchFaultPoint(const std::string& scenario) {
 }
 
 #include "SiftSearchTestbench.inc"
+#include "SiftInsertTestbench.inc"
 }
 
 int main(int argc, char** argv) {
@@ -113,6 +131,11 @@ int main(int argc, char** argv) {
         fs::create_directories(root);
         EventsTo(root / (mode + "-events.jsonl"));
         if (mode == "sift-build") SiftBuild(pd, prefix);
+        else if (mode == "sift-insert-build") SiftBuild(pd, prefix, kSiftInsertBaseCount);
+        else if (mode == "sift-insert-driver") SiftInsertDriver(root, SiftInsertKind(scenario));
+        else if (mode == "sift-insert-inspect") SiftInsertInspect(pd, prefix, root, SiftInsertKind(scenario));
+        else if (mode == "sift-insert-worker0" || mode == "sift-insert-worker1" || mode == "sift-insert-worker2")
+            SiftInsertWorker(pd, prefix, root, SiftInsertKind(scenario), mode.back()-'0');
         else if (mode == "sift-driver" || mode == "sift-driver-reopen")
             SiftDriver(root, scenario, mode == "sift-driver-reopen");
         else if (mode.rfind("sift-worker-", 0) == 0) {

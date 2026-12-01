@@ -167,6 +167,11 @@ namespace SPTAG::SPANN {
 
         void SetAppendCallback(int layer, AppendCallback cb) { m_remoteOps.SetAppendCallback(layer, std::move(cb)); }
         void SetBatchAppendCallback(int layer, BatchAppendCallback cb) { m_remoteOps.SetBatchAppendCallback(layer, std::move(cb)); }
+#ifdef SPTAG_FAILURE_TESTS
+        void SetBatchTaskForTest(RemotePostingOps::BatchTaskForTest task) {
+            m_remoteOps.SetBatchTaskForTest(std::move(task));
+        }
+#endif
         void SetHeadSyncCallback(int layer, HeadSyncCallback cb) { m_remoteOps.SetHeadSyncCallback(layer, std::move(cb)); }
         void SetRemoteLockCallback(int layer, RemoteLockCallback cb) { m_remoteOps.SetRemoteLockCallback(layer, std::move(cb)); }
         void SetFenceValidator(int layer, FenceValidator cb) { m_remoteOps.SetFenceValidator(layer, std::move(cb)); }

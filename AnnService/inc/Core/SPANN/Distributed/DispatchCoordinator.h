@@ -196,7 +196,7 @@ namespace SPTAG::SPANN {
             if (status == std::future_status::timeout) {
 #ifdef SPTAG_FAILURE_TESTS
                 if (state->isSearch) FailureTest::Hit("search.dispatch.timeout", dispatchId);
-
+                else FailureTest::Hit("insert.dispatch.timeout", dispatchId);
 #endif
                 std::string nodeList;
                 {
@@ -345,6 +345,13 @@ namespace SPTAG::SPANN {
                     std::to_string(static_cast<int>(result.m_status)) + "." +
                     std::to_string(result.m_errorCode);
                 FailureTest::Hit(point.c_str(), result.m_dispatchId);
+            } else {
+                const auto point = "insert.dispatch.received." + std::to_string(result.m_nodeIndex) +
+                    "." + std::to_string(static_cast<int>(result.m_status)) +
+                    "." + std::to_string(result.m_errorCode);
+                FailureTest::Hit(point.c_str(), result.m_dispatchId);
+                if (result.m_nodeIndex == 1 && FailureTest::Hit("insert.dispatch.drop-result", result.m_dispatchId))
+                    return;
             }
 #endif
             if (result.m_status != DispatchResult::Status::Success) {

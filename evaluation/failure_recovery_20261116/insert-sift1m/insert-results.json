@@ -1,0 +1,371 @@
+{
+  "host": "gcr-4v100",
+  "raw_root": "/data/zhangt/insert-accept-MDX0COKv",
+  "image": "sha256:490b25a2a5de4feb1878a6497743f69b76faec9ed538499e61de1889f3949ac8",
+  "results": [
+    {
+      "case": "control",
+      "status": "PASS",
+      "raw": "control-001/control/verdict.json",
+      "failed_checks": [],
+      "rounds": [
+        {
+          "round": 1,
+          "durable_by_owner": [
+            1,
+            2,
+            2
+          ],
+          "physical_copies": [
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "live_ids_per_input": [
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "flush": 0,
+          "packet": 0,
+          "timeout": false
+        }
+      ]
+    },
+    {
+      "case": "after_commit",
+      "status": "VIOLATION",
+      "raw": "fault-a/after_commit/verdict.json",
+      "failed_checks": [
+        "round1.worker0.reply_propagates_code"
+      ],
+      "rounds": [
+        {
+          "round": 1,
+          "durable_by_owner": [
+            1,
+            2,
+            2
+          ],
+          "physical_copies": [
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "live_ids_per_input": [
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "flush": 1,
+          "packet": 0,
+          "timeout": false
+        }
+      ]
+    },
+    {
+      "case": "before_commit",
+      "status": "VIOLATION",
+      "raw": "fault-a/before_commit/verdict.json",
+      "failed_checks": [
+        "round1.worker0.reply_propagates_code",
+        "round1.reported_success_has_all_source_rows",
+        "round2.one_live_identity_per_retried_input"
+      ],
+      "rounds": [
+        {
+          "round": 1,
+          "durable_by_owner": [
+            1,
+            0,
+            2
+          ],
+          "physical_copies": [
+            0,
+            0,
+            1,
+            1,
+            1
+          ],
+          "live_ids_per_input": [
+            0,
+            0,
+            1,
+            1,
+            1
+          ],
+          "flush": 1,
+          "packet": 0,
+          "timeout": false
+        },
+        {
+          "round": 2,
+          "durable_by_owner": [
+            1,
+            2,
+            2
+          ],
+          "physical_copies": [
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "live_ids_per_input": [
+            1,
+            1,
+            2,
+            2,
+            2
+          ],
+          "flush": 0,
+          "packet": 0,
+          "timeout": false
+        }
+      ]
+    },
+    {
+      "case": "partial_commit",
+      "status": "VIOLATION",
+      "raw": "fault-a/partial_commit/verdict.json",
+      "failed_checks": [
+        "round1.worker0.reply_propagates_code",
+        "round1.reported_success_has_all_source_rows"
+      ],
+      "rounds": [
+        {
+          "round": 1,
+          "durable_by_owner": [
+            1,
+            1,
+            2
+          ],
+          "physical_copies": [
+            0,
+            1,
+            1,
+            1,
+            1
+          ],
+          "live_ids_per_input": [
+            0,
+            1,
+            1,
+            1,
+            1
+          ],
+          "flush": 1,
+          "packet": 0,
+          "timeout": false
+        }
+      ]
+    },
+    {
+      "case": "request_not_delivered",
+      "status": "VIOLATION",
+      "raw": "fault-a/request_not_delivered/verdict.json",
+      "failed_checks": [
+        "round1.worker0.reply_propagates_code",
+        "round1.reported_success_has_all_source_rows"
+      ],
+      "rounds": [
+        {
+          "round": 1,
+          "durable_by_owner": [
+            1,
+            0,
+            2
+          ],
+          "physical_copies": [
+            0,
+            0,
+            1,
+            1,
+            1
+          ],
+          "live_ids_per_input": [
+            0,
+            0,
+            1,
+            1,
+            1
+          ],
+          "flush": 1,
+          "packet": 0,
+          "timeout": false
+        }
+      ]
+    },
+    {
+      "case": "flush_barrier",
+      "status": "PASS",
+      "raw": "fault-b/flush_barrier/verdict.json",
+      "failed_checks": [],
+      "rounds": [
+        {
+          "round": 1,
+          "durable_by_owner": [
+            1,
+            2,
+            2
+          ],
+          "physical_copies": [
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "live_ids_per_input": [
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "flush": 0,
+          "packet": 0,
+          "timeout": false
+        }
+      ]
+    },
+    {
+      "case": "receiver_crash",
+      "status": "VIOLATION",
+      "raw": "fault-b/receiver_crash/verdict.json",
+      "failed_checks": [
+        "round1.worker0.reply_propagates_code",
+        "round1.reported_success_has_all_source_rows"
+      ],
+      "rounds": [
+        {
+          "round": 1,
+          "durable_by_owner": [
+            1,
+            0,
+            2
+          ],
+          "physical_copies": [
+            0,
+            0,
+            1,
+            1,
+            1
+          ],
+          "live_ids_per_input": [
+            0,
+            0,
+            1,
+            1,
+            1
+          ],
+          "flush": 1,
+          "packet": 0,
+          "timeout": false
+        }
+      ]
+    },
+    {
+      "case": "response_lost",
+      "status": "PASS",
+      "raw": "fault-b/response_lost/verdict.json",
+      "failed_checks": [],
+      "rounds": [
+        {
+          "round": 1,
+          "durable_by_owner": [
+            1,
+            2,
+            2
+          ],
+          "physical_copies": [
+            2,
+            2,
+            1,
+            1,
+            1
+          ],
+          "live_ids_per_input": [
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "flush": 0,
+          "packet": 0,
+          "timeout": false
+        }
+      ]
+    },
+    {
+      "case": "unknown_written",
+      "status": "VIOLATION",
+      "raw": "fault-b/unknown_written/verdict.json",
+      "failed_checks": [
+        "round2.one_live_identity_per_retried_input"
+      ],
+      "rounds": [
+        {
+          "round": 1,
+          "durable_by_owner": [
+            1,
+            2,
+            2
+          ],
+          "physical_copies": [
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "live_ids_per_input": [
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "flush": 0,
+          "packet": 0,
+          "timeout": true
+        },
+        {
+          "round": 2,
+          "durable_by_owner": [
+            1,
+            2,
+            2
+          ],
+          "physical_copies": [
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "live_ids_per_input": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "flush": 0,
+          "packet": 0,
+          "timeout": false
+        }
+      ]
+    }
+  ]
+}
