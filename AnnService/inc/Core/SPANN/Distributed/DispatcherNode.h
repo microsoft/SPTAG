@@ -67,6 +67,10 @@ namespace SPTAG::SPANN {
             return m_dispatch.BroadcastDispatchCommand(type, round);
         }
 
+        DispatchCoordinator::DispatchSummary WaitForDispatchResult(std::uint64_t dispatchId, int timeoutSec = 300) {
+            return m_dispatch.WaitForDispatchResult(dispatchId, timeoutSec);
+        }
+
         std::vector<double> WaitForAllResults(std::uint64_t dispatchId, int timeoutSec = 300) {
             return m_dispatch.WaitForAllResults(dispatchId, timeoutSec);
         }

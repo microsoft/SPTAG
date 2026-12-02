@@ -153,11 +153,9 @@ class SiftRunner(ContainerRunner):
             self.wait(worker, failed_rpc, "failed real posting BatchGet while store unavailable")
             save(phase / "rpc-failure.json", failed_rpc())
             self.wait(driver, lambda: (phase / "round-1.json").exists(), "dispatcher returned during outage")
-            if case == bench.DISCONNECT:
-                # Restoring immediately at the dispatcher deadline can let the
-                # worker succeed on an internal retry, hiding its terminal error.
-                self.wait(worker, (phase / "worker-0/query-1.json").is_file,
-                          "worker finished its fault-round fetch before reconnect")
+            # Keep the fault active even if the public wait expires first.
+            self.wait(worker, (phase / "worker-0/query-1.json").is_file,
+                      "worker finished its fault-round fetch before reconnect")
         finally:
             previous, self.case_deadline = self.case_deadline, None
             try:
@@ -177,7 +175,12 @@ class SiftRunner(ContainerRunner):
                         self.mutate("start", store)
             finally:
                 self.case_deadline = previous
-        (phase / "restored").touch()
+        probe = self.role(case, root, "sift-store-probe", "probe")
+        self.wait(probe, (phase / "probe.json").is_file, "independent fixture posting read")
+        save(phase / "restored", {"id": request, "container_id": self.owned(store),
+                                  "probe_id": self.ids[probe], "probe": read(phase / "probe.json")})
+        self.wait_for_exit(probe)
+        self.stop(probe)
 
     def phase(self, case, root, reopen):
         phase = root / ("reopen" if reopen else "first")

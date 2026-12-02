@@ -109,6 +109,27 @@ Json SiftObserve(Fixture& fixture) {
             {"posting_samples", std::move(samples)}};
 }
 
+// Independent process and channel pool: neither warms the workers' clients nor
+// runs a Search. This fixture uses single-chunk postings and layer-zero DBKeys.
+void SiftStoreProbe(const std::string& pd, const std::string& prefix, const fs::path& output) {
+    const auto phase = output / "first";
+    const auto build = Read(SiftIndexRoot() / "build.json");
+    Require(build.at("pd") == pd && build.at("prefix") == prefix, "wrong probe namespace");
+    const auto sample = Read(phase / "worker-0/before.json").at("posting_samples").at(0);
+    auto key = sample.at("head").get<SizeType>();
+    TiKVIO client(pd, prefix, false, 0);
+    std::string value;
+    int calls = 0;
+    SiftWait([&] {
+        ++calls;
+        value.clear();
+        return client.Get(key, &value, std::chrono::seconds(1), nullptr) == ErrorCode::Success;
+    }, "read fixture posting from restored TiKV");
+    Json observed{{"head", key}, {"byte_count", value.size()}, {"fnv64", SiftFNV(value.data(), value.size())}};
+    Require(!value.empty() && observed == sample, "restored posting differs from pre-fault fixture");
+    Save(phase / "probe.json", {{"pd", pd}, {"prefix", prefix}, {"sample", observed}, {"calls", calls}});
+}
+
 void SiftWorker(const std::string& pd, const std::string& prefix, const fs::path& output,
                 const std::string& scenario, int wi, bool reopen) {
     const auto phase = output / (reopen ? "reopen" : "first");
@@ -212,7 +233,7 @@ void SiftDriver(const fs::path& output, const std::string& scenario, bool reopen
         int timeout = round == 1 ? 45 : 1800;
         auto id = dispatcher.BroadcastDispatchCommand(DispatchCommand::Type::Search, round);
         auto start = std::chrono::steady_clock::now();
-        auto times = dispatcher.WaitForAllResults(id, timeout);
+        auto result = dispatcher.WaitForDispatchResult(id, timeout);
         const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         Json receipts = Json::array();
         for (const auto& event : Faults().Events()) {
@@ -221,7 +242,10 @@ void SiftDriver(const fs::path& output, const std::string& scenario, bool reopen
                 receipts.push_back({{"sequence", event.sequence}, {"point", event.point}});
         }
         rounds.push_back({{"round", round}, {"id", id}, {"deadline_sec", timeout}, {"wait_sec", seconds},
-                          {"worker_times", times}, {"caller_result", times}, {"receipts", receipts}, {"ring_nodes", dispatcher.GetHashRing()->NodeCount()},
+                          {"worker_times", result.wallTimes},
+                          {"caller_result", {{"outcome", result.Outcome()}, {"successful_workers", result.wallTimes.size()},
+                                             {"missing_nodes", result.missingNodes}}},
+                          {"receipts", receipts}, {"ring_nodes", dispatcher.GetHashRing()->NodeCount()},
                           {"all_acked", dispatcher.AllWorkersAcked()}, {"crash_receipt_at_return", fs::exists(phase/"kill.json")}});
         Save(phase / ("round-" + std::to_string(round) + ".json"), rounds.back());
     };

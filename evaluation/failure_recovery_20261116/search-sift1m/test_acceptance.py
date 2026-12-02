@@ -5,6 +5,14 @@ import oracle
 
 
 class AcceptanceTests(unittest.TestCase):
+    def test_outage_wait_depends_on_terminal_packet_order(self):
+        healthy, target = [(3, 0, 0), (2, 0, 0)], (1, 1, 32)
+        self.assertEqual(oracle.outage_outcome([*healthy, target], []), "storage")
+        self.assertEqual(oracle.outage_outcome(healthy, [target]), "timeout")
+        for before, after in [(healthy, []), ([*healthy, target], [target]),
+                              (healthy, [(1, 0, 0)]), ([healthy[0]] * 2, [target])]:
+            self.assertIsNone(oracle.outage_outcome(before, after))
+
     def test_disconnect_requires_offline_storage_error_and_matching_packet(self):
         outage = {"id": 11, "container_id": "store", "running": False}
         q = {"id": 11, "round": 1, "worker": 0, "status": 1, "error_code": 32}

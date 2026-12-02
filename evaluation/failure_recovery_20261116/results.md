@@ -9,20 +9,21 @@ failed in the harness, or lacked the required observation does not count.
 ## Search (S1–S4)
 
 The historical `search_s1_store_*` names correspond to **S2**; `search_s2_*`
-corresponds to **S1**. The [original run](search-sift1m/run-001/verdict.json)
-predates the strict S2/S4 checks. Its case-level verdicts do not supersede the
-branch-level observations below.
+corresponds to **S1**. The table reports the Search-specific replays (2026-12-02);
+integrated regression is pending. Evidence on SDR under
+`/mnt/sptag-nvme/sptag-experiments/`: `sptag-s2s4-5a55ebc5/run/` and, for
+disconnect and recovery, `search-recovery-36cf8498/run/`.
 
 | ID | Fault branch | Result | Observation / evidence |
 |---|---|---|---|
 | S1 | Exhaust query threads at admission | PASS | `search_s2_resource_rejection`: real thread creation failed with EAGAIN; the worker returned a resource error. |
-| S1 | Kill worker during query | PASS | `search_s2_node_crash`: SIGKILL during posting read; two replies, dispatcher timeout. The old runner separately failed a ring-ACK check; prior ring delivery does not measure worker liveness. |
+| S1 | Kill worker during query | PASS | `search_s2_node_crash`: SIGKILL during posting read; two workers replied and the dispatcher timed out. |
 | S2 | Fail posting read | PASS | `search_s1_store_error`: target worker returned a storage error; the other two succeeded. Retry matched baseline ranks and sampled index state. |
 | S2 | Lose successful read reply | PASS | `search_s1_store_reply_lost`: worker reported a storage error; retry matched baseline ranks and sampled index state. |
-| S2 | Disconnect TiKV | VIOLATION | In `s2-h4-f6d0254e/run`, four target BatchGets failed, two healthy workers replied, and dispatch expired at 45 s. The target entered per-key Get retry and sent no error before reconnect (145 s harness cutoff). `ExtraTiKVController.h:549–594,980–992` explains why: while transport stays disconnected, Get retries without a limit; the bounded branch requires a received region error. Thus sustained disconnect cannot produce the required worker storage-error response. The dispatcher timeout is not a worker error or an assumed worker deadline. |
+| S2 | Disconnect TiKV | PASS | The target returned `DiskIOFail` while TiKV was still stopped. After restart, an independent client read the same 8,272-byte posting; the first recovery round matched control on all 30 queries. |
 | S3 | Drop completed result | PASS | `search_s3_dispatch_result_lost`: dispatcher timed out; retry of the same queries reproduced the control rankings at the workers. |
-| S4 | Aggregate one failed worker (resource / storage) | VIOLATION | `WaitForAllResults` returned two successful timings but no error status distinguishing resource from storage failure. The strict `search_s1_store_error` and `search_s1_store_reply_lost` reruns each failed only `round1.S4.caller_reports_outcome` (38/39 checks passed): the S2 worker and retry checks passed in both. |
-| S4 | Aggregate one missing worker | VIOLATION | In the strict S1 worker-death and S3 dropped-result runs, two workers succeeded, but the public wait returned empty timings without a successful count or timeout status. In both runs the only failed check was `round1.S4.caller_reports_outcome`. |
+| S4 | Aggregate one failed worker (resource / storage) | PASS | The caller reported two successes and distinguished `resource` on thread exhaustion from `storage` on posting-read failure, including disconnect. |
+| S4 | Aggregate one missing worker | PASS | On both worker death and dropped result, the caller reported `timeout` and retained the two successful workers' timings. |
 
 ## Insert (I1–I8)
 

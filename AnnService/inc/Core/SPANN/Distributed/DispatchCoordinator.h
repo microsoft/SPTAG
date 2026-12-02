@@ -13,7 +13,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
-#include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -51,6 +51,31 @@ namespace SPTAG::SPANN {
         };
 
         using DispatchCallback = std::function<DispatchResult(const DispatchCommand&)>;
+
+        struct DispatchSummary {
+            bool known = false;
+            bool timedOut = false;
+            std::vector<double> wallTimes; // Successful replies only, including on timeout.
+            std::map<int, std::int32_t> workerErrors;
+            std::set<int> unavailableNodes;
+            std::set<int> missingNodes;
+
+            const char* Outcome() const {
+                if (!known) return "unknown";
+                if (timedOut) return "timeout";
+                if (!unavailableNodes.empty()) return "unavailable";
+                if (workerErrors.empty()) return "success";
+                const auto code = workerErrors.begin()->second;
+                for (const auto& error : workerErrors)
+                    if (error.second != code) return "worker_error";
+                if (code == static_cast<int>(ErrorCode::MemoryOverFlow)) return "resource";
+                if (code == static_cast<int>(ErrorCode::DiskIOFail)) return "storage";
+                return "worker_error";
+            }
+            bool Succeeded() const {
+                return known && !timedOut && unavailableNodes.empty() && workerErrors.empty();
+            }
+        };
 
         DispatchCoordinator() = default;
 
@@ -110,13 +135,12 @@ namespace SPTAG::SPANN {
 
             // Set up pending state for collecting results (not for Stop / Heartbeat)
             if (type != DispatchCommand::Type::Stop &&
-                type != DispatchCommand::Type::Heartbeat &&
-                remoteWorkers > 0) {
+                type != DispatchCommand::Type::Heartbeat) {
                 auto state = std::make_shared<PendingDispatch>();
 #ifdef SPTAG_FAILURE_TESTS
                 state->isSearch = type == DispatchCommand::Type::Search;
 #endif
-                state->remaining.store(remoteWorkers);
+                state->round = round;
                 for (int i = 0; i < numNodes; i++) {
                     if (!shouldSkip(i)) state->pendingNodes.insert(i);
                 }
@@ -140,10 +164,11 @@ namespace SPTAG::SPANN {
                         std::lock_guard<std::mutex> lock(m_dispatchMutex);
                         auto it = m_pendingDispatches.find(dispatchId);
                         if (it != m_pendingDispatches.end()) {
-                            it->second->errors++;
-                            if (it->second->remaining.fetch_sub(1) == 1) {
-                                it->second->done.set_value();
-                            }
+                            auto& state = *it->second;
+                            std::lock_guard<std::mutex> stateLock(state.mutex);
+                            state.pendingNodes.erase(i);
+                            state.summary.unavailableNodes.insert(i);
+                            if (state.pendingNodes.empty()) state.done.notify_all();
                         }
                     }
                     continue;
@@ -174,9 +199,7 @@ namespace SPTAG::SPANN {
             return dispatchId;
         }
 
-        /// Wait for all workers to report results for a dispatch.
-        /// Returns collected wall times from workers. Empty on timeout.
-        std::vector<double> WaitForAllResults(std::uint64_t dispatchId, int timeoutSec = 300) {
+        DispatchSummary WaitForDispatchResult(std::uint64_t dispatchId, int timeoutSec = 300) {
             std::shared_ptr<PendingDispatch> state;
             {
                 std::lock_guard<std::mutex> lock(m_dispatchMutex);
@@ -185,41 +208,44 @@ namespace SPTAG::SPANN {
                 state = it->second;
             }
 
-            auto future = state->done.get_future();
-            auto status = future.wait_for(std::chrono::seconds(timeoutSec));
+            DispatchSummary result;
+            {
+                std::unique_lock<std::mutex> lock(state->mutex);
+                bool complete = state->done.wait_for(lock, std::chrono::seconds(timeoutSec),
+                    [&] { return state->pendingNodes.empty(); });
+                result = state->summary;
+                result.known = true;
+                result.timedOut = !complete;
+                result.missingNodes = state->pendingNodes;
+            }
 
             {
                 std::lock_guard<std::mutex> lock(m_dispatchMutex);
                 m_pendingDispatches.erase(dispatchId);
             }
 
-            if (status == std::future_status::timeout) {
+            if (result.timedOut) {
 #ifdef SPTAG_FAILURE_TESTS
                 if (state->isSearch) FailureTest::Hit("search.dispatch.timeout", dispatchId);
                 else FailureTest::Hit("insert.dispatch.timeout", dispatchId);
 #endif
                 std::string nodeList;
-                {
-                    std::lock_guard<std::mutex> lock(state->mutex);
-                    for (int n : state->pendingNodes) {
-                        if (!nodeList.empty()) nodeList += ",";
-                        nodeList += std::to_string(n);
-                    }
+                for (int n : result.missingNodes) {
+                    if (!nodeList.empty()) nodeList += ",";
+                    nodeList += std::to_string(n);
                 }
                 SPTAGLIB_LOG(Helper::LogLevel::LL_Error,
                     "DispatchCoordinator: Timeout waiting for results (id=%llu, %d remaining, nodes=[%s])\n",
-                    (unsigned long long)dispatchId, state->remaining.load(), nodeList.c_str());
-                return {};
+                    (unsigned long long)dispatchId, (int)result.missingNodes.size(), nodeList.c_str());
             }
 
-            if (state->errors > 0) {
-                SPTAGLIB_LOG(Helper::LogLevel::LL_Warning,
-                    "DispatchCoordinator: Dispatch %llu completed with %d errors\n",
-                    (unsigned long long)dispatchId, (int)state->errors);
-            }
+            return result;
+        }
 
-            std::lock_guard<std::mutex> lock(state->mutex);
-            return state->wallTimes;
+        // Legacy timing-only callers historically received no samples on timeout.
+        std::vector<double> WaitForAllResults(std::uint64_t dispatchId, int timeoutSec = 300) {
+            auto result = WaitForDispatchResult(dispatchId, timeoutSec);
+            return result.timedOut ? std::vector<double>{} : std::move(result.wallTimes);
         }
 
         // ---- Worker side ----
@@ -354,25 +380,19 @@ namespace SPTAG::SPANN {
                     return;
             }
 #endif
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (result.m_round != state->round || !state->pendingNodes.erase(result.m_nodeIndex))
+                return; // A duplicate or unexpected reply cannot complete another worker's slot.
             if (result.m_status != DispatchResult::Status::Success) {
-                state->errors++;
+                state->summary.workerErrors.emplace(result.m_nodeIndex, result.m_errorCode);
                 SPTAGLIB_LOG(Helper::LogLevel::LL_Error,
                     "DispatchCoordinator: dispatch %llu node=%d failed errorCode=%d\n",
                     (unsigned long long)result.m_dispatchId, result.m_nodeIndex,
                     (int)result.m_errorCode);
+            } else {
+                state->summary.wallTimes.push_back(result.m_wallTime);
             }
-
-            {
-                std::lock_guard<std::mutex> lock(state->mutex);
-                if (result.m_status == DispatchResult::Status::Success)
-                    state->wallTimes.push_back(result.m_wallTime);
-                if (result.m_nodeIndex >= 0)
-                    state->pendingNodes.erase(result.m_nodeIndex);
-            }
-
-            if (state->remaining.fetch_sub(1) == 1) {
-                state->done.set_value();
-            }
+            if (state->pendingNodes.empty()) state->done.notify_all();
         }
 
     private:
@@ -380,11 +400,10 @@ namespace SPTAG::SPANN {
 #ifdef SPTAG_FAILURE_TESTS
             bool isSearch = false;
 #endif
-            std::atomic<int> remaining{0};
-            std::atomic<int> errors{0};
-            std::promise<void> done;
+            std::uint32_t round = 0;
+            std::condition_variable done;
             std::mutex mutex;
-            std::vector<double> wallTimes;
+            DispatchSummary summary;
             std::set<int> pendingNodes;  // nodes that haven't responded yet
         };
 

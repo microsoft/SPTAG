@@ -236,6 +236,7 @@ namespace SPTAG::SPANN
         struct AsyncTagBase {
             std::shared_ptr<AsyncBatch> batch;
             std::atomic<int>* result_slot = nullptr;   // optional
+            int failureResult = 0;
             std::string keyForCacheInvalidation;
             TiKVIO* owner = nullptr;
             virtual ~AsyncTagBase() = default;
@@ -327,7 +328,10 @@ namespace SPTAG::SPANN
 #ifdef SPTAG_FAILURE_TESTS
                 if (postingRead && !status.ok()) FailureTest::Hit("tikv.raw-batch-get.grpc-error", int(status.error_code()));
 #endif
-                if (!ok || !status.ok()) return false;
+                if (!ok || !status.ok()) {
+                    failureResult = -1;
+                    return false;
+                }
                 if (response.has_region_error()) {
                     if (owner) {
                         for (auto& kv : keys) owner->InvalidateRegionCache(kv.second);
@@ -546,7 +550,7 @@ namespace SPTAG::SPANN
         {
             std::string prefixedKey = MakePrefixedKey(key);
 
-            for (int attempt = 0; ; attempt++) {
+            for (int attempt = 0; attempt <= 10; attempt++) {
                 auto stub = GetStubForKey(prefixedKey);
                 if (!stub) { RetryBackoff(attempt); continue; }
 
@@ -592,6 +596,7 @@ namespace SPTAG::SPANN
                 *value = response.value();
                 return ErrorCode::Success;
             }
+            return ErrorCode::Fail;
         }
 
         ErrorCode Get(const SizeType key, std::string* value,
@@ -977,7 +982,14 @@ namespace SPTAG::SPANN
                 static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::high_resolution_clock::now() - waitBegin).count()));
 
-            int failCount = 0;
+            // A transport failure is not evidence that individual keys are missing.
+            // Let the caller retry the query rather than retrying every key serially.
+            for (size_t i = 0; i < groups.size(); i++) {
+                if (okFlags[i].load(std::memory_order_acquire) < 0) {
+                    for (const auto& key : groups[i].keys) InvalidateRegionCache(key.second);
+                    return ErrorCode::Fail;
+                }
+            }
             for (size_t i = 0; i < groups.size(); i++) {
                 if (okFlags[i].load(std::memory_order_acquire) == 1) continue;
                 for (auto& [idx, pkey] : groups[i].keys) {
@@ -987,7 +999,7 @@ namespace SPTAG::SPANN
                     if (ret == ErrorCode::Success) {
                         tmpValues[idx] = std::move(val);
                     } else if (ret != ErrorCode::Key_NotFound) {
-                        failCount++;
+                        return ret;
                     }
                 }
             }
@@ -1002,7 +1014,7 @@ namespace SPTAG::SPANN
                 values[i].SetAvailableSize(static_cast<int>(val.size()));
             }
 
-            return failCount == 0 ? ErrorCode::Success : ErrorCode::Fail;
+            return ErrorCode::Success;
         }
 
         ErrorCode MultiGet(const std::vector<std::string>& keys,
@@ -2982,7 +2994,7 @@ namespace SPTAG::SPANN
                 bool success = t->OnComplete(ok);
                 if (t->releaseAsyncPermit) ReleaseAsyncRpcPermit();
                 if (t->result_slot) {
-                    t->result_slot->store(success ? 1 : 0, std::memory_order_release);
+                    t->result_slot->store(success ? 1 : t->failureResult, std::memory_order_release);
                 }
                 if (t->batch) t->batch->Done(success);
                 delete t;

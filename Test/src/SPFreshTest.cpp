@@ -833,10 +833,11 @@ void BenchmarkQueryPerformance(std::shared_ptr<VectorIndex> &index, std::shared_
             router->FlushRemoteMerges();
         }
         // Collect worker timings via TCP; QPS is governed by the slowest node.
-        auto workerTimes = dispatcher->WaitForAllResults(dispatchId, 300);
-        if (workerTimes.size() != static_cast<size_t>(nodeCount - 1))
-            throw std::runtime_error("Search round missing successful worker results");
-        for (double wt : workerTimes) {
+        auto dispatch = dispatcher->WaitForDispatchResult(dispatchId, 300);
+        if (!dispatch.Succeeded() || dispatch.wallTimes.size() != static_cast<size_t>(nodeCount - 1))
+            throw std::runtime_error(std::string("Search round: ") + dispatch.Outcome() +
+                                     ", successful workers=" + std::to_string(dispatch.wallTimes.size()));
+        for (double wt : dispatch.wallTimes) {
             batchLatency = std::max(batchLatency, static_cast<float>(wt));
         }
         SPTAGLIB_LOG(Helper::LogLevel::LL_Info,

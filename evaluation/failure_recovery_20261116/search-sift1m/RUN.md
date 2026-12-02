@@ -23,7 +23,7 @@ The build container exits before search. One independent control uses exactly th
 | `search_s1_store_error` | Worker 0 pre-read DiskIOFail packet; two healthy successes |
 | `search_s1_store_reply_lost` | Worker 0 post-read DiskIOFail packet; two healthy successes |
 | `search_s1_store_disconnect` | Owned TiKV stopped during posting RPC; two healthy successes; target storage-error packet (possibly late) |
-| `search_s1_store_deadline` | Owned TiKV paused, actual gRPC deadline; two healthy successes; dispatch timeout |
+| `search_s1_store_deadline` | Owned TiKV paused, posting BatchGet gRPC `DEADLINE_EXCEEDED`; two healthy successes. A prompt target DiskIOFail packet requires caller `storage`; a target error packet after dispatch expiry requires caller `timeout` with node 1 missing. |
 | `search_s2_resource_rejection` | Worker 0 thread constructor reports EAGAIN under PID cap, error packet; two healthy successes |
 | `search_s2_node_crash` | Worker 0 is killed inside a posting read. Two workers reply and the dispatch times out. S1 does not require eviction at the request deadline. |
 | `search_s3_dispatch_result_lost` | Worker 0 completed query, suppressed outbound result; two healthy successes; dispatch timeout |
@@ -34,10 +34,15 @@ For S2 disconnect, keep TiKV offline through the target worker's terminal
 result. `first/before-reconnect.json` records the stopped store and the
 target's result, or `target: null` if it was still absent at observation.
 A failed BatchGet or expired dispatcher wait alone does not establish S2.
+For both outages, after starting/unpausing that same container, a separate
+`sift-store-probe` client reads a layer-zero posting in the run's build prefix.
+It must match the pre-fault head, byte count and hash before the controller
+publishes `first/restored`. Only the probe polls; the original workers receive
+one round-2 Search, without client warmup or a query retry loop.
 For S4, compare the actual public wait return against the required
-successful-worker count and outcome, separately from the packets. The current
-timings-only API does not satisfy this contract.
+successful-worker count and outcome, separately from the packets. The driver
+records `WaitForDispatchResult` directly, including partial replies on timeout.
 
-`verdict.json` gives the suite status and paths to per-case verdicts. Native round and worker JSON files, event streams, raw dispatcher logs, `controller.jsonl`, and `manifest.json` retain the evidence. A valid explicit error returns two healthy timings; the dispatcher timeout returns **no** timings even though two healthy worker packets were decoded. Worker recall@10 is the fraction of top-10 official neighbors returned, with ranked IDs compared against the independent control on identical query IDs. These IDs are observed at workers, not returned in dispatch packets. Index invariants cover cardinality, head mapping and 16 sampled postings; not a full database comparison. `VIOLATION` is a failed acceptance check; `HARNESS_ERROR` means the run or evidence could not establish the check. Both yield nonzero exit.
+`verdict.json` gives the suite status and paths to per-case verdicts. Native round and worker JSON files, event streams, raw dispatcher logs, `controller.jsonl`, and `manifest.json` retain the evidence. With two healthy replies, an explicit error and a timeout both retain two timings; the public outcome distinguishes them. Historical timing-only waits discarded partial samples on timeout. Worker recall@10 is the fraction of top-10 official neighbors returned, with ranked IDs compared against the independent control on identical query IDs. These IDs are observed at workers, not returned in dispatch packets. Index invariants cover cardinality, head mapping and 16 sampled postings; not a full database comparison. `VIOLATION` is a failed acceptance check; `HARNESS_ERROR` means the run or evidence could not establish the check. Both yield nonzero exit.
 
 Oracle unit tests (not integration evidence): `python3 -B -m unittest discover -s "$bench" -p test_acceptance.py`.

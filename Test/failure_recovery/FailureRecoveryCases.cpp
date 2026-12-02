@@ -143,6 +143,7 @@ int main(int argc, char** argv) {
         fs::create_directories(root);
         EventsTo(root / (mode + "-events.jsonl"));
         if (mode == "sift-build") SiftBuild(pd, prefix);
+        else if (mode == "sift-store-probe") SiftStoreProbe(pd, prefix, root);
         else if (mode == "sift-insert-build") SiftBuild(pd, prefix, kSiftInsertBaseCount);
         else if (mode.rfind("sift-split-", 0) == 0) {
             Require(SiftSplitCase(scenario), "unknown SIFT split case");
