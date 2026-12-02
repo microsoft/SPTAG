@@ -1013,9 +1013,15 @@ namespace SPTAG::SPANN {
                 blob.resize(static_cast<size_t>(
                     end - reinterpret_cast<const std::uint8_t*>(blob.data())));
                 if (wal->Put(batchID, blob)) {
+#ifdef SPTAG_FAILURE_TESTS
+                    FailureTest::Hit("remote.wal-durable", batchID);
+#endif
                     m_walPendingItems.fetch_add(total, std::memory_order_relaxed);
                     SendBatchAppendResponse(packet,
                         static_cast<std::uint32_t>(total), 0);
+#ifdef SPTAG_FAILURE_TESTS
+                    FailureTest::Hit("remote.accepted", batchID);
+#endif
                     SubmitBatchItems(batchReq, batchID,
                                      /*sendResponse=*/false, /*ackPacket=*/nullptr);
                     return;
@@ -1720,6 +1726,9 @@ namespace SPTAG::SPANN {
                         m_ops->SendBatchAppendResponse(
                             *m_replyPacket, m_success->load(), m_fail->load());
                     } else if (m_batchID != 0) {
+#ifdef SPTAG_FAILURE_TESTS
+                        FailureTest::Hit("remote.before-wal-delete", m_batchID);
+#endif
                         auto wal = m_ops->GetBatchAppendWAL();
                         if (wal) wal->Delete(m_batchID);
                         m_ops->NoteWalPendingItemsDrained(m_batchReq->m_items.size());

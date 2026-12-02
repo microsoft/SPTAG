@@ -1,30 +1,55 @@
-# Failure recovery: SIFT1M acceptance results
+# Failure recovery: results by fault boundary
 
-**17 cases: 10 PASS, 7 VIOLATION, 0 HARNESS_ERROR.** Each row is one three-worker test on real TiKV;
-repeats and small-fixture diagnostics are not counted. PASS means the observed
-behavior met the contract, which can include an expected error or timeout.
+The IDs and fault branches below follow [FAULT_INJECTION.md](FAULT_INJECTION.md).
+Each fault branch has exactly one result: **PASS**, **VIOLATION** or **NOT RUN**.
+PASS and VIOLATION require a witnessed fault and evidence that decides the named
+requirement. NOT RUN means no qualifying test: an attempt that missed the cut,
+failed in the harness, or lacked the required observation does not count.
 
-| Operation | Test | Result | What happened |
+## Search (S1–S4)
+
+The historical `search_s1_store_*` names correspond to **S2**; `search_s2_*`
+corresponds to **S1**. The [original run](search-sift1m/run-001/verdict.json)
+predates the strict S2/S4 checks. Its case-level verdicts do not supersede the
+branch-level observations below.
+
+| ID | Fault branch | Result | Observation / evidence |
 |---|---|---|---|
-| Search | `control` | PASS | All three workers completed the 10,000 official queries on the 1M-vector index; the recall check passed. |
-| Search | `search_s1_store_error` | PASS | Posting read failed before execution. Worker 0 reported an error; the other two reported success. |
-| Search | `search_s1_store_reply_lost` | PASS | Posting read completed but its result was lost. Worker 0 reported an error; the other two reported success. |
-| Search | `search_s1_store_disconnect` | PASS | TiKV was stopped during worker 0's read. Two workers replied; the dispatcher timed out. |
-| Search | `search_s1_store_deadline` | PASS | TiKV was paused. The read hit its gRPC deadline; two workers replied and the dispatcher timed out. |
-| Search | `search_s2_resource_rejection` | PASS | Worker 0 could not create a thread under its PID limit and reported an error; the other two succeeded. |
-| Search | `search_s2_node_crash` | **VIOLATION** | After worker 0 was killed, two workers replied and the dispatcher timed out as expected. The ring still had 3 nodes and `AllWorkersAcked()` stayed true at the deadline. That flag records prior ring delivery, not liveness; the retry used a new dispatcher. |
-| Search | `search_s3_dispatch_result_lost` | PASS | Worker 0 finished but its result was dropped. Two workers replied; the dispatcher timed out. |
-| Insert | `control` | PASS | All 5 inputs persisted, distributed 1/2/2 across owners, with one live VID per input. |
-| Insert | `request_not_delivered` | **VIOLATION** | One owner never received the request. Only 3/5 inputs persisted; worker 0 reported success despite the failed flush. |
-| Insert | `before_commit` | **VIOLATION** | Only 3/5 persisted, but worker 0 reported success. After redispatch, each of those 3 inputs had two live VIDs. |
-| Insert | `partial_commit` | **VIOLATION** | The target persisted only one of its two inputs (4/5 overall). Worker 0 reported success despite the failed flush. |
-| Insert | `after_commit` | **VIOLATION** | All 5 persisted, but the flush returned an error that worker 0 reported as success. |
-| Insert | `receiver_crash` | **VIOLATION** | The target was killed before applying its two inputs. Only 3/5 persisted; worker 0 reported success. |
-| Insert | `flush_barrier` | PASS | Dispatch did not complete while the receiver was paused before apply. After release, all 5 persisted exactly once. |
-| Insert | `response_lost` | PASS | An RPC retransmission preserved one live VID per input. Two inputs had an extra physical copy; this is a logical-identity pass, not physical deduplication. |
-| Insert | `unknown_written` | **VIOLATION** | All 5 persisted before the dispatcher timed out. Redispatch gave every input a second live VID. |
+| S1 | Exhaust query threads at admission | PASS | `search_s2_resource_rejection`: real thread creation failed with EAGAIN; the worker returned a resource error. |
+| S1 | Kill worker during query | PASS | `search_s2_node_crash`: SIGKILL during posting read; two replies, dispatcher timeout. The old runner separately failed a ring-ACK check; prior ring delivery does not measure worker liveness. |
+| S2 | Fail posting read | PASS | `search_s1_store_error`: target worker returned a storage error; the other two succeeded. Retry matched baseline ranks and sampled index state. |
+| S2 | Lose successful read reply | PASS | `search_s1_store_reply_lost`: worker reported a storage error; retry matched baseline ranks and sampled index state. |
+| S2 | Disconnect TiKV | VIOLATION | In `s2-h4-f6d0254e/run`, four target BatchGets failed, two healthy workers replied, and dispatch expired at 45 s. The target entered per-key Get retry and sent no error before reconnect (145 s harness cutoff). `ExtraTiKVController.h:549–594,980–992` explains why: while transport stays disconnected, Get retries without a limit; the bounded branch requires a received region error. Thus sustained disconnect cannot produce the required worker storage-error response. The dispatcher timeout is not a worker error or an assumed worker deadline. |
+| S3 | Drop completed result | PASS | `search_s3_dispatch_result_lost`: dispatcher timed out; retry of the same queries reproduced the control rankings at the workers. |
+| S4 | Aggregate one failed worker (resource / storage) | VIOLATION | `WaitForAllResults` returned two successful timings but no error status distinguishing resource from storage failure. The strict `search_s1_store_error` and `search_s1_store_reply_lost` reruns each failed only `round1.S4.caller_reports_outcome` (38/39 checks passed): the S2 worker and retry checks passed in both. |
+| S4 | Aggregate one missing worker | VIOLATION | In the strict S1 worker-death and S3 dropped-result runs, two workers succeeded, but the public wait returned empty timings without a successful count or timeout status. In both runs the only failed check was `round1.S4.caller_reports_outcome`. |
 
-Insert checks use five held-out vectors against a 900k-vector index and an
-independent reader of durable TiKV data. “Reported success” refers to the
-worker result received by the dispatcher, not an external client acknowledgment.
-The [Insert verdict summary](insert-sift1m/insert-results.json) lists the per-case evidence paths.
+## Insert (I1–I8)
+
+Five real inputs routed 1/2/2 across owners on a 900k-vector index. An
+independent reader inspected persisted TiKV postings. A successful worker
+packet is not an external-client ACK. See the [original run](insert-sift1m/insert-results.json)
+and the [I4 readback and replay evidence](insert-sift1m/i4-sdr-verdict.json).
+
+| ID | Fault branch | Result | Observation / evidence |
+|---|---|---|---|
+| I1 | Delay Delete; route to retired head | VIOLATION | `merge_stale`: sender routed VID 900001 to retired head 52. The receiver queued reassignment on the miss; dispatch reported success without all records reachable, including at final inspection. |
+| I2 | Local append: before first write | VIOLATION | `local_before_write`: five distinct local heads, zero remote sends. No new row persisted. AddIndex returned a storage error; the worker returned success. |
+| I2 | Local append: after one target | VIOLATION | `local_partial_write`: the adapter wrote one actual posting before returning failure. Independent readback found 1/5 inputs, prior records intact. Worker returned success. |
+| I2 | Local append: after successful write | VIOLATION | `local_after_write`: all 5/5 persisted but the local operation returned a storage error. Worker hid that error. |
+| I2 | Retry after each local write cut | VIOLATION | All three `local_*_retry` runs assigned different VIDs on redispatch. After partial or full first writes, readback found multiple live identities for a retried input; before the first write, the mapping changed but no live duplicate was observed. |
+| I3 | Lose outbound chunk through exhaustion | VIOLATION | `request_not_delivered`: no matching receive; only 3/5 persisted. Flush failed, but the worker reported success. |
+| I3 | Retransmit after a lost request | PASS | `request_retry`: the dropped request was retried and all five inputs were present. |
+| I3 | Crash sender with chunk outstanding | PASS | `sender_crash_retry`: dispatcher timed out with origin missing; after restart, retry of the original inputs passed the persisted-record checks. |
+| I4 | Publish child before owner applies Add | PASS | In two independent `split_visibility` runs, held-out SIFT row 7 routed to published child 608895 while the owner was paused before Add. On the actual miss, the receiver reassigned VID 900000 to head 871433. A fresh reader verified its payload; all three workers converged. The sender reopened its own splitter checkpoint, not a cold peer reconstructed solely from publication. Evidence: `i4-f6d0254e/i4-run-{04,05}.tgz`. |
+| I5 | Reassign races remote append on same head | PASS | `reassign_conflict`: both operations targeted head 55315; after contention the independent readback found both effective records. |
+| I6 | Kill receiver before apply | VIOLATION | `receiver_crash`: SIGKILL; neither target row was written, 3/5 persisted, but the origin reported success. Restart/retry safety not established. |
+| I6 | Kill during partial apply | VIOLATION | `receiver_crash_partial`: confirmed one of two target rows durable, then SIGKILL before the response. Independent inspection found 4/5 inputs. Origin flush failed but worker reported success. The test adapter exposes the cut with one real single-key write; this does not assert partial atomicity of native TiKV MultiMerge. |
+| I6 | Kill after durable apply | VIOLATION | `receiver_crash_written`: both target rows durable before SIGKILL, no response sent, 5/5 inputs persisted. Origin flush failed but worker reported success without confirmation. |
+| I6 | Retry after the three synchronous receiver crash cuts | PASS | `receiver_crash_retry`, `receiver_crash_partial_retry`, `receiver_crash_written_retry`: after restart, redispatch of the original inputs passed the live-identity and placement checks in all three runs. This does not excuse the first dispatch's false success. |
+| I6 | Recover durable receiver WAL on restart | PASS | `receiver_crash_wal_retry`: the receiver's batch was present in the WAL before restart. Replay checks ran before redispatch; the WAL was empty and the retry passed. |
+| I7 | Lose batch response after write | PASS | `response_lost`: retransmission left one live VID per input. Two inputs had an extra physical copy, not a second logical identity. |
+| I8 | Local slice done, remote work outstanding | PASS | `flush_barrier`: dispatcher did not finish during the pause. After release, all five records persisted exactly once. |
+| I8 | Final status when remote flush fails | VIOLATION | `before_commit`: 3/5 persisted; `partial_commit`: 4/5. Both returned successful worker packets. In `after_commit` all 5 persisted, but the worker still hid a failed flush. |
+| I8 | Fallback-generated work still queued | VIOLATION | `fallback_barrier`: dispatch returned success while the receiver's derived append was held. Not all records were reachable at return or at final inspection. |
+| I8 | Receiver WAL admission versus final success | VIOLATION | `receiver_crash_wal_retry`: the first dispatch reported success when not all five records were reachable. Durable WAL admission and later replay did not make that first success valid. |

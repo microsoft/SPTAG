@@ -1,0 +1,35 @@
+{
+  "case": "split_visibility",
+  "status": "PASS",
+  "run_id": "sptag-fr-612674e931e2",
+  "tikv_prefix": "sift1m-sptag-fr-bebc16cc78ca",
+  "evidence": {
+    "checks": {
+      "worker0_converged": true,
+      "worker1_converged": true,
+      "worker2_converged": true,
+      "miss_queued_for_reassign": true,
+      "old_postings_preserved": true,
+      "worker0_propagates_code": true,
+      "worker1_propagates_code": true,
+      "worker2_propagates_code": true,
+      "reachable_final": true,
+      "success_implies_reachable_at_result": true
+    },
+    "dispatch": 1,
+    "rpc": 1,
+    "sender": 0,
+    "owner": 1,
+    "head": 608895,
+    "vid": 900000,
+    "destinations": {
+      "900000": [
+        871433
+      ],
+      "900003": [
+        679236
+      ]
+    }
+  },
+  "elapsed_seconds": 211.52315004199772
+}

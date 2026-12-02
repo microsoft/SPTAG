@@ -1,0 +1,335 @@
+{
+  "case": "search_s1_store_disconnect",
+  "status": "PASS",
+  "evidence": {
+    "checks": {
+      "actual_store_outage_and_failed_batch_get": true,
+      "first.0.before.index_fingerprint": true,
+      "first.0.after.index_fingerprint": true,
+      "first.1.before.index_fingerprint": true,
+      "first.1.after.index_fingerprint": true,
+      "first.2.before.index_fingerprint": true,
+      "first.2.after.index_fingerprint": true,
+      "round0.identified_worker_packets": true,
+      "round0.three_registered_workers": true,
+      "round0.real_pending_dispatch_receipts": true,
+      "round0.deadline": true,
+      "round0.successful_timings_only": true,
+      "round0.worker0.status": true,
+      "round0.worker0.ranked_ids_match_control": true,
+      "round0.worker1.status": true,
+      "round0.worker1.ranked_ids_match_control": true,
+      "round0.worker2.status": true,
+      "round0.worker2.ranked_ids_match_control": true,
+      "round1.identified_worker_packets": true,
+      "round1.three_registered_workers": true,
+      "round1.real_pending_dispatch_receipts": true,
+      "round1.deadline": true,
+      "round1.successful_timings_only": true,
+      "round1.worker0.ranked_ids_match_control": true,
+      "round1.worker1.status": true,
+      "round1.worker1.ranked_ids_match_control": true,
+      "round1.worker2.status": true,
+      "round1.worker2.ranked_ids_match_control": true,
+      "round2.identified_worker_packets": true,
+      "round2.three_registered_workers": true,
+      "round2.real_pending_dispatch_receipts": true,
+      "round2.deadline": true,
+      "round2.successful_timings_only": true,
+      "round2.worker0.status": true,
+      "round2.worker0.ranked_ids_match_control": true,
+      "round2.worker1.status": true,
+      "round2.worker1.ranked_ids_match_control": true,
+      "round2.worker2.status": true,
+      "round2.worker2.ranked_ids_match_control": true
+    },
+    "rounds": [
+      {
+        "phase": "first",
+        "all_acked": true,
+        "crash_receipt_at_return": false,
+        "deadline_sec": 1800,
+        "id": 1,
+        "receipts": [
+          {
+            "point": "search.dispatch.received.0.0",
+            "sequence": 1
+          },
+          {
+            "point": "search.dispatch.received.0.0",
+            "sequence": 2
+          },
+          {
+            "point": "search.dispatch.received.0.0",
+            "sequence": 3
+          }
+        ],
+        "ring_nodes": 3,
+        "round": 0,
+        "wait_sec": 0.054004236,
+        "worker_times": [
+          0.049893,
+          0.049992,
+          0.053289
+        ],
+        "timed_out": false,
+        "received_node_status_error": [
+          [
+            3,
+            0,
+            0
+          ],
+          [
+            1,
+            0,
+            0
+          ],
+          [
+            2,
+            0,
+            0
+          ]
+        ],
+        "late_node_status_error": [],
+        "workers": {
+          "0": {
+            "status": 0,
+            "error_code": 0,
+            "recall": {
+              "queries": 10,
+              "hits": 65,
+              "denominator": 100,
+              "recall_at_10": 0.65
+            }
+          },
+          "1": {
+            "status": 0,
+            "error_code": 0,
+            "recall": {
+              "queries": 10,
+              "hits": 68,
+              "denominator": 100,
+              "recall_at_10": 0.68
+            }
+          },
+          "2": {
+            "status": 0,
+            "error_code": 0,
+            "recall": {
+              "queries": 10,
+              "hits": 79,
+              "denominator": 100,
+              "recall_at_10": 0.79
+            }
+          }
+        },
+        "worker_recall": {
+          "queries": 30,
+          "hits": 212,
+          "denominator": 300,
+          "recall_at_10": 0.7066666666666667
+        },
+        "independent_control_same_queries": {
+          "queries": 30,
+          "hits": 212,
+          "denominator": 300,
+          "recall_at_10": 0.7066666666666667
+        }
+      },
+      {
+        "phase": "first",
+        "all_acked": true,
+        "crash_receipt_at_return": false,
+        "deadline_sec": 45,
+        "id": 2,
+        "receipts": [
+          {
+            "point": "search.dispatch.received.0.0",
+            "sequence": 4
+          },
+          {
+            "point": "search.dispatch.received.0.0",
+            "sequence": 5
+          },
+          {
+            "point": "search.dispatch.timeout",
+            "sequence": 6
+          }
+        ],
+        "ring_nodes": 3,
+        "round": 1,
+        "wait_sec": 45.000170104,
+        "worker_times": [],
+        "timed_out": true,
+        "received_node_status_error": [
+          [
+            3,
+            0,
+            0
+          ],
+          [
+            2,
+            0,
+            0
+          ]
+        ],
+        "late_node_status_error": [
+          [
+            1,
+            0,
+            0
+          ]
+        ],
+        "workers": {
+          "0": {
+            "status": 0,
+            "error_code": 0,
+            "recall": {
+              "queries": 10,
+              "hits": 65,
+              "denominator": 100,
+              "recall_at_10": 0.65
+            }
+          },
+          "1": {
+            "status": 0,
+            "error_code": 0,
+            "recall": {
+              "queries": 10,
+              "hits": 68,
+              "denominator": 100,
+              "recall_at_10": 0.68
+            }
+          },
+          "2": {
+            "status": 0,
+            "error_code": 0,
+            "recall": {
+              "queries": 10,
+              "hits": 79,
+              "denominator": 100,
+              "recall_at_10": 0.79
+            }
+          }
+        },
+        "worker_recall": {
+          "queries": 30,
+          "hits": 212,
+          "denominator": 300,
+          "recall_at_10": 0.7066666666666667
+        },
+        "independent_control_same_queries": {
+          "queries": 30,
+          "hits": 212,
+          "denominator": 300,
+          "recall_at_10": 0.7066666666666667
+        }
+      },
+      {
+        "phase": "first",
+        "all_acked": true,
+        "crash_receipt_at_return": false,
+        "deadline_sec": 1800,
+        "id": 3,
+        "receipts": [
+          {
+            "point": "search.dispatch.received.0.0",
+            "sequence": 7
+          },
+          {
+            "point": "search.dispatch.received.0.0",
+            "sequence": 8
+          },
+          {
+            "point": "search.dispatch.received.0.0",
+            "sequence": 9
+          }
+        ],
+        "ring_nodes": 3,
+        "round": 2,
+        "wait_sec": 7.955800289,
+        "worker_times": [
+          0.032085,
+          0.217356,
+          7.954952
+        ],
+        "timed_out": false,
+        "received_node_status_error": [
+          [
+            1,
+            0,
+            0
+          ],
+          [
+            3,
+            0,
+            0
+          ],
+          [
+            2,
+            0,
+            0
+          ]
+        ],
+        "late_node_status_error": [],
+        "workers": {
+          "0": {
+            "status": 0,
+            "error_code": 0,
+            "recall": {
+              "queries": 10,
+              "hits": 65,
+              "denominator": 100,
+              "recall_at_10": 0.65
+            }
+          },
+          "1": {
+            "status": 0,
+            "error_code": 0,
+            "recall": {
+              "queries": 10,
+              "hits": 68,
+              "denominator": 100,
+              "recall_at_10": 0.68
+            }
+          },
+          "2": {
+            "status": 0,
+            "error_code": 0,
+            "recall": {
+              "queries": 10,
+              "hits": 79,
+              "denominator": 100,
+              "recall_at_10": 0.79
+            }
+          }
+        },
+        "worker_recall": {
+          "queries": 30,
+          "hits": 212,
+          "denominator": 300,
+          "recall_at_10": 0.7066666666666667
+        },
+        "independent_control_same_queries": {
+          "queries": 30,
+          "hits": 212,
+          "denominator": 300,
+          "recall_at_10": 0.7066666666666667
+        }
+      }
+    ],
+    "fault_point": "search.tikv.before-posting-rpc",
+    "roles": {
+      "dispatcher": "separate",
+      "target_worker": 0,
+      "worker_to_dispatch_node": {
+        "0": 1,
+        "1": 2,
+        "2": 3
+      }
+    },
+    "recovery": "same process group",
+    "scope": "decoded socket receipts vs dispatcher wait return; ranked IDs/recall at workers only"
+  },
+  "elapsed_seconds": 61.37098971498199
+}

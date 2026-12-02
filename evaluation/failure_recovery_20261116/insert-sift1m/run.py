@@ -4,6 +4,7 @@ import argparse
 import copy
 import importlib.util
 import json
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -13,7 +14,7 @@ import time
 
 import insert_data
 import cold
-from insert_oracle import CASES, evaluate
+from insert_oracle import CASES, RESTART, PROJECTION, evaluate
 
 SEARCH_DIR = Path(__file__).resolve().parents[1] / "search-sift1m"
 sys.path.insert(0, str(SEARCH_DIR))
@@ -50,6 +51,26 @@ class InsertRunner(search.SiftRunner):
         return name
 
     def native_role(self, role, alias, case):
+        if case == "split_visibility" and role.startswith("worker"):
+            producer = self.output / "producer"
+            sender = search.read(producer / "i4-route.json")["sender"]
+            if role == f"worker{sender}":
+                # Same worker identity reopens its own native split checkpoint.
+                # Others load the unmodified cold head files. Restore the normal
+                # Insert thresholds, not the producer's smaller split threshold.
+                original = self.index
+                private = original / "i4-sender"
+                private.mkdir()
+                (producer / "sender-index").rename(private / "index")
+                shutil.copyfile(original / "build.json", private / "build.json")
+                shutil.copyfile(original / "index/indexloader.ini", private / "index/indexloader.ini")
+                self.index = private
+                try:
+                    return self.launch(role, alias, self.output,
+                        ["/runtime/FailureRecoveryCases", "sift-insert-" + role, "pd:2379",
+                         self.prefix, "/case", case], self.args.worker_memory)
+                finally:
+                    self.index = original
         return self.launch(role, alias, self.output,
             ["/runtime/FailureRecoveryCases", "sift-insert-" + role, "pd:2379",
              self.prefix, "/case", case],
@@ -71,14 +92,99 @@ class InsertRunner(search.SiftRunner):
 
     def execute(self, case):
         self.case_deadline = time.monotonic() + self.args.timeout
+        if case in PROJECTION:
+            self.produce_topology(case)
+        first = RESTART.get(case, case)
+        self.dispatch(first)
+        if case in RESTART:
+            root = self.output
+            retry = root / "restart"
+            retry.mkdir()
+            save(retry / "retry-input.json", search.read(root / "ledger-1.json"))
+            if first=="receiver_crash_wal":
+                (retry/"expect-wal-replay").touch(exist_ok=False)
+            # Fresh compute processes, same live PD/TiKV IDs, namespace and index.
+            self.output = retry
+            try:
+                self.dispatch("control")
+            finally:
+                self.output = root
+
+    def produce_topology(self, case):
+        root = self.output / "producer"
+        root.mkdir()
+        op = "split" if case == "split_visibility" else "merge"
+        cold_index = self.index
+        if op == "split":
+            # SPANN SaveIndex(new_path) first checkpoints its configured /index/index.
+            # Keep even that implicit write out of the cold owner/third-worker files.
+            private = cold_index / "i4-producer"
+            private.mkdir()
+            shutil.copytree(cold_index / "index", private / "index")
+            shutil.copyfile(cold_index / "build.json", private / "build.json")
+            self.index = private
+        ini = self.index / "index" / "indexloader.ini"
+        original = ini.read_bytes()
+        try:
+            if op == "split":
+                text = original
+                for key, value in ((b"PostingPageLimit", b"1"), (b"PostingVectorLimit", b"0")):
+                    text, n = re.subn(rb"(?m)^" + key + rb"=\d+", key + b"=" + value, text)
+                    if n != 1:
+                        raise ValueError(f"ambiguous {key!r} in private index")
+                ini.write_bytes(text)
+            def start(role, alias):
+                i4_worker = op == "split" and role.startswith("worker")
+                return self.launch("producer-" + role, alias, root,
+                    ["/runtime/FailureRecoveryCases", f"sift-{'insert' if i4_worker else op}-{role}", "pd:2379",
+                     self.prefix, "/case", "i4_split_producer" if i4_worker else "control"], self.args.worker_memory)
+            driver = start("driver", "dispatcher")
+            self.wait(driver, (root / "driver-listening.json").is_file, "producer dispatcher")
+            workers = [start(f"worker{i}", f"worker{i}") for i in range(3)]
+            if op == "split":
+                # The driver can't reach its terminal barrier if a worker fails
+                # its route preflight. Surface that error rather than timing out.
+                while not (root / "driver.json").is_file():
+                    self.remaining()
+                    for name in [driver, *workers]:
+                        state = self.state(name)
+                        if not state["Running"] and state["ExitCode"] != 0:
+                            raise RuntimeError(f"I4 producer {name} exited {state['ExitCode']}")
+                    time.sleep(.5)
+            for name in [driver, *workers]:
+                self.wait_for_exit(name)
+                self.stop(name)
+            inspector = start("inspect", "inspector")
+            self.wait_for_exit(inspector)
+            self.stop(inspector)
+            save(root / "topology.json", self.topology)
+        finally:
+            self.index = cold_index
+
+    def dispatch(self, case):
         root = self.output
         driver = self.native_role("driver", "dispatcher", case)
         self.wait(driver, (root / "driver-listening.json").is_file, "dispatcher listener")
         workers = [self.native_role(f"worker{i}", f"worker{i}", case) for i in range(3)]
         for i, worker in enumerate(workers):
             self.wait(worker, (root / f"worker-{i}/ready.json").is_file, f"worker{i} readiness")
-        crash = case == "receiver_crash"
-        if crash or case == "flush_barrier":
+        crash = case.startswith("receiver_crash")
+        if case == "fallback_barrier":
+            self.wait(driver, (root / "derived-paused.json").is_file, "real derived Reassign")
+            owner = search.read(root / "worker-0/view.json")["owner"]
+            # The receiver may correctly defer its ACK until Reassign finishes;
+            # never wait indefinitely for an ACK in order to release that work.
+            # Hold through readback if the public wait completes prematurely.
+            until = time.monotonic() + 3
+            while time.monotonic() < until and not (root / "round-1.json").exists():
+                time.sleep(0.05)
+            done = (root / "round-1.json").exists()
+            if done:
+                self.wait(driver, (root / "at-result.json").is_file, "readback with derived work held")
+            save(root / "derived-barrier.json", {"round_finished": done, "receiver": owner,
+                 "receiver_sent_response": self.observed(root, f"sift-insert-worker{owner}", "remote.before-response")})
+            (root / "release-derived").touch(exist_ok=False)
+        if crash or case in ("flush_barrier", "sender_crash"):
             target = workers[1]
             paused = root / "worker-1/paused.json"
             self.wait(target, paused.is_file, "target inside remote apply")
@@ -87,7 +193,16 @@ class InsertRunner(search.SiftRunner):
             receipt = {"paused": search.read(paused), "container_id": self.owned(target),
                        "origin_finished": (root / "worker-0/result-1.json").exists(),
                        "dispatcher_finished": (root / "driver.json").exists()}
-            if crash:
+            if crash or case == "sender_crash":
+                if case=="receiver_crash_wal":
+                    self.wait(driver,(root/"driver.json").is_file,"dispatcher outcome at durable admission")
+                    receipt["dispatcher_finished"] = True
+                    receipt["origin_finished"] = (root/"worker-0/result-1.json").is_file()
+                if case == "sender_crash":
+                    self.wait(workers[2], lambda: self.observed(root, "sift-insert-worker2", "remote.before-response"),
+                              "second chunk independently applied")
+                    target = workers[0]
+                    receipt["container_id"] = self.owned(target)
                 self.mutate("kill", target, "--signal", "KILL")
                 code = int(self.docker("wait", self.ids[target]).stdout)
                 state = self.state(self.ids[target])
@@ -95,12 +210,14 @@ class InsertRunner(search.SiftRunner):
                 if code != 137 or state["OOMKilled"]:
                     raise ValueError("target did not exit via the requested SIGKILL")
                 save(root / "kill.json", receipt)
+                if case == "sender_crash":
+                    (root / "release").touch(exist_ok=False)
             else:
                 save(root / "barrier.json", receipt)
                 (root / "release").touch(exist_ok=False)
         self.wait_for_exit(driver)
         for i, worker in enumerate(workers):
-            if not (crash and i == 1):
+            if not ((crash and i == 1) or (case == "sender_crash" and i == 0)):
                 self.wait_for_exit(worker)
         for name in [driver, *workers]:
             self.stop(name)
@@ -109,11 +226,11 @@ class InsertRunner(search.SiftRunner):
         self.stop(inspector)
 
 
-def arguments(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+def arguments(argv=None, *, cases=CASES, description=__doc__):
+    p = argparse.ArgumentParser(description=description)
     p.add_argument("--data", type=Path, required=True, help="directory created by prepare.py")
     p.add_argument("--image", required=True, help="local Docker runtime image tag or digest")
-    p.add_argument("--case", dest="cases", action="append", choices=CASES,
+    p.add_argument("--case", dest="cases", action="append", choices=cases,
                    help="run one case (repeatable); default: all")
     p.add_argument("--baseline", "--cold-baseline", type=Path,
                    help="sealed, stopped pristine fixture (cold.json, index/, infrastructure/)")
@@ -142,11 +259,11 @@ def arguments(argv=None):
     return args
 
 
-def main(argv=None):
-    args = arguments(argv)
-    requested = args.cases or list(CASES)
-    if len(set(requested)) != len(requested) or set(requested) - set(CASES):
-        raise SystemExit(f"--case must be unique and one of: {', '.join(CASES)}")
+def main(argv=None, *, cases=CASES, runner_type=InsertRunner, oracle=evaluate, description=__doc__):
+    args = arguments(argv, cases=cases, description=description)
+    requested = args.cases or list(cases)
+    if len(set(requested)) != len(requested):
+        raise SystemExit("--case must be unique")
     args.output.mkdir(parents=True, exist_ok=False)
     results = []
     summary = {"status": "HARNESS_ERROR", "cases_requested": requested, "results": results}
@@ -182,7 +299,7 @@ def main(argv=None):
             local = copy.copy(args)
             local.output = args.output / case
             local.output.mkdir()
-            runner = InsertRunner(local, image, seal)
+            runner = runner_type(local, image, seal)
             result = {"case": case, "status": "HARNESS_ERROR", "run_id": runner.run_id,
                       "tikv_prefix": runner.prefix}
             started = time.monotonic()
@@ -191,7 +308,7 @@ def main(argv=None):
                 build = runner.bootstrap(case)
                 save(local.output / "build-manifest.json", build)
                 runner.execute(case)
-                passed, detail = evaluate(case, local.output, args.data)
+                passed, detail = oracle(case, local.output, args.data)
                 result.update(status="PASS" if passed else "VIOLATION", evidence=detail)
             except Exception as exc:
                 result["error"] = repr(exc)

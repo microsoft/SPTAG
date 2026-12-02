@@ -1,0 +1,55 @@
+{
+  "status": "VIOLATION",
+  "results": [
+    {
+      "case": "control",
+      "status": "PASS",
+      "verdict": "control/verdict.json"
+    },
+    {
+      "case": "search_s1_store_error",
+      "status": "PASS",
+      "verdict": "search_s1_store_error/verdict.json"
+    },
+    {
+      "case": "search_s1_store_reply_lost",
+      "status": "PASS",
+      "verdict": "search_s1_store_reply_lost/verdict.json"
+    },
+    {
+      "case": "search_s1_store_disconnect",
+      "status": "PASS",
+      "verdict": "search_s1_store_disconnect/verdict.json"
+    },
+    {
+      "case": "search_s1_store_deadline",
+      "status": "PASS",
+      "verdict": "search_s1_store_deadline/verdict.json"
+    },
+    {
+      "case": "search_s2_resource_rejection",
+      "status": "PASS",
+      "verdict": "search_s2_resource_rejection/verdict.json"
+    },
+    {
+      "case": "search_s2_node_crash",
+      "status": "VIOLATION",
+      "verdict": "search_s2_node_crash/verdict.json"
+    },
+    {
+      "case": "search_s3_dispatch_result_lost",
+      "status": "PASS",
+      "verdict": "search_s3_dispatch_result_lost/verdict.json"
+    }
+  ],
+  "cases_requested": [
+    "control",
+    "search_s1_store_error",
+    "search_s1_store_reply_lost",
+    "search_s1_store_disconnect",
+    "search_s1_store_deadline",
+    "search_s2_resource_rejection",
+    "search_s2_node_crash",
+    "search_s3_dispatch_result_lost"
+  ]
+}

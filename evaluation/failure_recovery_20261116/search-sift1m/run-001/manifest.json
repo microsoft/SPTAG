@@ -1,0 +1,28 @@
+{
+  "data": {
+    "base.fbin": {
+      "rows": 1000000,
+      "width": 128,
+      "sha256": "8c7b3d999ba3133f865af72df078f77c2d248fdb80571d7ea1f1bb8e1750658e"
+    },
+    "query.fbin": {
+      "rows": 10000,
+      "width": 128,
+      "sha256": "9b0082b67d0ac55b4c7d42216560344567ad87ce3e75a9d5214a0762f1c15d65"
+    },
+    "truth.ibin": {
+      "rows": 10000,
+      "width": 100,
+      "sha256": "b13dbf370590829050f554d747fbf79d43f6d81bd0f7d3b34f1483135af8ebcf"
+    }
+  },
+  "image": "sptag-search-sift1m:three",
+  "image_id": "sha256:e18259e5d9551ce4227ce1f63bb4dfa0cc93f6e64175c1c0fc5275cb333379cc",
+  "run_id": "sptag-fr-fce924142bc2",
+  "tikv_prefix": "sift1m-sptag-fr-fce924142bc2",
+  "cpus": 4,
+  "build_memory": "12g",
+  "worker_memory": "4g",
+  "min_control_recall_at_10": 0.0,
+  "watchdog_sec": 3600
+}

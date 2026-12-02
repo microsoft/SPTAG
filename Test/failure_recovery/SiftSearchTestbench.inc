@@ -221,7 +221,7 @@ void SiftDriver(const fs::path& output, const std::string& scenario, bool reopen
                 receipts.push_back({{"sequence", event.sequence}, {"point", event.point}});
         }
         rounds.push_back({{"round", round}, {"id", id}, {"deadline_sec", timeout}, {"wait_sec", seconds},
-                          {"worker_times", times}, {"receipts", receipts}, {"ring_nodes", dispatcher.GetHashRing()->NodeCount()},
+                          {"worker_times", times}, {"caller_result", times}, {"receipts", receipts}, {"ring_nodes", dispatcher.GetHashRing()->NodeCount()},
                           {"all_acked", dispatcher.AllWorkersAcked()}, {"crash_receipt_at_return", fs::exists(phase/"kill.json")}});
         Save(phase / ("round-" + std::to_string(round) + ".json"), rounds.back());
     };

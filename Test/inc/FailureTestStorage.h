@@ -18,6 +18,7 @@ class FaultStorage final : public Helper::KeyValueIO {
     using Requests = std::vector<Helper::AsyncReadRequest>*;
     using Buffer = Helper::PageBuffer<std::uint8_t>;
     std::shared_ptr<Helper::KeyValueIO> m_inner;
+    bool m_partialBatch;
 
     template <typename F>
     ErrorCode Invoke(const char* operation, std::int64_t subject, F call) {
@@ -30,7 +31,8 @@ class FaultStorage final : public Helper::KeyValueIO {
     }
 
 public:
-    explicit FaultStorage(std::shared_ptr<Helper::KeyValueIO> inner) : m_inner(std::move(inner)) {
+    explicit FaultStorage(std::shared_ptr<Helper::KeyValueIO> inner, bool partialBatch = false)
+        : m_inner(std::move(inner)), m_partialBatch(partialBatch) {
         if (!m_inner) throw std::invalid_argument("FaultStorage requires a real backend");
     }
     void ShutDown() override { m_inner->ShutDown(); }
@@ -87,7 +89,8 @@ public:
                          Timeout t, Requests r, std::vector<int>& sizes) override {
         return Invoke("multimerge", -1, [&] {
             // Explicit partial-commit model, not a claim about backend atomicity.
-            if (k.size() >= 2 && k.size() == v.size() && Hit("storage.multimerge.partial")) {
+            if (k.size() >= 2 && k.size() == v.size() &&
+                (m_partialBatch || Hit("storage.multimerge.partial"))) {
                 sizes.assign(k.size(), 0);
                 auto ec = m_inner->Merge(k.front(), v.front(), t, r, sizes.front());
                 if (ec != ErrorCode::Success) return ec;

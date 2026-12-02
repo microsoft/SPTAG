@@ -10,7 +10,8 @@ from unittest.mock import patch
 
 import insert_data
 import cold
-from insert_oracle import BASE, DIM, RECORD, evaluate
+from insert_oracle import BASE, DIM, RECORD, evaluate, outbound_deadline
+from pair_oracle import conflict_readback, effective
 
 
 class Acceptance(unittest.TestCase):
@@ -100,6 +101,105 @@ class Acceptance(unittest.TestCase):
         (self.root / "after-1.json").unlink()
         with self.assertRaises(FileNotFoundError):
             evaluate("control", self.root, self.root)
+
+    def test_loss_requires_deadline_and_retry_on_original_owner(self):
+        wait = "BatchAppendChunk -> node {} (resID={}, attempt={}, items=2) wait_start\n"
+        log = wait.format(2, 11, 1) + wait.format(3, 12, 1)
+        log += "Timeout waiting for batch response from node 2 (chunk=2 items, attempt=1, waited=4001ms)\n"
+        self.assertEqual(outbound_deadline(log, 11, {11,12}, False)["attempts"], [1])
+        self.assertEqual(outbound_deadline(log+wait.format(2,13,2),11,{11,12,13},True)["node"],2)
+        with self.assertRaisesRegex(ValueError,"wrong bounded attempt"):
+            outbound_deadline(log+wait.format(3,13,2),11,{11,12,13},True)
+
+    def test_sender_crash_is_not_a_completed_send_or_receiver_kill(self):
+        self.control()
+        def events(role):
+            return self.root/f"sift-insert-{role}-events.jsonl"
+        def load(role):
+            return list(map(json.loads,events(role).read_text().splitlines()))
+        def store(role,items):
+            events(role).write_text("".join(json.dumps(e)+"\n" for e in items))
+        origin=load("worker0")
+        store("worker0",origin[:-1])  # actual flush never returned
+        receiver=load("worker1")
+        receiver[1]["injected"]=True
+        store("worker1",receiver)
+        log=load("driver")[1:]
+        log.append(dict(log[-1],sequence=4,point="insert.dispatch.timeout"))
+        store("driver",log)
+        d=json.loads((self.root/"round-1.json").read_text())
+        d.update(worker_times=[],deadline_sec=20,wait_sec=20,
+                 receipts=[{k:e[k] for k in ("sequence","point","injected")} for e in log])
+        self.save("round-1.json",d)
+        self.save("driver.json",dict(scenario="sender_crash",rounds=[d]))
+        (self.root/"worker-0/result-1.json").unlink()
+        cut=json.loads((self.root/"before-1.json").read_text())
+        cut["heads"]=cut["heads"][1:3]
+        paused=dict(worker=1,dispatch=1,target_state=cut)
+        self.save("worker-1/paused.json",paused)
+        kill=dict(paused=paused,container_id="worker0",origin_finished=False,
+                  dispatcher_finished=False,exit=137,oom=False)
+        self.save("kill.json",kill)
+        self.assertTrue(evaluate("sender_crash",self.root,self.root)[0])
+        self.save("kill.json",dict(kill,container_id="worker1"))
+        with self.assertRaisesRegex(ValueError,"wrong worker"):
+            evaluate("sender_crash",self.root,self.root)
+        store("worker0",origin)
+        with self.assertRaisesRegex(ValueError,"finished before"):
+            evaluate("sender_crash",self.root,self.root)
+
+    def test_fallback_requires_effective_record_on_observed_live_route(self):
+        state = self.control()
+        rows = json.loads((self.root/"ledger-1.json").read_text())["rows"]
+        live = set(range(1,20))
+        routed = {r["vid"]:{r["head"]} for r in rows}
+        routed[BASE] = {17}
+        self.assertFalse(effective(state,live,rows,routed))
+        state["records"][0]["head"] = 16
+        self.assertFalse(effective(state,live,rows,routed))
+        state["records"][0]["head"] = 17
+        self.assertTrue(effective(state,live,rows,routed))
+        state["records"][0]["current_version"] = 0
+        self.assertFalse(effective(state,live,rows,routed))
+
+    def test_contention_requires_new_current_record_without_clobber(self):
+        self.control()
+        vector = bytes(DIM*4)
+        record = struct.pack("<iB",0,255)+vector
+        moved = struct.pack("<iB",0,0)+vector
+        setup = dict(head=1,source=2,vid=0,record=record.hex(),destination_before=record.hex())
+        observed = dict(head=1,current=0,records=[record.hex(),moved.hex()])
+        self.assertTrue(conflict_readback(setup,observed,self.root))
+        observed["records"].pop(0)
+        self.assertFalse(conflict_readback(setup,observed,self.root))
+
+    def test_restart_rejects_duplicate_live_vids_even_after_success(self):
+        state = self.control()
+        prior = self.root/"first"
+        prior.mkdir()
+        for name in ("after-1.json","mapping.json","ledger-1.json"):
+            shutil.copyfile(self.root/name,prior/name)
+        self.save("before-1.json",state)
+        # A fresh dispatch can allocate new VIDs yet return three success packets.
+        ledger = json.loads((self.root/"ledger-1.json").read_text())
+        log_path=self.root/"sift-insert-worker0-events.jsonl"
+        log=[json.loads(line) for line in log_path.read_text().splitlines()]
+        for row,rec in zip(ledger["rows"],list(state["records"])):
+            row["vid"]+=5
+            for e in log:
+                if e["point"]==f"insert.routed.{row['head']}":
+                    e["subject"]=row["vid"]
+            state["records"].append(dict(rec,vid=row["vid"],record=(struct.pack("<iB",row["vid"],255)+
+                bytes.fromhex(row["vector_hex"])).hex()))
+            state["heads"][row["head"]]["byte_count"]+=RECORD
+        state["vm"]+=5
+        self.save("ledger-1.json",ledger)
+        self.save("after-1.json",state)
+        log_path.write_text("".join(json.dumps(e)+"\n" for e in log))
+        ok,detail=evaluate("control",self.root,self.root,prior)
+        self.assertFalse(ok)
+        self.assertTrue(detail["checks"]["round1.reopen_preserved_postings"])
+        self.assertFalse(detail["checks"]["round1.one_live_identity_per_retried_input"])
 
     def test_split_reconstructed_not_just_trusted(self):
         parts = {}

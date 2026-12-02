@@ -307,6 +307,19 @@ namespace SPTAG::SPANN {
             db = std::move(io);
         }
         int PostingSizeLimitForTest() const { return m_postingSizeLimit; }
+        std::uint8_t InspectVersionForTest(SizeType vid) {
+            return m_versionMap->GetVersion(vid, COMMON::VersionReadPolicy::UseCache);
+        }
+        bool InspectDeletedForTest(SizeType vid) {
+            return m_versionMap->Deleted(vid, COMMON::VersionReadPolicy::UseCache);
+        }
+        ErrorCode MergeForTest(ExtraWorkSpace* workspace, SizeType head) {
+            {
+                std::unique_lock<std::shared_timed_mutex> lock(m_mergeListLock);
+                m_mergeList.insert(head);
+            }
+            return MergePostings(workspace, head);
+        }
 #endif
 
     private:
@@ -944,6 +957,10 @@ namespace SPTAG::SPANN {
         // index. Must stay idempotent: the reconciler replays a shard's log
         // from a cursor and the publisher applies locally before publishing.
         void ApplyHeadSyncEntry(const HeadSyncEntry& p_entry) {
+#ifdef SPTAG_FAILURE_TESTS
+            FailureTest::Hit(p_entry.op == HeadSyncEntry::Op::Add ?
+                "insert.sync.before-add" : "insert.sync.before-delete", p_entry.headVID);
+#endif
             if (p_entry.op == HeadSyncEntry::Op::Add) {
                 m_headIndex->AddHeadIndex(p_entry.headVector.data(), p_entry.headVID, 0,
                     static_cast<DimensionType>(p_entry.headVector.size() / sizeof(ValueType)),
@@ -953,6 +970,10 @@ namespace SPTAG::SPANN {
                 m_headIndex->DeleteIndex(p_entry.headVID, m_layer + 1);
                 if (m_worker) m_worker->NoteHeadSyncApplyDelete();
             }
+#ifdef SPTAG_FAILURE_TESTS
+            FailureTest::Hit(p_entry.op == HeadSyncEntry::Op::Add ?
+                "insert.sync.applied-add" : "insert.sync.applied-delete", p_entry.headVID);
+#endif
         }
 
         // A peer performed a Split/Merge that changed a head we own and is
@@ -1616,6 +1637,10 @@ namespace SPTAG::SPANN {
                 }
 
                 // === Phase C: atomically acquire every lock the split needs ===
+#ifdef SPTAG_FAILURE_TESTS
+                for (int k : ks) if (plans[k].active)
+                    FailureTest::Hit("split.planned-child", plans[k].newHeadVID);
+#endif
                 // srcHead lock is already held above.  We additionally need
                 // a per-VID local lock for each local newHead (!=headID),
                 // and a remote lease (with fencing token) for each remote
@@ -2062,6 +2087,9 @@ namespace SPTAG::SPANN {
                 }
 
 
+#ifdef SPTAG_FAILURE_TESTS
+                FailureTest::Hit("split.children-written", headID);
+#endif
                 if (!theSameHead) {
                     m_headIndex->DeleteIndex(headID, m_layer + 1);
                     if ((ret=db->Delete(DBKey(headID))) != ErrorCode::Success)
@@ -2880,7 +2908,15 @@ namespace SPTAG::SPANN {
                 //std::shared_lock<std::shared_timed_mutex> lock(m_rwLocks[headID]); //ROCKSDB
                 // [DIAG] measure lock wait time (suspect A: lock contention)
                 auto _lockBegin = std::chrono::high_resolution_clock::now();
+#ifdef SPTAG_FAILURE_TESTS
+                std::unique_lock<std::shared_timed_mutex> lock(m_rwLocks[headID], std::defer_lock);
+                if (!lock.try_lock()) {
+                    FailureTest::Hit("append.posting-lock-busy", headID);
+                    lock.lock();
+                }
+#else
                 std::unique_lock<std::shared_timed_mutex> lock(m_rwLocks[headID]); //SPDK
+#endif
                 auto _lockAcq = std::chrono::high_resolution_clock::now();
                 uint64_t _lockWaitUs = std::chrono::duration_cast<std::chrono::microseconds>(_lockAcq - _lockBegin).count();
                 IndexStats::HistAdd(m_stat.m_appendLockWaitUs, _lockWaitUs);
@@ -3021,6 +3057,9 @@ namespace SPTAG::SPANN {
                 std::unique_lock<std::shared_timed_mutex> headLock(m_rwLocks[headID]);
 
                 if (!m_headIndex->ContainSample(headID, m_layer + 1)) {
+#ifdef SPTAG_FAILURE_TESTS
+                    FailureTest::Hit("insert.batch-head-miss", headID);
+#endif
                     headLock.unlock();
                     for (std::uint8_t* ptr = (std::uint8_t*)(appendIt->second.data());
                         ptr < (std::uint8_t*)(appendIt->second.data() + appendIt->second.size());
@@ -3029,6 +3068,9 @@ namespace SPTAG::SPANN {
                         uint8_t version = *(uint8_t*)(ptr + sizeof(SizeType));
                         if (m_versionMap->GetVersion(VID) == version) {
                             m_stat.m_headMiss++;
+#ifdef SPTAG_FAILURE_TESTS
+                            FailureTest::Hit(("insert.miss-queued." + std::to_string(headID)).c_str(), VID);
+#endif
                             ReassignAsync(std::make_shared<std::string>((char*)ptr, m_vectorInfoSize), headID, true);
                         }
                     }
@@ -3117,6 +3159,9 @@ namespace SPTAG::SPANN {
                 // SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Update Version: VID: %lld, version: %d, current version: %d\n", (std::int64_t)VID, (int)version, (int)m_versionMap->GetVersion(VID));
                 m_versionMap->IncVersion(VID, &version, version);
                 (*vectorInfo)[sizeof(VID)] = version;
+#ifdef SPTAG_FAILURE_TESTS
+                FailureTest::Hit("reassign.version-published", VID);
+#endif
 
                 //LOG(Helper::LogLevel::LL_Info, "Reassign: oldVID:%lld, replicaCount:%d, candidateNum:%d, dist0:%f\n", (std::int64_t)oldVID, replicaCount, i, selections[0].distance);
                 for (int i = 0; i < replicaCount && m_versionMap->GetVersion(VID) == version; i++) {
@@ -3136,12 +3181,18 @@ namespace SPTAG::SPANN {
                             SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Head Miss: VID: %d, current version: %d, another re-assign\n", VID, version);
                             return tmp;
                         }
+#ifdef SPTAG_FAILURE_TESTS
+                        FailureTest::Hit(("insert.reassigned-local." + std::to_string(selections[i].VID)).c_str(), VID);
+#endif
                     } else {
                         // Centroid bytes are already in selections[i],
                         // so no self-entry scan needed.
                         EnqueueRemoteAppend(ownerNode, selections[i].VID, 1,
                                             *vectorInfo,
                                             selections[i].Vec.Data());
+#ifdef SPTAG_FAILURE_TESTS
+                        FailureTest::Hit(("insert.reassigned-remote." + std::to_string(selections[i].VID)).c_str(), VID);
+#endif
                         
                     }
                 }

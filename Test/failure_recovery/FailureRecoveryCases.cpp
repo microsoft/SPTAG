@@ -119,8 +119,17 @@ const char* SearchFaultPoint(const std::string& scenario) {
     throw std::invalid_argument("unknown Search testbench case: " + scenario);
 }
 
+std::string Unhex(const std::string& text) {
+    Require(text.size() % 2 == 0, "invalid hex");
+    std::string result;
+    for (size_t i = 0; i < text.size(); i += 2)
+        result.push_back(static_cast<char>(std::stoul(text.substr(i, 2), nullptr, 16)));
+    return result;
+}
+
 #include "SiftSearchTestbench.inc"
 #include "SiftInsertTestbench.inc"
+#include "SiftInsertProducers.inc"
 }
 
 int main(int argc, char** argv) {
@@ -132,6 +141,14 @@ int main(int argc, char** argv) {
         EventsTo(root / (mode + "-events.jsonl"));
         if (mode == "sift-build") SiftBuild(pd, prefix);
         else if (mode == "sift-insert-build") SiftBuild(pd, prefix, kSiftInsertBaseCount);
+        else if (scenario == "control" && (mode == "sift-merge-driver" || mode == "sift-split-driver"))
+            SiftSplitDriver(root, scenario);
+        else if (scenario == "control" && mode == "sift-split-inspect")
+            SiftSplitInspect(pd, prefix, root, scenario);
+        else if (scenario == "control" && mode == "sift-merge-inspect")
+            SiftMergeInspect(pd, prefix, root, scenario);
+        else if (scenario == "control" && (mode == "sift-merge-worker0" || mode == "sift-merge-worker1" || mode == "sift-merge-worker2"))
+            SiftMaintenanceWorker(pd, prefix, root, scenario, mode.back()-'0', SiftMergeTask);
         else if (mode == "sift-insert-driver") SiftInsertDriver(root, SiftInsertKind(scenario));
         else if (mode == "sift-insert-inspect") SiftInsertInspect(pd, prefix, root, SiftInsertKind(scenario));
         else if (mode == "sift-insert-worker0" || mode == "sift-insert-worker1" || mode == "sift-insert-worker2")

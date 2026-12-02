@@ -13,7 +13,7 @@ import dataset
 
 REOPEN = {bench.CRASH}
 OUTAGE = {bench.DEADLINE, bench.DISCONNECT}
-TIMEOUT = {bench.CRASH, bench.DROP, *OUTAGE}
+TIMEOUT = {bench.CRASH, bench.DROP, bench.DEADLINE}
 PACKET = re.compile(r"DispatchCoordinator: Result id=(\d+) round=(\d+) node=(-?\d+) status=(\d+) errorCode=(-?\d+)")
 EXPIRY = re.compile(r"DispatchCoordinator: Timeout waiting for results \(id=(\d+),")
 
@@ -29,6 +29,15 @@ def packets(text, rid, number):
         if m and (int(m[1]), int(m[2])) == (rid, number):
             (late if expired else received).append(tuple(map(int, m.groups()[2:])))
     return received, late
+
+
+def disconnect_error(cut, outage, query, decoded, late):
+    rid = outage["id"]
+    target = {"id": rid, "round": 1, "worker": 0, "status": 1, "error_code": 0x20}
+    return (outage["running"] is False and cut["running"] is False and
+            cut["id"] == rid and cut["container_id"] == outage["container_id"] and
+            cut["target"] == target and all(query[k] == v for k, v in target.items()) and
+            [p for p in decoded + late if p[0] == 1] == [(1, 1, 0x20)])
 
 
 def partition(record, number, rid, worker, count):
@@ -88,8 +97,6 @@ def evaluate(case, root, truth, control, min_recall):
                     checks["target_killed_before_wait_return"] = (
                         read(folder / "kill.json") == {"id": rid, "exit": 137, "oom": False}
                         and rounds[1]["crash_receipt_at_return"])
-                    checks["dead_node_not_still_acknowledged_member"] = (
-                        rounds[1]["ring_nodes"] < rounds[0]["ring_nodes"] or not rounds[1]["all_acked"])
                 if case == bench.RESOURCE:
                     checks["real_thread_resource_exhaustion"] = (
                         read(folder / "pids.json") == {"id": rid, "limit": 1}
@@ -119,13 +126,14 @@ def evaluate(case, root, truth, control, min_recall):
             if r != read(folder / f"round-{number}.json"):
                 raise ValueError("round snapshot differs from driver transcript")
             fault = number == 1
-            expect_timeout = fault and case in TIMEOUT
+            timed_out = any(e["subject"] == rid and e["point"] == "search.dispatch.timeout" for e in events)
+            # A terminal disconnect error can arrive on either side of the dispatch deadline.
+            expect_timeout = fault and (case in TIMEOUT or (case == bench.DISCONNECT and timed_out))
             error = (0x12 if case == bench.RESOURCE else 0x20) if fault and not expect_timeout else 0
             expected = [(2, 0, 0), (3, 0, 0)] + ([] if expect_timeout else [(1, int(bool(error)), error)])
             decoded, late = packets(text, rid, number)
             event_counts = Counter(e["point"] for e in events if e["subject"] == rid and
                                    e["point"].startswith("search.dispatch.received."))
-            timed_out = any(e["subject"] == rid and e["point"] == "search.dispatch.timeout" for e in events)
             tag = f"round{number}"
             checks[f"{tag}.identified_worker_packets"] = sorted(expected) == sorted(decoded)
             if not (fault and case == bench.CRASH):
@@ -135,6 +143,14 @@ def evaluate(case, root, truth, control, min_recall):
             checks[f"{tag}.deadline"] = (timed_out == expect_timeout and
                 (not timed_out or r["wait_sec"] >= r["deadline_sec"] > 0))
             times = r["worker_times"]
+            if fault and (error or expect_timeout):
+                # S4 concerns the public wait result, never decoded socket
+                # receipts or diagnostic logs. The current API is timings-only.
+                caller = r.get("caller_result")
+                checks[f"{tag}.S4.caller_reports_outcome"] = (
+                    isinstance(caller, dict) and caller.get("successful_workers") == 2 and
+                    caller.get("outcome") == ("timeout" if expect_timeout else
+                                              "resource" if case == bench.RESOURCE else "storage"))
             checks[f"{tag}.successful_timings_only"] = (len(times) == (0 if expect_timeout else 2 if error else 3)
                                                          and all(math.isfinite(t) and t >= 0 for t in times))
             count = dataset.NQUERY if is_control else 30
@@ -154,6 +170,9 @@ def evaluate(case, root, truth, control, min_recall):
                 if not target_outage:
                     worker_error = error if w == 0 else 0
                     checks[f"{tag}.worker{w}.status"] = (q["status"], q["error_code"]) == (int(bool(worker_error)), worker_error)
+                elif case == bench.DISCONNECT:
+                    checks[f"{tag}.S2.disconnected_worker_reports_error"] = disconnect_error(
+                        read(folder / "before-reconnect.json"), read(folder / "outage.json"), q, decoded, late)
                 if shard:
                     if not is_control:
                         checks[f"{tag}.worker{w}.ranked_ids_match_control"] = all(

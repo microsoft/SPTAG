@@ -5,6 +5,17 @@ import oracle
 
 
 class AcceptanceTests(unittest.TestCase):
+    def test_disconnect_requires_offline_storage_error_and_matching_packet(self):
+        outage = {"id": 11, "container_id": "store", "running": False}
+        q = {"id": 11, "round": 1, "worker": 0, "status": 1, "error_code": 32}
+        cut = dict(outage, target=q)
+        p = [(1, 1, 32)]
+        for received, late in [(p, []), ([], p)]:
+            self.assertTrue(oracle.disconnect_error(cut, outage, q, received, late))
+        self.assertFalse(oracle.disconnect_error(dict(cut, target=None), outage, q, [], p))
+        self.assertFalse(oracle.disconnect_error(cut, outage, q, [], []))
+        self.assertFalse(oracle.disconnect_error(cut, outage, q, [], [(1, 1, 18)]))
+
     def test_partial_packets_and_late_error_not_successful_completion(self):
         prefix = "DispatchCoordinator: "
         text = "\n".join(prefix + s for s in [
