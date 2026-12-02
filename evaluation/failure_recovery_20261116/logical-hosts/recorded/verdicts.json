@@ -1,0 +1,321 @@
+[
+  {
+    "case": "retry",
+    "run": "sptag-fr-abd2bfd04d12",
+    "image": "sha256:12e30b4be69e12cd197c97dde333d364e0e91b167b0df53cb71ba9dc1885d410",
+    "probe_sha256": "ab10c143bc5084c8901991e44cc842ea7b098e0dc5d75baccdca2548f024d470",
+    "snapshot_sha256": [
+      "cc1467dd507c8541126dfe674d66c1316cf0e0066cdc800d769c50b558e80c52",
+      "73f74741630c04661c767711a9de25a1484c6d4f13a857a1af203dbbe106aaf6",
+      "f08a1fd722dbf776c80f86564b34668bb8850d66da3e26e1f73ee46397596d3d"
+    ],
+    "killed": "sptag-fr-abd2bfd04d12-driver1-0",
+    "verdict": "VIOLATION",
+    "original": {
+      "head": 0,
+      "owner": 2,
+      "vid": 512
+    },
+    "retry": {
+      "head": 0,
+      "owner": 2,
+      "vid": 514
+    },
+    "retry_ack": false,
+    "original_response_delivered": false,
+    "held_version": 255,
+    "live_final": [
+      {
+        "head": 0,
+        "vid": 512,
+        "version": 255
+      },
+      {
+        "head": 0,
+        "vid": 514,
+        "version": 255
+      }
+    ],
+    "base_records_preserved": true,
+    "prior_physical_records": 1018,
+    "other_payload_collisions": []
+  },
+  {
+    "case": "reconfigure",
+    "run": "sptag-fr-211c043baf8b",
+    "image": "sha256:12e30b4be69e12cd197c97dde333d364e0e91b167b0df53cb71ba9dc1885d410",
+    "probe_sha256": "ab10c143bc5084c8901991e44cc842ea7b098e0dc5d75baccdca2548f024d470",
+    "snapshot_sha256": [
+      "cc1467dd507c8541126dfe674d66c1316cf0e0066cdc800d769c50b558e80c52",
+      "703f3d57e13450de29bcb3eff3a880a4e4755ece170203c524e48707b7c1b137",
+      "6983405e75acd0cc13f4e6bb8ed369989053c2959b768034fa43adb717008c00"
+    ],
+    "killed": "sptag-fr-211c043baf8b-driver1-0",
+    "verdict": "PASS",
+    "original": {
+      "head": 142,
+      "owner": 2,
+      "vid": 512
+    },
+    "retry": {
+      "head": 142,
+      "owner": 3,
+      "vid": 512
+    },
+    "retry_ack": true,
+    "original_response_delivered": false,
+    "held_version": 255,
+    "live_final": [
+      {
+        "head": 142,
+        "vid": 512,
+        "version": 255
+      },
+      {
+        "head": 142,
+        "vid": 512,
+        "version": 255
+      },
+      {
+        "head": 142,
+        "vid": 512,
+        "version": 255
+      }
+    ],
+    "base_records_preserved": true,
+    "prior_physical_records": 1018,
+    "other_payload_collisions": []
+  },
+  {
+    "case": "split-pre",
+    "run": "sptag-fr-9d7d5af3a56a",
+    "image": "sha256:12e30b4be69e12cd197c97dde333d364e0e91b167b0df53cb71ba9dc1885d410",
+    "probe_sha256": "ab10c143bc5084c8901991e44cc842ea7b098e0dc5d75baccdca2548f024d470",
+    "snapshot_sha256": [
+      "cc1467dd507c8541126dfe674d66c1316cf0e0066cdc800d769c50b558e80c52",
+      "6b02fd6d9c4046728b34306a4cc4f6779c3a53bd833fcc2b996fdd1041e4317e",
+      "6b02fd6d9c4046728b34306a4cc4f6779c3a53bd833fcc2b996fdd1041e4317e"
+    ],
+    "killed": "sptag-fr-9d7d5af3a56a-worker1-1",
+    "verdict": "INCOMPLETE",
+    "retirement_cut": {
+      "key": 150,
+      "point": "split.children-written",
+      "published": 0,
+      "source": 150,
+      "subject": 150
+    },
+    "reached_native_cleanup": false,
+    "interrupted_first_replacement": false,
+    "missing_mapped_postings": [],
+    "missing_preexisting_live_payloads": 0,
+    "raw_retired_key_after_reopen": true,
+    "raw_keyspace_unchanged": true
+  },
+  {
+    "case": "split-post",
+    "run": "sptag-fr-004b9d45378a",
+    "image": "sha256:12e30b4be69e12cd197c97dde333d364e0e91b167b0df53cb71ba9dc1885d410",
+    "probe_sha256": "ab10c143bc5084c8901991e44cc842ea7b098e0dc5d75baccdca2548f024d470",
+    "snapshot_sha256": [
+      "cc1467dd507c8541126dfe674d66c1316cf0e0066cdc800d769c50b558e80c52",
+      "9a276130b89c9127d08ac4d6217a09a97e5656ba3f815eb086f6ab970697f5c8",
+      "9a276130b89c9127d08ac4d6217a09a97e5656ba3f815eb086f6ab970697f5c8"
+    ],
+    "killed": "sptag-fr-004b9d45378a-worker1-1",
+    "verdict": "INCOMPLETE",
+    "retirement_cut": {
+      "key": 150,
+      "point": "insert.split-parent-deleted",
+      "published": 0,
+      "source": 150,
+      "subject": 150
+    },
+    "reached_native_cleanup": false,
+    "interrupted_first_replacement": false,
+    "missing_mapped_postings": [
+      150
+    ],
+    "missing_preexisting_live_payloads": 223,
+    "raw_retired_key_after_reopen": false,
+    "raw_keyspace_unchanged": true
+  },
+  {
+    "case": "merge-pre",
+    "run": "sptag-fr-be199fc55c69",
+    "image": "sha256:12e30b4be69e12cd197c97dde333d364e0e91b167b0df53cb71ba9dc1885d410",
+    "probe_sha256": "a3082894b21bf9a882a77ab5b8e0c432a8105f5fcf42aa699f2f91617722115c",
+    "snapshot_sha256": [
+      "cc1467dd507c8541126dfe674d66c1316cf0e0066cdc800d769c50b558e80c52",
+      "33cdd6527807b1a44dfa0f8b36c669e5f3441bae6ec15f2f89ce38046f4e8f27",
+      "33cdd6527807b1a44dfa0f8b36c669e5f3441bae6ec15f2f89ce38046f4e8f27"
+    ],
+    "killed": "sptag-fr-be199fc55c69-worker1-1",
+    "verdict": "INCOMPLETE",
+    "retirement_cut": {
+      "key": 150,
+      "point": "merge.before-loser-cleanup",
+      "published": 0,
+      "source": 150,
+      "subject": 150
+    },
+    "reached_native_cleanup": false,
+    "interrupted_first_replacement": false,
+    "missing_mapped_postings": [],
+    "missing_preexisting_live_payloads": 0,
+    "raw_retired_key_after_reopen": true,
+    "raw_keyspace_unchanged": true
+  },
+  {
+    "case": "merge-post",
+    "run": "sptag-fr-1aaf94f45c54",
+    "image": "sha256:12e30b4be69e12cd197c97dde333d364e0e91b167b0df53cb71ba9dc1885d410",
+    "probe_sha256": "a3082894b21bf9a882a77ab5b8e0c432a8105f5fcf42aa699f2f91617722115c",
+    "snapshot_sha256": [
+      "cc1467dd507c8541126dfe674d66c1316cf0e0066cdc800d769c50b558e80c52",
+      "7685d72e580e0d05164fb33870b04ead0fd5c516f44f7f7951135625d94087d5",
+      "7685d72e580e0d05164fb33870b04ead0fd5c516f44f7f7951135625d94087d5"
+    ],
+    "killed": "sptag-fr-1aaf94f45c54-worker1-1",
+    "verdict": "INCOMPLETE",
+    "retirement_cut": {
+      "key": 150,
+      "point": "merge.loser-deleted",
+      "published": 0,
+      "source": 150,
+      "subject": 150
+    },
+    "reached_native_cleanup": false,
+    "interrupted_first_replacement": false,
+    "missing_mapped_postings": [
+      150
+    ],
+    "missing_preexisting_live_payloads": 0,
+    "raw_retired_key_after_reopen": false,
+    "raw_keyspace_unchanged": true
+  },
+  {
+    "case": "peer",
+    "run": "sptag-fr-2eb9d22ac239",
+    "image": "sha256:12e30b4be69e12cd197c97dde333d364e0e91b167b0df53cb71ba9dc1885d410",
+    "probe_sha256": "beba841124224b195b5a33f07db2fc58199bc5231fc578096cd6a8ea50318b4b",
+    "snapshot_sha256": [
+      "a6d8c2e281e4e2fdf3cc0fc50b8cf16598a0fae613059fbcc328fa87def295a0",
+      "1d74fa36bdc416ba3aad6da992cf1991770278a8daebb657af4bd09b5419d1f7",
+      "6018f6eb188171aee93bf01ea8247c4aa36bb0ff1718fbe2ea0d406160054f1e"
+    ],
+    "verdict": "VIOLATION",
+    "publication": {
+      "latest": 3,
+      "source": 107,
+      "version": 1
+    },
+    "child": 569,
+    "vid": 1417,
+    "at_ack": [
+      {
+        "child_present": false,
+        "cursor": 0,
+        "matching_heads": [],
+        "reachable": false,
+        "routes": [
+          107,
+          135,
+          334,
+          411,
+          28,
+          426,
+          415,
+          206,
+          361,
+          284,
+          436,
+          187,
+          346,
+          174,
+          31,
+          144
+        ]
+      },
+      {
+        "child_present": true,
+        "cursor": 3,
+        "matching_heads": [
+          569
+        ],
+        "reachable": true,
+        "routes": [
+          569,
+          881,
+          135,
+          334,
+          411,
+          28,
+          426,
+          415,
+          206,
+          361,
+          284,
+          436,
+          187,
+          346,
+          174,
+          31
+        ]
+      }
+    ],
+    "after_replay": [
+      {
+        "child_present": true,
+        "cursor": 3,
+        "matching_heads": [],
+        "reachable": false,
+        "routes": [
+          135,
+          334,
+          411,
+          28,
+          426,
+          415,
+          206,
+          361,
+          284,
+          436,
+          187,
+          346,
+          174,
+          31,
+          144,
+          409
+        ]
+      },
+      {
+        "child_present": true,
+        "cursor": 3,
+        "matching_heads": [
+          569
+        ],
+        "reachable": true,
+        "routes": [
+          569,
+          881,
+          135,
+          334,
+          411,
+          28,
+          426,
+          415,
+          206,
+          361,
+          284,
+          436,
+          187,
+          346,
+          174,
+          31
+        ]
+      }
+    ],
+    "raw_matching_records": 1
+  }
+]

@@ -126,5 +126,65 @@ retrospective PASS for the stale-checkpoint and checkpoint-crash cases above.
 
 [Membership evidence and reproduction](membership/README.md). G3, E3 and E6
 describe different requirements falsified by the **same** in-flight stale commit,
-not three independent failures. The [E6 restart run](logical-hosts/recorded-e6/verdicts.json)
+not three independent failures. The [E6 restart run](logical-hosts/README.md#e6-former-owner-restarts-with-a-queued-mutation)
 separately exercised native WAL replay.
+
+## Cross-host sequences
+
+These are additional sequences, not inferred from the operation tests above. For
+local fault injection, a logical host is an isolated failure domain: interrupt only
+its processes, links or private disk while an independent caller and durable-state
+observer survive. Results from that setup are labeled **single-host simulation**;
+they test protocol behavior, not physical host or power failure.
+
+| Document IDs | Required fault sequence | Result |
+|---|---|---|
+| E3–E5, M6 | Partition admitted owner, fence, activate replacement, resume old owner | NOT RUN |
+| I6–I8 | Lose reply and dispatcher; retry same batch with old chunk in flight | VIOLATION |
+| I6–I8 | Repeat dispatcher replacement after cold worker reconfiguration | PASS |
+| P4–P7, M4–M7 | Lose job host; interrupt replacement during structural cleanup | NOT RUN |
+| I8, H2–H5 | Hold back peer HeadSync; inspect reachability at ACK and after replay | VIOLATION |
+| H3–H6 | Replace host with empty disk; compact during install, crash and resume elsewhere | PASS |
+| G3, E2–E5 | Lose control-plane quorum during handover | NOT RUN |
+| I8 | Lose a required TiKV region's quorum during a write | VIOLATION |
+
+**Dispatcher replacement (single-host simulation):** with the same ring, retry
+timed out and one input acquired two live VIDs (512 and 514). After a cold
+reconfiguration moving the head from worker 2 to 3, retry preserved VID 512:
+three physical copies, one logical identity. Both runs preserved the 1,018 prior
+records. The caller reply was test IPC, not a production external-client ACK.
+
+**Structural takeover:** four runs killed the job owner on either side of
+physical retirement. After Split retirement, 223 previously live records were
+unreachable through the reopened index; after Merge retirement, the loser
+remained mapped without a posting, but the survivor preserved the payloads.
+These cuts bracketed physical retirement, not a durable job decision. Native
+startup replays receiver WAL and HeadSync but does not resume a structural job.
+No replacement entered job-specific cleanup, so no second takeover during
+cleanup was tested. [Four-run replay and missing production boundaries](structural-compound/README.md).
+
+**Delayed peer:** at caller ACK the owner could route to child 569 and read VID
+1417. After replay both workers contained the child and reported cursor 3, yet
+only the owner's query candidates reached the payload. This checks routed
+posting bytes, not top-K rank. [Case receipts and replay instructions](logical-hosts/README.md).
+
+**Region quorum (single-host simulation):** `region-quorum-iM7NbIjo/run/region_quorum`
+verified three healthy voters per region and paused two after a remote chunk was
+admitted, before applying it. While both were still paused, flush failed (code 1),
+yet the sender reported success (status/code 0/0) and the dispatcher collected all
+three successful replies in 82.61 s, before its 120 s deadline. This falsifies the
+failure/unknown requirement independently of subsequent recovery. In that run the
+first post-recovery inspector exhausted its region-error retries. A fresh repeat
+(`region-quorum-iM7NbIjo/repeat/region_quorum`) reproduced false success at
+82.53 s. Independent reads after recovery found all five correct records; retry
+kept the same five VIDs and yielded two physical copies of each. Prior posting
+contents were unchanged. Eventual durability does not justify the earlier success.
+
+**Empty-disk replacement (single-host simulation):** before the bootstrap change,
+`s2-h4-f6d0254e/empty-replacement` failed at `LoadIndex`, before installation.
+In [the patched run `sptag-fr-9534d7ef1abd`](headsync-sift1m/empty-logical-host-sdr-verdict.json),
+the observer confirmed entries 1–5 were compacted while the first empty-disk
+installer was paused at version 5, before SIGKILL. A different logical host
+opened all 117,515 expected live heads at cursor 5 using only shared state and
+a fresh disk. It applied entries 6, 7 and 8 in order. All 117,512 remaining
+head IDs and vectors matched at cursor 8, including after reopening the disk.

@@ -110,3 +110,11 @@ Crash `_retry` cases replace the dispatcher and all three compute processes,
 not PD, TiKV, or their data. `restart/` contains the separate process evidence
 and fresh inspector scan. A clean retry packet alone is not a pass. No selector
 tests cross-host failure, a power cycle, or an external-client ACK.
+
+For the TiKV-region quorum branch, run `python3 region_quorum.py` with the same
+`--baseline`, `--image`, `--data` and a new `--output`. The runner creates two
+additional stores on its private network and waits for three healthy voters
+in **every** region. After a real remote chunk is admitted, it pauses two
+stores, releases the receiver, records the dispatch result before restoring
+quorum, then checks the original and retried VIDs and raw posting bytes.
+This is a single-host simulation, not loss of PD or the application control plane.

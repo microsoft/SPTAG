@@ -2184,6 +2184,9 @@ namespace SPTAG::SPANN {
                         SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Fail to delete old posting in Split: %lld\n", (std::int64_t)headID);
                         return ret;
                     }
+#ifdef SPTAG_FAILURE_TESTS
+                    FailureTest::Hit("insert.split-parent-deleted", headID);
+#endif
                 }
 
                 // Broadcast HeadSync to peer nodes when the head update lands
