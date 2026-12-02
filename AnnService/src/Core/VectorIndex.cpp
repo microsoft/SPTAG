@@ -387,9 +387,14 @@ ErrorCode VectorIndex::SaveIndex(std::string &p_config, const std::vector<ByteAr
 
 ErrorCode VectorIndex::SaveIndex(const std::string &p_folderPath, std::vector<SizeType>* p_mapping)
 {
+    return SaveIndexFolder(p_folderPath, p_mapping, true);
+}
+
+ErrorCode VectorIndex::SaveIndexFolder(const std::string &p_folderPath, std::vector<SizeType>* p_mapping, bool refine)
+{
     SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "SaveIndex(%s) begin...ready:%d GetNumSamples():%d GetNumDeleted():%d\n",
                  p_folderPath.c_str(), m_bReady, GetNumSamples(), GetNumDeleted());
-    if (!m_bReady || GetNumSamples() - GetNumDeleted() == 0)
+    if (!m_bReady || (refine && GetNumSamples() - GetNumDeleted() == 0))
         return ErrorCode::EmptyIndex;
 
     if (GetIndexAlgoType() == IndexAlgoType::SPANN && GetParameter("IndexDirectory", "Base") != p_folderPath)
@@ -461,7 +466,7 @@ ErrorCode VectorIndex::SaveIndex(const std::string &p_folderPath, std::vector<Si
     }
 
     size_t metaStart = GetIndexFiles()->size();
-    if (NeedRefine() || p_mapping != nullptr)
+    if ((refine && NeedRefine()) || p_mapping != nullptr)
     {
         ret = RefineIndex(handles, nullptr, p_mapping);
     }

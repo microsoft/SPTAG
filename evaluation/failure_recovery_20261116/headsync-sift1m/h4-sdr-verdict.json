@@ -1,0 +1,255 @@
+{
+  "case": "snapshot_install_crash",
+  "status": "PASS",
+  "run_id": "sptag-fr-8a366639ae4e",
+  "tikv_prefix": "sift1m-sptag-fr-bebc16cc78ca",
+  "evidence": {
+    "scope": "real staged install interrupted on intact worker disk",
+    "subjects": [
+      2,
+      23,
+      26,
+      47,
+      52,
+      57,
+      74,
+      87
+    ],
+    "samples": {
+      "worker-0/cold": {
+        "cursor": 0,
+        "live": 117520,
+        "sha256": "4dde57742735a2160260e740dc7fd777bfd628b6a954ba61a26e4dc411c4f4d7",
+        "subjects": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ]
+      },
+      "worker-0/installed-five": {
+        "cursor": 5,
+        "live": 117515,
+        "sha256": "f97ed17a53af3e8ec4e6c60813d1440dea5f00bcaf1e60db4489379834dbbe4a",
+        "subjects": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          true,
+          true,
+          true
+        ]
+      },
+      "worker-0/installed-seven": {
+        "cursor": 7,
+        "live": 117513,
+        "sha256": "d5d3887c002e7df17035ffbd5a36b321a4d3250739907369ae688af57de6e7ef",
+        "subjects": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          true
+        ]
+      },
+      "worker-0/after-suffix": {
+        "cursor": 8,
+        "live": 117512,
+        "sha256": "197cee5365784f5acdb0f9474cbe021d8692a149092ec181708a9df11fd2651a",
+        "subjects": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ]
+      },
+      "worker-1/cold": {
+        "cursor": 0,
+        "live": 117520,
+        "sha256": "4dde57742735a2160260e740dc7fd777bfd628b6a954ba61a26e4dc411c4f4d7",
+        "subjects": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ]
+      },
+      "worker-1/installed-five": {
+        "cursor": 5,
+        "live": 117515,
+        "sha256": "f97ed17a53af3e8ec4e6c60813d1440dea5f00bcaf1e60db4489379834dbbe4a",
+        "subjects": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          true,
+          true,
+          true
+        ]
+      },
+      "worker-1/installed-seven": {
+        "cursor": 7,
+        "live": 117513,
+        "sha256": "d5d3887c002e7df17035ffbd5a36b321a4d3250739907369ae688af57de6e7ef",
+        "subjects": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          true
+        ]
+      },
+      "worker-1/after-suffix": {
+        "cursor": 8,
+        "live": 117512,
+        "sha256": "197cee5365784f5acdb0f9474cbe021d8692a149092ec181708a9df11fd2651a",
+        "subjects": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ]
+      },
+      "worker-2/cold": {
+        "cursor": 0,
+        "live": 117520,
+        "sha256": "4dde57742735a2160260e740dc7fd777bfd628b6a954ba61a26e4dc411c4f4d7",
+        "subjects": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ]
+      },
+      "worker-2/installed-five": {
+        "cursor": 5,
+        "live": 117515,
+        "sha256": "f97ed17a53af3e8ec4e6c60813d1440dea5f00bcaf1e60db4489379834dbbe4a",
+        "subjects": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          true,
+          true,
+          true
+        ]
+      },
+      "worker-2/installed-seven": {
+        "cursor": 7,
+        "live": 117513,
+        "sha256": "d5d3887c002e7df17035ffbd5a36b321a4d3250739907369ae688af57de6e7ef",
+        "subjects": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          true
+        ]
+      },
+      "worker-2/after-suffix": {
+        "cursor": 8,
+        "live": 117512,
+        "sha256": "197cee5365784f5acdb0f9474cbe021d8692a149092ec181708a9df11fd2651a",
+        "subjects": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ]
+      },
+      "worker-1/normal-reopen": {
+        "cursor": 5,
+        "live": 117515,
+        "sha256": "f97ed17a53af3e8ec4e6c60813d1440dea5f00bcaf1e60db4489379834dbbe4a",
+        "subjects": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          true,
+          true,
+          true
+        ]
+      },
+      "worker-1/post-suffix-reopen": {
+        "cursor": 8,
+        "live": 117512,
+        "sha256": "197cee5365784f5acdb0f9474cbe021d8692a149092ec181708a9df11fd2651a",
+        "subjects": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ]
+      }
+    },
+    "durable": {
+      "cursors": [
+        8,
+        8,
+        8
+      ],
+      "entries": [
+        "",
+        "0117000000000000000000000000000000",
+        "011a000000000000000000000000000000",
+        "012f000000000000000000000000000000",
+        "0134000000000000000000000000000000",
+        "",
+        "014a000000000000000000000000000000",
+        "0157000000000000000000000000000000"
+      ],
+      "version": 8
+    },
+    "old_epoch": 1796131077278549820,
+    "query": {
+      "success": true,
+      "vid": 0
+    }
+  },
+  "elapsed_seconds": 115.07394264900358
+}

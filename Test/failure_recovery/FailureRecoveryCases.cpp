@@ -131,6 +131,8 @@ std::string Unhex(const std::string& text) {
 #include "SiftInsertTestbench.inc"
 #include "SiftSplitTestbench.inc"
 #include "SiftMergeTestbench.inc"
+#include "SiftHeadSyncTestbench.inc"
+#include "EmptyHeadSyncTestbench.inc"
 }
 
 int main(int argc, char** argv) {
@@ -158,6 +160,17 @@ int main(int argc, char** argv) {
             else if (role == "worker0" || role == "worker1" || role == "worker2")
                 SiftMergeWorker(pd, prefix, root, scenario, role.back()-'0');
             else throw std::runtime_error("unknown merge role");
+        }
+        else if (mode.rfind("empty-hs-", 0) == 0)
+            EmptyHeadSync(mode.substr(9), pd, prefix, root);
+        else if (mode.rfind("sift-headsync-", 0) == 0) {
+            Require(SiftHeadSyncCase(scenario), "unknown HeadSync case");
+            auto role = mode.substr(14);
+            if (role == "driver") SiftSplitDriver(root, scenario);
+            else if (role == "inspect") SiftHeadSyncInspect(pd, prefix, root);
+            else if (role == "worker0" || role == "worker1" || role == "worker2")
+                SiftHeadSyncWorker(pd, prefix, root, scenario, role.back()-'0');
+            else throw std::runtime_error("unknown HeadSync role");
         }
         else if (mode == "sift-insert-driver") SiftInsertDriver(root, SiftInsertKind(scenario));
         else if (mode == "sift-insert-inspect") SiftInsertInspect(pd, prefix, root, SiftInsertKind(scenario));

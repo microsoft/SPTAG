@@ -28,6 +28,7 @@
 
 #include "IExtraSearcher.h"
 #include "Options.h"
+#include "Distributed/HeadSyncLog.h"
 
 #include <functional>
 #include <shared_mutex>
@@ -58,9 +59,26 @@ namespace SPTAG
         class Index : public VectorIndex
         {
         private:
-            std::shared_ptr<VectorIndex> m_topIndex;
-	        COMMON::Dataset<SizeType> m_topLocalToGlobalID;
-            Helper::Concurrent::ConcurrentMap<SizeType, SizeType> m_topGlobalToLocalID;
+            struct Heads {
+                std::shared_ptr<VectorIndex> index;
+                COMMON::Dataset<SizeType> ids;
+                Helper::Concurrent::ConcurrentMap<SizeType, SizeType> reverse;
+            };
+            friend class SPANNResultIterator<T>;
+            ErrorCode SearchIndexIterativePinned(QueryResult&, QueryResult&, COMMON::WorkSpace*,
+                ExtraWorkSpace*, int, int&, bool, const std::shared_ptr<Heads>&) const;
+            std::shared_ptr<Heads> m_heads = std::make_shared<Heads>();
+            std::shared_ptr<Heads> PinHeads() const { return std::atomic_load(&m_heads); }
+            std::mutex m_headWrite;
+            std::map<int,uint64_t> m_loadedHeadCut;
+            std::string m_activeHeadDir;
+            std::string m_distributedBaseDigest;
+            uint64_t m_headRedo = 0;
+            bool ProjectHead(const std::shared_ptr<Heads>&, const HeadSyncEntry&);
+            bool RestoreHeadRedo(const std::string&, const std::shared_ptr<Heads>&,
+                                 Distributed::HeadSyncLog::Cursors&, uint64_t&);
+            bool LoadInstalledHeads(bool& found);
+            bool ReadHeadGeneration(const std::string& directory, std::shared_ptr<Heads>& result);
             std::shared_timed_mutex m_topLocalToGlobalIDLock;
             std::unordered_map<std::string, std::string> m_topParameters;
 
@@ -97,6 +115,12 @@ namespace SPTAG
             std::atomic<int> m_workspaceCount = 0;
 
         public:
+            // Provision once, before the first structural mutation, from a
+            // quiescent native save. Prefixes identify immutable index builds.
+            static bool PublishDistributedBase(const std::string& coldIndexDir, const std::string& pd,
+                                               const std::string& prefix, int shardCount);
+            static bool OpenDistributedBase(const std::string& privateRoot, const std::string& pd,
+                                            const std::string& prefix, std::shared_ptr<VectorIndex>& out);
             Index()
             {
                 m_workSpaceFactory = std::make_unique<SPTAG::COMMON::ThreadLocalWorkSpaceFactory<ExtraWorkSpace>>();
@@ -109,9 +133,10 @@ namespace SPTAG
 
             void SetQuantizerADC(bool p_enableADC) override
             {
+                auto top = PinHeads();
                 VectorIndex::SetQuantizerADC(p_enableADC);
-                if (m_topIndex) {
-                    m_topIndex->SetQuantizerADC(p_enableADC);
+                if (top->index) {
+                    top->index->SetQuantizerADC(p_enableADC);
                 }
             }
 
@@ -139,7 +164,27 @@ namespace SPTAG
                 }
             }
 
-            inline std::shared_ptr<VectorIndex> GetMemoryIndex() { return m_topIndex; }
+            inline std::shared_ptr<VectorIndex> GetMemoryIndex() {
+                auto top = PinHeads(); return top->index; }
+#ifdef SPTAG_FAILURE_TESTS
+            struct TestHeadRecord {
+                SizeType localID;
+                SizeType globalID;
+                bool alive;
+                std::string vector;
+            };
+            // Only call while the test controller has stopped all head writers.
+            std::vector<TestHeadRecord> InspectHeadsForTest() const {
+                auto top = PinHeads();
+                std::vector<TestHeadRecord> result;
+                for (SizeType i = 0; i < top->index->GetNumSamples(); ++i) {
+                    result.push_back({i, *(top->ids[i]), top->index->ContainSample(i),
+                        std::string(static_cast<const char*>(top->index->GetSample(i)),
+                                    m_options.m_dim * sizeof(T))});
+                }
+                return result;
+            }
+#endif
             inline std::shared_ptr<IExtraSearcher> GetDiskIndex(int layer = 0) { if (layer < m_extraSearchers.size()) return m_extraSearchers[layer]; else return nullptr; }
             inline Options* GetOptions() { return &m_options; }
 
@@ -154,10 +199,16 @@ namespace SPTAG
                 }
             }
             inline WorkerNode* GetPendingWorker() const { return m_pendingWorker; }
+            const Distributed::HeadSyncLog::Cursors& LoadedHeadCut() const { return m_loadedHeadCut; }
+            bool InstallHeadSnapshot(const std::vector<Distributed::HeadSyncLog::VersionedEntry>& entries,
+                                     const Distributed::HeadSyncLog::Cursors& cut, uint64_t version);
+            bool PersistHeadSuffix(const std::vector<Distributed::HeadSyncLog::VersionedEntry>& entries, size_t count);
 
             inline SizeType GetNumSamples() const { return GetNumSamples(0); }
-            inline SizeType GetNumSamples(int layer) const { if (layer < m_extraSearchers.size()) return m_extraSearchers[layer]->GetNumSamples(); else return m_topIndex->GetNumSamples(); }
-            inline DimensionType GetFeatureDim() const { return m_topIndex->GetFeatureDim(); }
+            inline SizeType GetNumSamples(int layer) const {
+                auto top = PinHeads(); if (layer < m_extraSearchers.size()) return m_extraSearchers[layer]->GetNumSamples(); else return top->index->GetNumSamples(); }
+            inline DimensionType GetFeatureDim() const {
+                auto top = PinHeads(); return top->index->GetFeatureDim(); }
             inline SizeType GetValueSize() const { return m_options.m_dim * sizeof(T); }
 
             inline int GetCurrMaxCheck() const { return m_options.m_maxCheck; }
@@ -182,28 +233,31 @@ namespace SPTAG
                 return -1;
             }
             inline bool ContainSample(const SizeType idx) const { return ContainSample(idx, 0); }
-            inline bool ContainSample(const SizeType idx, int layer) const { 
+            inline bool ContainSample(const SizeType idx, int layer) const {
+                auto top = PinHeads();
                 if (layer < m_extraSearchers.size()) return m_extraSearchers[layer]->ContainSample(idx); 
                 else {
-                    auto it = m_topGlobalToLocalID.find(idx);
-                    if (it == m_topGlobalToLocalID.end()) return false;
-                    return m_topIndex->ContainSample(it->second);
+                    auto it = top->reverse.find(idx);
+                    if (it == top->reverse.end()) return false;
+                    return top->index->ContainSample(it->second);
                 }
             }
 
             std::shared_ptr<std::vector<std::uint64_t>> BufferSize() const
             {
+                auto top = PinHeads();
                 std::shared_ptr<std::vector<std::uint64_t>> buffersize(new std::vector<std::uint64_t>);
-                auto headIndexBufferSize = m_topIndex->BufferSize();
+                auto headIndexBufferSize = top->index->BufferSize();
                 buffersize->insert(buffersize->end(), headIndexBufferSize->begin(), headIndexBufferSize->end());
-                buffersize->push_back(sizeof(long long) * m_topIndex->GetNumSamples());
+                buffersize->push_back(sizeof(long long) * top->index->GetNumSamples());
                 return std::move(buffersize);
             }
 
             std::shared_ptr<std::vector<std::string>> GetIndexFiles() const
             {
+                auto top = PinHeads();
                 std::shared_ptr<std::vector<std::string>> files(new std::vector<std::string>);
-                auto headfiles = m_topIndex->GetIndexFiles();
+                auto headfiles = top->index->GetIndexFiles();
                 for (auto file : *headfiles) {
                     files->push_back(m_options.m_headIndexFolder + FolderSep + file);
                 }
@@ -245,31 +299,42 @@ namespace SPTAG
 
             inline const void* GetSample(const SizeType idx) const { return nullptr; }
             inline SizeType GetNumDeleted() const { return GetNumDeleted(0); }
-            inline SizeType GetNumDeleted(int layer) const { if (layer < m_extraSearchers.size()) return m_extraSearchers[layer]->GetNumDeleted(); else return m_topIndex->GetNumDeleted(); }
+            inline SizeType GetNumDeleted(int layer) const {
+                auto top = PinHeads(); if (layer < m_extraSearchers.size()) return m_extraSearchers[layer]->GetNumDeleted(); else return top->index->GetNumDeleted(); }
             inline bool NeedRefine() const
             {
-                return m_topIndex->NeedRefine();
+                auto top = PinHeads();
+                return top->index->NeedRefine();
                 //return GetNumDeleted(0) > (size_t)(GetNumSamples(0) * m_options.m_fDeletePercentageForRefine);
             }
             ErrorCode RefineSearchIndex(QueryResult &p_query, bool p_searchDeleted = false) const { return ErrorCode::Undefined; }
             ErrorCode SearchTree(QueryResult& p_query) const { return ErrorCode::Undefined; }
             ErrorCode AddHeadIndex(const void* p_data, SizeType VID, uint8_t version, DimensionType p_dimension, int tolayer, ExtraWorkSpace* extraWorkspace)
             {
+                std::unique_lock<std::mutex> writer(m_headWrite, std::defer_lock);
+                if (tolayer >= m_extraSearchers.size()) writer.lock();
+                auto top = PinHeads();
                 if (tolayer < m_extraSearchers.size()) {
                     std::shared_ptr<VectorSet> vectorSet(new BasicVectorSet(ByteArray((std::uint8_t*)p_data, m_options.m_dim * sizeof(T), false),
                         GetEnumValueType<T>(), m_options.m_dim, 1));
                     return m_extraSearchers[tolayer]->AddIndex(extraWorkspace, vectorSet, VID);
                 }
 
-                auto it = m_topGlobalToLocalID.find(VID);
-                if (it != m_topGlobalToLocalID.end()) {
-                    m_topIndex->ResetIndex(it->second);
-                    return ErrorCode::Success;
+                return AddTopHead(top, p_data, VID, p_dimension);
+            }
+
+        private:
+            ErrorCode AddTopHead(const std::shared_ptr<Heads>& top, const void* p_data, SizeType VID, DimensionType p_dimension) {
+                auto it = top->reverse.find(VID);
+                if (it != top->reverse.end()) {
+                    if (p_dimension != top->index->GetFeatureDim()) return ErrorCode::DimensionSizeMismatch;
+                    if (top->index->ContainSample(it->second)) return ErrorCode::Success;
+                    return top->index->ResetIndex(it->second);
                 }
 
                 SizeType begin, end;
                 ErrorCode ret;
-                if ((ret = m_topIndex->AddIndexId(p_data, 1, p_dimension, begin, end)) != ErrorCode::Success)
+                if ((ret = top->index->AddIndexId(p_data, 1, p_dimension, begin, end)) != ErrorCode::Success)
                 {
                     SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Failed to add head index for VID %d to top index.\n", VID);
                     return ret;
@@ -277,19 +342,22 @@ namespace SPTAG
 
                 {
                     std::unique_lock<std::shared_timed_mutex> tmplock(m_topLocalToGlobalIDLock);
-                    m_topLocalToGlobalID.AddBatch(1);
-                    *(m_topLocalToGlobalID.At(begin)) = VID;
-                    m_topGlobalToLocalID[VID] = begin;
+                    if (begin != top->ids.R() || (ret = top->ids.AddBatch(1)) != ErrorCode::Success)
+                        return ErrorCode::MemoryOverFlow;
+                    *(top->ids.At(begin)) = VID;
+                    top->reverse[VID] = begin;
                 }
-                return m_topIndex->AddIndexIdx(begin, end);
+                return top->index->AddIndexIdx(begin, end);
             }
+        public:
             
             ErrorCode GetHeadIndexMapping(int tolayer, std::vector<SizeType>& globalIDs) {
+                auto top = PinHeads();
                 globalIDs.clear();
                 if (tolayer >= m_extraSearchers.size()) {
-                    for (SizeType i = 0; i < m_topLocalToGlobalID.R(); i++) {
-                        if (m_topIndex->ContainSample(i))
-                            globalIDs.push_back(*(m_topLocalToGlobalID.At(i)));
+                    for (SizeType i = 0; i < top->ids.R(); i++) {
+                        if (top->index->ContainSample(i))
+                            globalIDs.push_back(*(top->ids.At(i)));
                     }
                     return ErrorCode::Success;
                 }
@@ -320,6 +388,7 @@ namespace SPTAG
 
             ErrorCode SetWorkSpaceFactory(std::unique_ptr<SPTAG::COMMON::IWorkSpaceFactory<SPTAG::COMMON::IWorkSpace>> up_workSpaceFactory)
             {
+                auto top = PinHeads();
                 SPTAG::COMMON::IWorkSpaceFactory<SPTAG::COMMON::IWorkSpace>* raw_generic_ptr = up_workSpaceFactory.release();
                 if (!raw_generic_ptr) return ErrorCode::Fail;
 
@@ -328,14 +397,14 @@ namespace SPTAG
                 if (!raw_specialized_ptr)
                 {
                     // If it is of type SPTAG::COMMON::WorkSpace, we should pass on to child index
-                    if (!m_topIndex) 
+                    if (!top->index)
                     {
                         delete raw_generic_ptr;
                         return ErrorCode::Fail;
                     }
                     else
                     {
-                        return m_topIndex->SetWorkSpaceFactory(std::unique_ptr<SPTAG::COMMON::IWorkSpaceFactory<SPTAG::COMMON::IWorkSpace>>(raw_generic_ptr));
+                        return top->index->SetWorkSpaceFactory(std::unique_ptr<SPTAG::COMMON::IWorkSpaceFactory<SPTAG::COMMON::IWorkSpace>>(raw_generic_ptr));
                     }
                     
                 }
@@ -395,6 +464,7 @@ namespace SPTAG
             void OpenMerge() { m_options.m_inPlace = false; }
             
             ErrorCode Checkpoint() {
+                auto top = PinHeads();
                 /** Lock & wait until all jobs done **/
                 while (!AllFinished())
                 {
@@ -420,7 +490,7 @@ namespace SPTAG
                 std::string filename = m_options.m_persistentBufferPath + FolderSep + m_options.m_headIndexFolder;
                 // Flush SPTAG
                 SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Saving in-memory index to %s\n", filename.c_str());
-                if ((ret = m_topIndex->SaveIndex(filename)) != ErrorCode::Success)
+                if ((ret = top->index->SaveIndex(filename)) != ErrorCode::Success)
                     return ret;
                 return ErrorCode::Success;
             }

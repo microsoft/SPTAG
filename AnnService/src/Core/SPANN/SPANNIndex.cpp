@@ -1,4 +1,10 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
+#include <filesystem>
+#include <fstream>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 // Licensed under the MIT License.
 
 #include "inc/Core/SPANN/Index.h"
@@ -25,6 +31,9 @@ extern "C" bool RocksDbIOUringEnable() { return true; }
 
 #ifdef TIKV
 #include "inc/Core/SPANN/ExtraTiKVController.h"
+#ifndef _WIN32
+#include <openssl/sha.h>
+#endif
 #endif
 
 namespace SPTAG
@@ -40,7 +49,8 @@ std::function<std::shared_ptr<Helper::DiskIO>(void)> f_createAsyncIO = []() -> s
 
 template <typename T> bool Index<T>::CheckHeadIndexType()
 {
-    SPTAG::VectorValueType v1 = m_topIndex->GetVectorValueType(), v2 = GetEnumValueType<T>();
+    auto top = PinHeads();
+    SPTAG::VectorValueType v1 = top->index->GetVectorValueType(), v2 = GetEnumValueType<T>();
     if (v1 != v2)
     {
         SPTAGLIB_LOG(
@@ -54,6 +64,7 @@ template <typename T> bool Index<T>::CheckHeadIndexType()
 
 template <typename T> void Index<T>::SetQuantizer(std::shared_ptr<SPTAG::COMMON::IQuantizer> quantizer)
 {
+    auto top = PinHeads();
     m_pQuantizer = quantizer;
     if (m_pQuantizer)
     {
@@ -69,17 +80,18 @@ template <typename T> void Index<T>::SetQuantizer(std::shared_ptr<SPTAG::COMMON:
                             ? COMMON::Utils::GetBase<std::uint8_t>() * COMMON::Utils::GetBase<std::uint8_t>()
                             : 1;
     }
-    if (m_topIndex)
+    if (top->index)
     {
-        m_topIndex->SetQuantizer(quantizer);
+        top->index->SetQuantizer(quantizer);
     }
 }
 
 template <typename T> ErrorCode Index<T>::LoadConfig(Helper::IniReader &p_reader)
 {
+    auto top = PinHeads();
     IndexAlgoType algoType = p_reader.GetParameter("Base", "IndexAlgoType", IndexAlgoType::Undefined);
     VectorValueType valueType = p_reader.GetParameter("Base", "ValueType", VectorValueType::Undefined);
-    if ((m_topIndex = CreateInstance(algoType, valueType)) == nullptr)
+    if ((top->index = CreateInstance(algoType, valueType)) == nullptr)
         return ErrorCode::FailedParseValue;
 
     std::string sections[] = {"Base", "SelectHead", "BuildHead", "BuildSSDIndex"};
@@ -102,28 +114,29 @@ template <typename T> ErrorCode Index<T>::LoadConfig(Helper::IniReader &p_reader
 
 template <typename T> ErrorCode Index<T>::LoadIndexDataFromMemory(const std::vector<ByteArray> &p_indexBlobs)
 {
+    auto top = PinHeads();
     /** Need to modify **/
-    m_topIndex->SetQuantizer(m_pQuantizer);
+    top->index->SetQuantizer(m_pQuantizer);
 
     if (!m_options.m_persistentBufferPath.empty() && !direxists(m_options.m_persistentBufferPath.c_str()))
         mkdir(m_options.m_persistentBufferPath.c_str());
 
-    if (m_topIndex->LoadIndexDataFromMemory(p_indexBlobs) != ErrorCode::Success)
+    if (top->index->LoadIndexDataFromMemory(p_indexBlobs) != ErrorCode::Success)
         return ErrorCode::Fail;
 
-    m_topIndex->SetParameter("NumberOfThreads", std::to_string(m_options.m_iSSDNumberOfThreads));
-    // m_topIndex->SetParameter("MaxCheck", std::to_string(m_options.m_maxCheck));
-    // m_topIndex->SetParameter("HashTableExponent", std::to_string(m_options.m_hashExp));
-    m_topIndex->UpdateIndex();
-    m_topIndex->SetReady(true);
+    top->index->SetParameter("NumberOfThreads", std::to_string(m_options.m_iSSDNumberOfThreads));
+    // top->index->SetParameter("MaxCheck", std::to_string(m_options.m_maxCheck));
+    // top->index->SetParameter("HashTableExponent", std::to_string(m_options.m_hashExp));
+    top->index->UpdateIndex();
+    top->index->SetReady(true);
 
-    m_topLocalToGlobalID.Initialize(m_topIndex->GetNumSamples(), 1, m_topIndex->m_iDataBlockSize, m_topIndex->m_iDataCapacity,
+    top->ids.Initialize(top->index->GetNumSamples(), 1, top->index->m_iDataBlockSize, top->index->m_iDataCapacity,
                                     p_indexBlobs.back().Data(), false);
-    m_topGlobalToLocalID.clear();
-    for (int i = 0; i < m_topIndex->GetNumSamples(); i++)
+    top->reverse.clear();
+    for (int i = 0; i < top->index->GetNumSamples(); i++)
     {
-        SizeType globalID = *(m_topLocalToGlobalID[i]);
-        m_topGlobalToLocalID[globalID] = i;
+        SizeType globalID = *(top->ids[i]);
+        top->reverse[globalID] = i;
     }
 
     if (m_freeWorkSpaceIds == nullptr) {
@@ -157,16 +170,20 @@ template <typename T> ErrorCode Index<T>::LoadIndexDataFromMemory(const std::vec
 template <typename T>
 ErrorCode Index<T>::LoadIndexData(const std::vector<std::shared_ptr<Helper::DiskIO>> &p_indexStreams)
 {
-    m_topIndex->SetQuantizer(m_pQuantizer);
+    auto top = PinHeads();
+    top->index->SetQuantizer(m_pQuantizer);
 
     if (!m_options.m_persistentBufferPath.empty() && !direxists(m_options.m_persistentBufferPath.c_str()))
         mkdir(m_options.m_persistentBufferPath.c_str());
 
-    auto headfiles = m_topIndex->GetIndexFiles();
-    if (m_options.m_recovery)
+    auto headfiles = top->index->GetIndexFiles();
+    bool installed = false;
+    if (!LoadInstalledHeads(installed)) return ErrorCode::Fail;
+    if (installed) top = PinHeads();
+    else if (m_options.m_recovery)
     {
         std::shared_ptr<std::vector<std::string>> files(new std::vector<std::string>);
-        auto headfiles = m_topIndex->GetIndexFiles();
+        auto headfiles = top->index->GetIndexFiles();
         SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Recovery: Loading another in-memory index\n");
         std::string filename = m_options.m_persistentBufferPath + FolderSep + m_options.m_headIndexFolder;
         for (auto file : *headfiles)
@@ -184,26 +201,26 @@ ErrorCode Index<T>::LoadIndexData(const std::vector<std::shared_ptr<Helper::Disk
             }
             handles.push_back(std::move(ptr));
         }
-        if (m_topIndex->LoadIndexData(handles) != ErrorCode::Success)
+        if (top->index->LoadIndexData(handles) != ErrorCode::Success)
             return ErrorCode::Fail;
     }
-    else if (m_topIndex->LoadIndexData(p_indexStreams) != ErrorCode::Success)
+    else if (top->index->LoadIndexData(p_indexStreams) != ErrorCode::Success)
         return ErrorCode::Fail;
 
-    m_topIndex->SetParameter("NumberOfThreads", std::to_string(m_options.m_iSSDNumberOfThreads));
-    m_topIndex->SetParameter("MaxCheck", std::to_string(m_options.m_maxCheck));
-    m_topIndex->SetParameter("HashTableExponent", std::to_string(m_options.m_hashExp));
-    m_topIndex->UpdateIndex();
-    m_topIndex->SetReady(true);
+    top->index->SetParameter("NumberOfThreads", std::to_string(m_options.m_iSSDNumberOfThreads));
+    top->index->SetParameter("MaxCheck", std::to_string(m_options.m_maxCheck));
+    top->index->SetParameter("HashTableExponent", std::to_string(m_options.m_hashExp));
+    top->index->UpdateIndex();
+    top->index->SetReady(true);
 
     SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Loading headID map\n");
-    m_topLocalToGlobalID.Load(p_indexStreams[m_topIndex->GetIndexFiles()->size()], m_topIndex->m_iDataBlockSize,
-                              m_topIndex->m_iDataCapacity);
-    m_topGlobalToLocalID.clear();
-    for (int i = 0; i < m_topIndex->GetNumSamples(); i++)
-    {
-        SizeType globalID = *(m_topLocalToGlobalID[i]);
-        m_topGlobalToLocalID[globalID] = i;
+    if (!installed) {
+        if (top->ids.Load(p_indexStreams[top->index->GetIndexFiles()->size()],
+                top->index->m_iDataBlockSize, top->index->m_iDataCapacity) != ErrorCode::Success ||
+            top->ids.R() != top->index->GetNumSamples()) return ErrorCode::Fail;
+        top->reverse.clear();
+        for (int i = 0; i < top->index->GetNumSamples(); i++)
+            top->reverse[*(top->ids[i])] = i;
     }
 
     if (m_freeWorkSpaceIds == nullptr) {
@@ -243,6 +260,7 @@ ErrorCode Index<T>::LoadIndexData(const std::vector<std::shared_ptr<Helper::Disk
 
 template <typename T> ErrorCode Index<T>::SaveConfig(std::shared_ptr<Helper::DiskIO> p_configOut)
 {
+    auto top = PinHeads();
     IOSTRING(p_configOut, WriteString, "[Base]\n");
 #define DefineBasicParameter(VarName, VarType, DefaultValue, RepresentStr)                                             \
     IOSTRING(p_configOut, WriteString,                                                                                 \
@@ -273,9 +291,9 @@ template <typename T> ErrorCode Index<T>::SaveConfig(std::shared_ptr<Helper::Dis
 #include "inc/Core/SPANN/ParameterDefinitionList.h"
 #undef DefineBuildHeadParameter
 
-    m_topIndex->SaveConfig(p_configOut);
+    top->index->SaveConfig(p_configOut);
 
-    Helper::Convert::ConvertStringTo<int>(m_topIndex->GetParameter("HashTableExponent").c_str(), m_options.m_hashExp);
+    Helper::Convert::ConvertStringTo<int>(top->index->GetParameter("HashTableExponent").c_str(), m_options.m_hashExp);
     IOSTRING(p_configOut, WriteString, "[BuildSSDIndex]\n");
 #define DefineSSDParameter(VarName, VarType, DefaultValue, RepresentStr)                                               \
     IOSTRING(p_configOut, WriteString,                                                                                 \
@@ -293,7 +311,8 @@ template <typename T> ErrorCode Index<T>::SaveConfig(std::shared_ptr<Helper::Dis
 template <typename T>
 ErrorCode Index<T>::SaveIndexData(const std::vector<std::shared_ptr<Helper::DiskIO>> &p_indexStreams)
 {
-    if (m_topIndex == nullptr) return ErrorCode::EmptyIndex;
+    auto top = PinHeads();
+    if (top->index == nullptr) return ErrorCode::EmptyIndex;
 
     SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "SaveIndexData: waiting for all background jobs to finish...\n");
     auto waitStart = std::chrono::steady_clock::now();
@@ -312,10 +331,10 @@ ErrorCode Index<T>::SaveIndexData(const std::vector<std::shared_ptr<Helper::Disk
     }
 
     ErrorCode ret;
-    if ((ret = m_topIndex->SaveIndexData(p_indexStreams)) != ErrorCode::Success)
+    if ((ret = top->index->SaveIndexData(p_indexStreams)) != ErrorCode::Success)
         return ret;
 
-    if ((ret = m_topLocalToGlobalID.Save(p_indexStreams[m_topIndex->GetIndexFiles()->size()])) != ErrorCode::Success)
+    if ((ret = top->ids.Save(p_indexStreams[top->index->GetIndexFiles()->size()])) != ErrorCode::Success)
         return ret;
 
     for (auto& searcher : m_extraSearchers) {
@@ -334,6 +353,7 @@ template <typename T> ErrorCode Index<T>::SearchIndex(QueryResult &p_query, bool
 
 template <typename T> ErrorCode Index<T>::SearchIndex(QueryResult &p_query, SearchStats* p_stats, bool p_searchDeleted) const
 {
+    auto top = PinHeads();
     if (!m_bReady)
         return ErrorCode::EmptyIndex;
 
@@ -353,7 +373,7 @@ template <typename T> ErrorCode Index<T>::SearchIndex(QueryResult &p_query, Sear
 
     ErrorCode ret;
     auto searchStart = std::chrono::high_resolution_clock::now();
-    if ((ret = m_topIndex->SearchIndex(*p_queryResults)) != ErrorCode::Success)
+    if ((ret = top->index->SearchIndex(*p_queryResults)) != ErrorCode::Success)
         return ret;
     auto headEnd = std::chrono::high_resolution_clock::now();
     if (p_stats)
@@ -366,7 +386,7 @@ template <typename T> ErrorCode Index<T>::SearchIndex(QueryResult &p_query, Sear
         auto res = p_queryResults->GetResult(i);
         if (res->VID == -1) break;
 
-        res->VID = static_cast<SizeType>(*(m_topLocalToGlobalID[res->VID]));
+        res->VID = static_cast<SizeType>(*(top->ids[res->VID]));
     }
 
     if ((ret = SearchDiskIndex(*p_queryResults, p_stats)) != ErrorCode::Success)
@@ -403,6 +423,15 @@ template <typename T>
 ErrorCode Index<T>::SearchIndexIterative(QueryResult &p_headQuery, QueryResult &p_query,
                                          COMMON::WorkSpace *p_indexWorkspace, ExtraWorkSpace *p_extraWorkspace,
                                          int p_batch, int &resultCount, bool first) const
+{
+    return SearchIndexIterativePinned(p_headQuery,p_query,p_indexWorkspace,p_extraWorkspace,
+                                      p_batch,resultCount,first,PinHeads());
+}
+
+template<typename T>
+ErrorCode Index<T>::SearchIndexIterativePinned(QueryResult &p_headQuery, QueryResult &p_query,
+                                         COMMON::WorkSpace *p_indexWorkspace, ExtraWorkSpace *p_extraWorkspace,
+                                         int p_batch, int &resultCount, bool first, const std::shared_ptr<Heads>& top) const
 {
     if (!m_bReady)
         return ErrorCode::EmptyIndex;
@@ -441,7 +470,7 @@ ErrorCode Index<T>::SearchIndexIterative(QueryResult &p_headQuery, QueryResult &
         {
             p_headQueryResults->SetResultNum(p_extraWorkspace->m_iteratorHeadInitialized ? headBatch : internalResultNum);
             p_headQueryResults->Reset();
-            bool found = m_topIndex->SearchIndexIterativeFromNeareast(
+            bool found = top->index->SearchIndexIterativeFromNeareast(
                 *p_headQueryResults, p_indexWorkspace, !p_extraWorkspace->m_iteratorHeadInitialized);
             p_extraWorkspace->m_iteratorHeadInitialized = true;
             if (!found)
@@ -450,10 +479,10 @@ ErrorCode Index<T>::SearchIndexIterative(QueryResult &p_headQuery, QueryResult &
             for (int i = 0; i < p_headQueryResults->GetResultNum() && static_cast<int>(candidates.size()) < p_count; ++i)
             {
                 auto res = p_headQueryResults->GetResult(i);
-                if (res == nullptr || res->VID < 0 || m_topLocalToGlobalID.R() == 0)
+                if (res == nullptr || res->VID < 0 || top->ids.R() == 0)
                     continue;
 
-                SizeType globalVID = static_cast<SizeType>(*(m_topLocalToGlobalID[res->VID]));
+                SizeType globalVID = static_cast<SizeType>(*(top->ids[res->VID]));
                 if (globalVID == MaxSize)
                     continue;
 
@@ -607,6 +636,7 @@ ErrorCode Index<T>::SearchIndexIterative(QueryResult &p_headQuery, QueryResult &
 template <typename T>
 std::shared_ptr<ResultIterator> Index<T>::GetIterator(const void *p_target, bool p_searchDeleted, std::function<bool(const ByteArray&)> p_filterFunc, int p_maxCheck) const
 {
+    auto top = PinHeads();
     if (!m_bReady)
         return nullptr;
     auto extraWorkspace = m_workSpaceFactory->GetWorkSpace();
@@ -627,7 +657,7 @@ std::shared_ptr<ResultIterator> Index<T>::GetIterator(const void *p_target, bool
     extraWorkspace->m_postingIDs.clear();
     extraWorkspace->ResetIteratorState(static_cast<int>(m_extraSearchers.size()), m_options.m_maxCheck, m_options.m_hashExp);
     std::shared_ptr<ResultIterator> resultIterator = std::make_shared<SPANNResultIterator<T>>(
-        this, m_topIndex.get(), p_target, std::move(extraWorkspace),
+        this, top, p_target, std::move(extraWorkspace),
         max(m_options.m_headBatch, m_options.m_searchInternalResultNum), p_maxCheck);
     return resultIterator;
 }
@@ -677,6 +707,7 @@ ErrorCode Index<T>::SearchIndexWithFilter(QueryResult &p_query, std::function<bo
 template <typename T> 
 ErrorCode Index<T>::SearchHeadIndex(QueryResult& p_query, int p_tolayer, ExtraWorkSpace *p_exWorkSpace) const
 {
+    auto top = PinHeads();
     COMMON::QueryResultSet<T> *p_queryResults;
     if (p_query.GetResultNum() >= m_options.m_searchInternalResultNum)
         p_queryResults = (COMMON::QueryResultSet<T> *)&p_query;
@@ -692,7 +723,7 @@ ErrorCode Index<T>::SearchHeadIndex(QueryResult& p_query, int p_tolayer, ExtraWo
     }
 
     ErrorCode ret;
-    if ((ret = m_topIndex->SearchIndex(*p_queryResults)) != ErrorCode::Success)
+    if ((ret = top->index->SearchIndex(*p_queryResults)) != ErrorCode::Success)
         return ret;
 
     for (int i = 0; i < p_queryResults->GetResultNum(); ++i)
@@ -700,7 +731,7 @@ ErrorCode Index<T>::SearchHeadIndex(QueryResult& p_query, int p_tolayer, ExtraWo
         auto res = p_queryResults->GetResult(i);
         if (res->VID == -1) break;
 
-        res->VID = static_cast<SizeType>(*(m_topLocalToGlobalID[res->VID]));
+        res->VID = static_cast<SizeType>(*(top->ids[res->VID]));
     }
 
     if (p_tolayer < m_extraSearchers.size() && (ret = SearchDiskIndex(*p_queryResults, nullptr, p_tolayer, p_exWorkSpace)) != ErrorCode::Success)
@@ -819,6 +850,7 @@ template <typename T>
 ErrorCode Index<T>::SearchDiskIndexIterative(QueryResult &p_headQuery, QueryResult &p_query,
                                         ExtraWorkSpace *extraWorkspace) const
 {
+    auto top = PinHeads();
     /*
     if (extraWorkspace->m_loadPosting)
     {
@@ -838,8 +870,8 @@ ErrorCode Index<T>::SearchDiskIndexIterative(QueryResult &p_headQuery, QueryResu
 
             extraWorkspace->m_postingIDs.emplace_back(res->VID);
 
-            if (m_topLocalToGlobalID.R() != 0)
-                res->VID = static_cast<SizeType>(*(m_topLocalToGlobalID[res->VID]));
+            if (top->ids.R() != 0)
+                res->VID = static_cast<SizeType>(*(top->ids[res->VID]));
             else
             {
                 res->VID = -1;
@@ -854,7 +886,7 @@ ErrorCode Index<T>::SearchDiskIndexIterative(QueryResult &p_headQuery, QueryResu
         extraWorkspace->m_loadedPostingNum += (int)(extraWorkspace->m_postingIDs.size());
     }
 
-    ErrorCode ret = m_extraSearcher->SearchIterativeNext(extraWorkspace, p_headQuery, p_query, m_topIndex, this);
+    ErrorCode ret = m_extraSearcher->SearchIterativeNext(extraWorkspace, p_headQuery, p_query, top->index, this);
     if (ret == ErrorCode::VectorNotFound && extraWorkspace->m_loadedPostingNum >= m_options.m_searchInternalResultNum)
         extraWorkspace->m_relaxedMono = true;
     return ret;
@@ -873,6 +905,7 @@ ErrorCode Index<T>::DebugSearchDiskIndex(QueryResult &p_query, int p_subInternal
                                          SearchStats *p_stats, std::set<SizeType> *truth,
                                          std::map<SizeType, std::set<SizeType>> *found) const
 {
+    auto top = PinHeads();
     if (m_extraSearchers.size() == 0)
         return ErrorCode::EmptyIndex;
 
@@ -883,8 +916,8 @@ ErrorCode Index<T>::DebugSearchDiskIndex(QueryResult &p_query, int p_subInternal
         if (res->VID == -1) break;
 
         auto global_VID = -1;
-        if (m_topLocalToGlobalID.R() != 0)
-            global_VID = static_cast<SizeType>(*(m_topLocalToGlobalID[res->VID]));
+        if (top->ids.R() != 0)
+            global_VID = static_cast<SizeType>(*(top->ids[res->VID]));
         if (truth && truth->count(global_VID))
             (*found)[res->VID].insert(global_VID);
         res->VID = global_VID;
@@ -917,7 +950,7 @@ ErrorCode Index<T>::DebugSearchDiskIndex(QueryResult &p_query, int p_subInternal
             if (res->VID == -1 || (limitDist > 0.1 && res->Dist > limitDist))
                 break;
 
-            if (m_topLocalToGlobalID.R() > 0) res->VID = static_cast<SizeType>(*(m_topLocalToGlobalID[res->VID]));
+            if (top->ids.R() > 0) res->VID = static_cast<SizeType>(*(top->ids[res->VID]));
             workSpace->m_postingIDs.emplace_back(res->VID);
         }
 
@@ -1250,6 +1283,7 @@ bool Index<T>::SelectHeadInternal(std::shared_ptr<Helper::VectorSetReader> &p_re
 
 template <typename T> ErrorCode Index<T>::BuildIndexInternalLayer(std::shared_ptr<Helper::VectorSetReader> &p_reader)
 {
+    auto top = PinHeads();
     int currentLayer = static_cast<int>(m_extraSearchers.size());
     COMMON::Dataset<SizeType> localToGlobalID;
     {
@@ -1276,7 +1310,7 @@ template <typename T> ErrorCode Index<T>::BuildIndexInternalLayer(std::shared_pt
 
     SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Begin Select Head...\n");
     auto t1 = std::chrono::high_resolution_clock::now();
-    if (m_options.m_selectHead && m_topIndex == nullptr)
+    if (m_options.m_selectHead && top->index == nullptr)
     {
         bool success = false;
         if (m_pQuantizer)
@@ -1298,19 +1332,19 @@ template <typename T> ErrorCode Index<T>::BuildIndexInternalLayer(std::shared_pt
     SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "select head time: %.2lfs\n", selectHeadTime);
 
     SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Begin Build Head...\n");
-    if (m_options.m_buildHead && m_topIndex == nullptr)
+    if (m_options.m_buildHead && top->index == nullptr)
     {
         auto valueType = m_pQuantizer ? SPTAG::VectorValueType::UInt8 : m_options.m_valueType;
         auto dims = m_pQuantizer ? m_pQuantizer->GetNumSubvectors() : m_options.m_dim;
 
-        m_topIndex = SPTAG::VectorIndex::CreateInstance(m_options.m_indexAlgoType, valueType);
-        m_topIndex->SetParameter("DistCalcMethod", SPTAG::Helper::Convert::ConvertToString(m_options.m_distCalcMethod));
-        m_topIndex->SetParameter("ParallelBKTBuild", m_options.m_parallelBKTBuild ? "true" : "false");
-        m_topIndex->SetQuantizer(m_pQuantizer);
+        top->index = SPTAG::VectorIndex::CreateInstance(m_options.m_indexAlgoType, valueType);
+        top->index->SetParameter("DistCalcMethod", SPTAG::Helper::Convert::ConvertToString(m_options.m_distCalcMethod));
+        top->index->SetParameter("ParallelBKTBuild", m_options.m_parallelBKTBuild ? "true" : "false");
+        top->index->SetQuantizer(m_pQuantizer);
 
         for (const auto &iter : m_topParameters)
         {
-            m_topIndex->SetParameter(iter.first.c_str(), iter.second.c_str());
+            top->index->SetParameter(iter.first.c_str(), iter.second.c_str());
         }
 
         std::shared_ptr<Helper::ReaderOptions> vectorOptions(
@@ -1324,23 +1358,23 @@ template <typename T> ErrorCode Index<T>::BuildIndexInternalLayer(std::shared_pt
         }
         {
             auto headvectorset = vectorReader->GetVectorSet();
-            if (m_topIndex->BuildIndex(headvectorset, nullptr, false, true, true) != ErrorCode::Success)
+            if (top->index->BuildIndex(headvectorset, nullptr, false, true, true) != ErrorCode::Success)
             {
                 SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Failed to build head index.\n");
                 return ErrorCode::Fail;
             }
             if (!m_options.m_quantizerFilePath.empty())
-                m_topIndex->SetQuantizerFileName(
+                top->index->SetQuantizerFileName(
                     m_options.m_quantizerFilePath.substr(m_options.m_quantizerFilePath.find_last_of("/\\") + 1));
-            if (m_topIndex->SaveIndex(m_options.m_indexDirectory + FolderSep + m_options.m_headIndexFolder) !=
+            if (top->index->SaveIndex(m_options.m_indexDirectory + FolderSep + m_options.m_headIndexFolder) !=
                 ErrorCode::Success)
             {
                 SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Failed to save head index.\n");
                 return ErrorCode::Fail;
             }
         }
-        m_topIndex.reset();
-        if (LoadIndex(m_options.m_indexDirectory + FolderSep + m_options.m_headIndexFolder, m_topIndex) !=
+        top->index.reset();
+        if (LoadIndex(m_options.m_indexDirectory + FolderSep + m_options.m_headIndexFolder, top->index) !=
             ErrorCode::Success)
         {
             SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Cannot load head index from %s!\n",
@@ -1355,23 +1389,23 @@ template <typename T> ErrorCode Index<T>::BuildIndexInternalLayer(std::shared_pt
     SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Begin Build SSDIndex...\n");
     if (m_options.m_enableSSD)
     {
-        if (m_topIndex == nullptr && LoadIndex(m_options.m_indexDirectory + FolderSep + m_options.m_headIndexFolder,
-                                            m_topIndex) != ErrorCode::Success)
+        if (top->index == nullptr && LoadIndex(m_options.m_indexDirectory + FolderSep + m_options.m_headIndexFolder,
+                                            top->index) != ErrorCode::Success)
         {
             SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Cannot load head index from %s!\n",
                          (m_options.m_indexDirectory + FolderSep + m_options.m_headIndexFolder).c_str());
             return ErrorCode::Fail;
         }
-        m_topIndex->SetQuantizer(m_pQuantizer);
+        top->index->SetQuantizer(m_pQuantizer);
 
         if (!CheckHeadIndexType())
             return ErrorCode::Fail;
 
-        m_topIndex->SetParameter("NumberOfThreads", std::to_string(m_options.m_iSSDNumberOfThreads));
-        m_topIndex->SetParameter("MaxCheck", std::to_string(m_options.m_maxCheck));
-        m_topIndex->SetParameter("HashTableExponent", std::to_string(m_options.m_hashExp));
+        top->index->SetParameter("NumberOfThreads", std::to_string(m_options.m_iSSDNumberOfThreads));
+        top->index->SetParameter("MaxCheck", std::to_string(m_options.m_maxCheck));
+        top->index->SetParameter("HashTableExponent", std::to_string(m_options.m_hashExp));
 
-        m_topIndex->UpdateIndex();
+        top->index->UpdateIndex();
 
         if (m_options.m_storage == Storage::STATIC)
         {
@@ -1384,7 +1418,7 @@ template <typename T> ErrorCode Index<T>::BuildIndexInternalLayer(std::shared_pt
 
         // Hand the routing worker (if any) to the freshly-created searcher
         // before BuildIndex runs. Build itself no longer routes postings
-        // (shared TiKV cluster — the driver writes straight to TiKV and PD
+        // (shared TiKV cluster â€” the driver writes straight to TiKV and PD
         // routes each key to the owning store), but other build-time hooks
         // that consult m_worker still benefit from seeing a non-null value.
         if (m_pendingWorker) {
@@ -1401,12 +1435,12 @@ template <typename T> ErrorCode Index<T>::BuildIndexInternalLayer(std::shared_pt
                              (m_options.m_indexDirectory + FolderSep + m_options.m_headIDFile).c_str());
                 return ErrorCode::Fail;
             }
-            m_topLocalToGlobalID.Load(ptr, m_topIndex->m_iDataBlockSize, m_topIndex->m_iDataCapacity);
-            m_topGlobalToLocalID.clear();
-            for (int i = 0; i < m_topIndex->GetNumSamples(); i++)
+            top->ids.Load(ptr, top->index->m_iDataBlockSize, top->index->m_iDataCapacity);
+            top->reverse.clear();
+            for (int i = 0; i < top->index->GetNumSamples(); i++)
             {
-                SizeType globalID = *(m_topLocalToGlobalID[i]);
-                m_topGlobalToLocalID[globalID] = i;
+                SizeType globalID = *(top->ids[i]);
+                top->reverse[globalID] = i;
             }
         }
 
@@ -1417,7 +1451,7 @@ template <typename T> ErrorCode Index<T>::BuildIndexInternalLayer(std::shared_pt
                 SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Extrasearcher is not available and failed to initialize.\n");
                 return ErrorCode::Fail;
             }
-            if (!m_extraSearchers.back()->BuildIndex(p_reader, m_topIndex, m_options, m_topLocalToGlobalID, m_topGlobalToLocalID, localToGlobalID))
+            if (!m_extraSearchers.back()->BuildIndex(p_reader, top->index, m_options, top->ids, top->reverse, localToGlobalID))
             {
                 SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "BuildSSDIndex Failed!\n");
                 return ErrorCode::Fail;
@@ -1447,6 +1481,7 @@ template <typename T> ErrorCode Index<T>::BuildIndexInternalLayer(std::shared_pt
 
 template <typename T> ErrorCode Index<T>::BuildIndexInternal(std::shared_ptr<Helper::VectorSetReader> &vectorReader, std::shared_ptr<Helper::ReaderOptions> &vectorOptions)
 {
+    auto top = PinHeads();
     if (!(m_options.m_indexDirectory.empty()) && !(direxists(m_options.m_indexDirectory.c_str())))
     {
         mkdir(m_options.m_indexDirectory.c_str());
@@ -1499,29 +1534,29 @@ template <typename T> ErrorCode Index<T>::BuildIndexInternal(std::shared_ptr<Hel
         std::string headIDPath = m_options.m_indexDirectory + FolderSep + m_options.m_headIDFile;
 
         // Load head index from disk
-        if (LoadIndex(headIndexPath, m_topIndex) != ErrorCode::Success) {
+        if (LoadIndex(headIndexPath, top->index) != ErrorCode::Success) {
             SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Cannot load head index for resume from %s\n", headIndexPath.c_str());
             m_options.m_headIDFile = origHeadIDFile;
             m_options.m_headVectorFile = origHeadVectorFile;
             m_options.m_headIndexFolder = origHeadIndexFolder;
             return ErrorCode::Fail;
         }
-        m_topIndex->SetQuantizer(m_pQuantizer);
-        m_topIndex->SetParameter("NumberOfThreads", std::to_string(m_options.m_iSSDNumberOfThreads));
-        m_topIndex->SetParameter("MaxCheck", std::to_string(m_options.m_maxCheck));
-        m_topIndex->SetParameter("HashTableExponent", std::to_string(m_options.m_hashExp));
-        m_topIndex->UpdateIndex();
+        top->index->SetQuantizer(m_pQuantizer);
+        top->index->SetParameter("NumberOfThreads", std::to_string(m_options.m_iSSDNumberOfThreads));
+        top->index->SetParameter("MaxCheck", std::to_string(m_options.m_maxCheck));
+        top->index->SetParameter("HashTableExponent", std::to_string(m_options.m_hashExp));
+        top->index->UpdateIndex();
 
         // Load head ID mapping
         {
             std::shared_ptr<Helper::DiskIO> ptr = SPTAG::f_createIO();
             if (ptr != nullptr && ptr->Initialize(headIDPath.c_str(),
                     std::ios::binary | std::ios::in)) {
-                m_topLocalToGlobalID.Load(ptr, m_topIndex->m_iDataBlockSize, m_topIndex->m_iDataCapacity);
-                m_topGlobalToLocalID.clear();
-                for (int i = 0; i < m_topIndex->GetNumSamples(); i++) {
-                    SizeType globalID = *(m_topLocalToGlobalID[i]);
-                    m_topGlobalToLocalID[globalID] = i;
+                top->ids.Load(ptr, top->index->m_iDataBlockSize, top->index->m_iDataCapacity);
+                top->reverse.clear();
+                for (int i = 0; i < top->index->GetNumSamples(); i++) {
+                    SizeType globalID = *(top->ids[i]);
+                    top->reverse[globalID] = i;
                 }
             }
         }
@@ -1550,7 +1585,7 @@ template <typename T> ErrorCode Index<T>::BuildIndexInternal(std::shared_ptr<Hel
         for (int layer = resumeLayer; layer < m_options.m_layers; layer++) {
             setLayerPaths(layer);
 
-            if (layer != resumeLayer) m_topIndex = nullptr;
+            if (layer != resumeLayer) top->index = nullptr;
             if (layer == 0) {
                 // Layer 0 uses the original base vectors
                 auto ret = BuildIndexInternalLayer(vectorReader);
@@ -1619,7 +1654,7 @@ template <typename T> ErrorCode Index<T>::BuildIndexInternal(std::shared_ptr<Hel
 
         // Layer 0
         setLayerPaths(0);
-        m_topIndex = nullptr;
+        top->index = nullptr;
         auto ret = BuildIndexInternalLayer(vectorReader);
         if (ret != ErrorCode::Success)
         {
@@ -1660,7 +1695,7 @@ template <typename T> ErrorCode Index<T>::BuildIndexInternal(std::shared_ptr<Hel
                 m_options.m_headIndexFolder = origHeadIndexFolder;
                 return ErrorCode::Fail;
             }
-            m_topIndex = nullptr;
+            top->index = nullptr;
             auto ret = BuildIndexInternalLayer(vectorReader);
             if (ret != ErrorCode::Success)
             {
@@ -1759,10 +1794,11 @@ ErrorCode Index<T>::BuildIndex(const void *p_data, SizeType p_vectorNum, Dimensi
 
 template <typename T> ErrorCode Index<T>::UpdateIndex()
 {
-    m_topIndex->SetParameter("NumberOfThreads", std::to_string(m_options.m_iSSDNumberOfThreads));
-    // m_topIndex->SetParameter("MaxCheck", std::to_string(m_options.m_maxCheck));
-    // m_topIndex->SetParameter("HashTableExponent", std::to_string(m_options.m_hashExp));
-    m_topIndex->UpdateIndex();
+    auto top = PinHeads();
+    top->index->SetParameter("NumberOfThreads", std::to_string(m_options.m_iSSDNumberOfThreads));
+    // top->index->SetParameter("MaxCheck", std::to_string(m_options.m_maxCheck));
+    // top->index->SetParameter("HashTableExponent", std::to_string(m_options.m_hashExp));
+    top->index->UpdateIndex();
     return ErrorCode::Success;
 }
 
@@ -1770,7 +1806,8 @@ template <typename T>
 ErrorCode Index<T>::RefineIndex(const std::vector<std::shared_ptr<Helper::DiskIO>> &p_indexStreams,
                                 IAbortOperation *p_abort, std::vector<SizeType> *p_mapping)
 {
-    if (m_topIndex == nullptr)
+    auto top = PinHeads();
+    if (top->index == nullptr)
         return ErrorCode::EmptyIndex;
 
     while (!AllFinished())
@@ -1791,33 +1828,33 @@ ErrorCode Index<T>::RefineIndex(const std::vector<std::shared_ptr<Helper::DiskIO
 
     std::vector<SizeType> headOldtoNew;
 
-    if ((ret = m_topIndex->RefineIndex(p_indexStreams, nullptr, &headOldtoNew)) != ErrorCode::Success)
+    if ((ret = top->index->RefineIndex(p_indexStreams, nullptr, &headOldtoNew)) != ErrorCode::Success)
         return ret;
 
-    COMMON::Dataset<SizeType> new_topLocalToGlobalID(m_topIndex->GetNumSamples() - m_topIndex->GetNumDeleted(), 1,
-                                                          m_topIndex->m_iDataBlockSize, m_topIndex->m_iDataCapacity);
-    for (int i = 0; i < m_topLocalToGlobalID.R(); i++)
+    COMMON::Dataset<SizeType> new_topLocalToGlobalID(top->index->GetNumSamples() - top->index->GetNumDeleted(), 1,
+                                                          top->index->m_iDataBlockSize, top->index->m_iDataCapacity);
+    for (int i = 0; i < top->ids.R(); i++)
     {
-        if (m_topIndex->ContainSample(i))
+        if (top->index->ContainSample(i))
         {
-            *(new_topLocalToGlobalID[headOldtoNew[i]]) = *(m_topLocalToGlobalID[i]);
+            *(new_topLocalToGlobalID[headOldtoNew[i]]) = *(top->ids[i]);
         }
     }
-    new_topLocalToGlobalID.Save(p_indexStreams[m_topIndex->GetIndexFiles()->size()]);
+    new_topLocalToGlobalID.Save(p_indexStreams[top->index->GetIndexFiles()->size()]);
     
     if ((ret = VectorIndex::LoadIndex(m_options.m_indexDirectory + FolderSep + m_options.m_headIndexFolder,
-                                                m_topIndex)) != ErrorCode::Success)
+                                                top->index)) != ErrorCode::Success)
         return ret;
 
-    if ((ret = m_topLocalToGlobalID.Load(
-                             m_options.m_indexDirectory + FolderSep + m_options.m_headIDFile, m_topIndex->m_iDataBlockSize,
-                             m_topIndex->m_iDataCapacity)) != ErrorCode::Success)
+    if ((ret = top->ids.Load(
+                             m_options.m_indexDirectory + FolderSep + m_options.m_headIDFile, top->index->m_iDataBlockSize,
+                             top->index->m_iDataCapacity)) != ErrorCode::Success)
                         return ret;
-    m_topGlobalToLocalID.clear();
-    for (int i = 0; i < m_topLocalToGlobalID.R(); i++)
+    top->reverse.clear();
+    for (int i = 0; i < top->ids.R(); i++)
     {    
-        SizeType globalID = *(m_topLocalToGlobalID[i]);
-        m_topGlobalToLocalID[globalID] = i;
+        SizeType globalID = *(top->ids[i]);
+        top->reverse[globalID] = i;
     }
 
     for (int i = 0; i < p_indexStreams.size(); i++)
@@ -1829,11 +1866,12 @@ ErrorCode Index<T>::RefineIndex(const std::vector<std::shared_ptr<Helper::DiskIO
 
 template <typename T> ErrorCode Index<T>::SetParameter(const char *p_param, const char *p_value, const char *p_section)
 {
+    auto top = PinHeads();
     if (SPTAG::Helper::StrUtils::StrEqualIgnoreCase(p_section, "BuildHead") &&
         !SPTAG::Helper::StrUtils::StrEqualIgnoreCase(p_param, "isExecute"))
     {
-        if (m_topIndex != nullptr)
-            return m_topIndex->SetParameter(p_param, p_value);
+        if (top->index != nullptr)
+            return top->index->SetParameter(p_param, p_value);
         else
             m_topParameters[p_param] = p_value;
     }
@@ -1867,11 +1905,12 @@ template <typename T> ErrorCode Index<T>::SetParameter(const char *p_param, cons
 
 template <typename T> std::string Index<T>::GetParameter(const char *p_param, const char *p_section) const
 {
+    auto top = PinHeads();
     if (SPTAG::Helper::StrUtils::StrEqualIgnoreCase(p_section, "BuildHead") &&
         !SPTAG::Helper::StrUtils::StrEqualIgnoreCase(p_param, "isExecute"))
     {
-        if (m_topIndex != nullptr)
-            return m_topIndex->GetParameter(p_param);
+        if (top->index != nullptr)
+            return top->index->GetParameter(p_param);
         else
         {
             auto iter = m_topParameters.find(p_param);
@@ -2030,12 +2069,13 @@ ErrorCode Index<T>::AddIndex(const void *p_data, SizeType p_vectorNum, Dimension
 template <typename T>
 ErrorCode Index<T>::Check()
 {
+    auto top = PinHeads();
     std::atomic<ErrorCode> ret = ErrorCode::Success;
     while (!AllFinished())
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    //if ((ret = m_topIndex->Check()) != ErrorCode::Success)
+    //if ((ret = top->index->Check()) != ErrorCode::Success)
     //    return ret;
 
     std::vector<std::thread> mythreads;
@@ -2094,12 +2134,16 @@ ErrorCode Index<T>::Check()
 
 template <typename T> ErrorCode Index<T>::DeleteIndex(const SizeType &p_id, int tolayer)
 {
+    std::unique_lock<std::mutex> writer(m_headWrite, std::defer_lock);
+    if (tolayer >= m_extraSearchers.size()) writer.lock();
+    auto top = PinHeads();
     std::shared_lock<std::shared_timed_mutex> sharedlock(m_dataDeleteLock);
     if (tolayer >= m_extraSearchers.size()) {
-        auto it = m_topGlobalToLocalID.find(p_id);
-        if (it != m_topGlobalToLocalID.end())
+        auto it = top->reverse.find(p_id);
+        if (it != top->reverse.end())
         {
-            m_topIndex->DeleteIndex(it->second);
+            if (!top->index->ContainSample(it->second)) return ErrorCode::Success;
+            return top->index->DeleteIndex(it->second);
         } else {
             return ErrorCode::VectorNotFound;
         }
@@ -2110,12 +2154,15 @@ template <typename T> ErrorCode Index<T>::DeleteIndex(const SizeType &p_id, int 
 
 template <typename T> ErrorCode Index<T>::ResetIndex(const SizeType& p_id, int tolayer)
 {
+    std::unique_lock<std::mutex> writer(m_headWrite, std::defer_lock);
+    if (tolayer >= m_extraSearchers.size()) writer.lock();
+    auto top = PinHeads();
     std::shared_lock<std::shared_timed_mutex> sharedlock(m_dataDeleteLock);
     if (tolayer >= m_extraSearchers.size()) {
-        auto it = m_topGlobalToLocalID.find(p_id);
-        if (it != m_topGlobalToLocalID.end())
+        auto it = top->reverse.find(p_id);
+        if (it != top->reverse.end())
         {
-            m_topIndex->ResetIndex(it->second);
+            top->index->ResetIndex(it->second);
         } else {
             return ErrorCode::VectorNotFound;
         }
@@ -2200,6 +2247,11 @@ template <typename T> void Index<T>::PrepareDB(std::shared_ptr<Helper::KeyValueI
 }
 } // namespace SPANN
 } // namespace SPTAG
+
+namespace SPTAG { namespace SPANN {
+#include "HeadGeneration.inc"
+#include "DistributedBase.inc"
+}}
 
 #define DefineVectorValueType(Name, Type) template class SPTAG::SPANN::Index<Type>;
 

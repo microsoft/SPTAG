@@ -89,6 +89,7 @@ public:
     virtual ErrorCode SaveIndex(std::string& p_config, const std::vector<ByteArray>& p_indexBlobs,  std::vector<SizeType>* p_mapping = nullptr);
 
     virtual ErrorCode SaveIndex(const std::string& p_folderPath,  std::vector<SizeType>* p_mapping = nullptr);
+    ErrorCode SaveIndexFolder(const std::string& folder, std::vector<SizeType>* mapping, bool refine);
 
     virtual ErrorCode SaveIndexToFile(const std::string& p_file, IAbortOperation* p_abort = nullptr,  std::vector<SizeType>* p_mapping = nullptr);
 

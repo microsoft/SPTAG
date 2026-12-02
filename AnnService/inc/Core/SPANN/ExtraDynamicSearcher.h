@@ -806,8 +806,13 @@ namespace SPTAG::SPANN {
                 m_headSyncLog->StartReconciler(
                     std::move(shards),
                     [this](const Distributed::HeadSyncLog::VersionedEntry& entry) {
-                        ApplyHeadSyncEntry(entry.entry);
-                        return true;
+                        return ApplyHeadSyncEntry(entry.entry);
+                    },
+                    [this](const auto& state, const auto& cut, uint64_t version) {
+                        return m_headIndex->InstallHeadSnapshot(state, cut, version);
+                    }, m_headIndex->LoadedHeadCut(),
+                    [this](const auto& entries, size_t count) {
+                        return m_headIndex->PersistHeadSuffix(entries,count);
                     });
             } else {
                 m_worker->SetHeadSyncCallback(m_layer, [this](const HeadSyncEntry& entry) {
@@ -992,10 +997,6 @@ namespace SPTAG::SPANN {
                             "PublishHeadSync: failed to persist %zu entries for shard %d\n",
                             owned.size(), shard);
                         ok = false;
-                    } else {
-                        // We just applied these locally, so skip replaying
-                        // our own writes on the next reconcile tick.
-                        m_headSyncLog->StoreCursor(shard, version);
                     }
                 } else {
                     // No durable log on this layer: still stamp the shard so
@@ -1015,24 +1016,28 @@ namespace SPTAG::SPANN {
         // Apply one head topology change to this node's in-memory head
         // index. Must stay idempotent: the reconciler replays a shard's log
         // from a cursor and the publisher applies locally before publishing.
-        void ApplyHeadSyncEntry(const HeadSyncEntry& p_entry) {
+        bool ApplyHeadSyncEntry(const HeadSyncEntry& p_entry) {
 #ifdef SPTAG_FAILURE_TESTS
             FailureTest::Hit(p_entry.op == HeadSyncEntry::Op::Add ?
                 "insert.sync.before-add" : "insert.sync.before-delete", p_entry.headVID);
 #endif
             if (p_entry.op == HeadSyncEntry::Op::Add) {
-                m_headIndex->AddHeadIndex(p_entry.headVector.data(), p_entry.headVID, 0,
+                if (p_entry.headVector.size() % sizeof(ValueType) ||
+                    (m_headIndex->GetDiskIndex(m_layer+1) && p_entry.headVector.size()!=m_opt->m_dim*sizeof(ValueType)) ||
+                    m_headIndex->AddHeadIndex(p_entry.headVector.data(), p_entry.headVID, 0,
                     static_cast<DimensionType>(p_entry.headVector.size() / sizeof(ValueType)),
-                    m_layer + 1, nullptr);
+                    m_layer + 1, nullptr) != ErrorCode::Success) return false;
                 if (m_worker) m_worker->NoteHeadSyncApplyAdd();
             } else {
-                m_headIndex->DeleteIndex(p_entry.headVID, m_layer + 1);
+                auto ec = m_headIndex->DeleteIndex(p_entry.headVID, m_layer + 1);
+                if (ec != ErrorCode::Success && ec != ErrorCode::VectorNotFound) return false;
                 if (m_worker) m_worker->NoteHeadSyncApplyDelete();
             }
 #ifdef SPTAG_FAILURE_TESTS
             FailureTest::Hit(p_entry.op == HeadSyncEntry::Op::Add ?
                 "insert.sync.applied-add" : "insert.sync.applied-delete", p_entry.headVID);
 #endif
+            return true;
         }
 
         // A peer performed a Split/Merge that changed a head we own and is
@@ -1050,7 +1055,7 @@ namespace SPTAG::SPANN {
                     (std::int64_t)p_entry.headVID, ownerNode);
                 return;
             }
-            ApplyHeadSyncEntry(p_entry);
+            if (!ApplyHeadSyncEntry(p_entry)) return;
             std::vector<HeadSyncEntry> entries;
             entries.push_back(p_entry);
             PublishHeadSync(entries);

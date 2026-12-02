@@ -20,9 +20,10 @@ namespace SPTAG
 		class SPANNResultIterator : public ResultIterator
 		{
 		public:
-			SPANNResultIterator(const Index<T>* p_spannIndex, const VectorIndex* p_index, const void* p_target,
+			SPANNResultIterator(const Index<T>* p_spannIndex, std::shared_ptr<typename Index<T>::Heads> heads, const void* p_target,
 				std::unique_ptr<SPANN::ExtraWorkSpace> p_extraWorkspace,
-				int p_batch, int p_maxCheck): ResultIterator(p_index, p_target, false, p_batch, nullptr, p_maxCheck),
+				int p_batch, int p_maxCheck): ResultIterator(heads->index.get(), p_target, false, p_batch, nullptr, p_maxCheck),
+                m_heads(std::move(heads)),
 				m_spannIndex(p_spannIndex),
                 m_extraWorkspace(std::move(p_extraWorkspace)), 
 				m_errorCode(ErrorCode::Success)
@@ -51,8 +52,8 @@ namespace SPTAG
 				 if (m_workspace == nullptr) return m_queryResult;
 
 				 int resultCount = 0;
-			     m_errorCode = m_spannIndex->SearchIndexIterative(*m_headQueryResult, *m_queryResult,
-					 (COMMON::WorkSpace*)GetWorkSpace(), m_extraWorkspace.get(), batch, resultCount, m_isFirstResult);
+			     m_errorCode = m_spannIndex->SearchIndexIterativePinned(*m_headQueryResult, *m_queryResult,
+					 (COMMON::WorkSpace*)GetWorkSpace(), m_extraWorkspace.get(), batch, resultCount, m_isFirstResult,m_heads);
 			     m_isFirstResult = false;
 
 				 for (int i = 0; i < resultCount; i++)
@@ -85,6 +86,7 @@ namespace SPTAG
 			}
 
 		private:
+            std::shared_ptr<typename Index<T>::Heads> m_heads;
 			const Index<T>* m_spannIndex;
 			std::unique_ptr<QueryResult> m_headQueryResult;
 			std::unique_ptr<SPANN::ExtraWorkSpace> m_extraWorkspace;

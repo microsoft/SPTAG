@@ -86,3 +86,25 @@ For the three Split replacement runs, only the affected worker was replaced. Non
 | M5 | Fail loser deletion / lose successful deletion reply | VIOLATION | `loser_delete_failure`, `loser_reply_lost`: the survivor retained the union in both. Within 15 seconds neither run published Delete; two peers still exposed loser 52. Later convergence was not measured. |
 | M6 | Holder crashes after write / after delete, before unlock | VIOLATION | Both runs rejected the expired token before owner restart. After restart the owner reissued the old token: a stale write persisted and a stale unlock revoked the replacement lease. This was process restart, not cross-host takeover. |
 | M7 | Delay / duplicate / reorder Delete | PASS | `delay_delete`, `duplicate_delete`, `reorder_delete`: peers retired head 52 during delayed delivery; neither duplicate Delete nor reordered stale Add revived it. |
+
+## HeadSync (H1–H6)
+
+| ID | Fault branch | Result | Observation / missing execution |
+|---|---|---|---|
+| H1 | Crash during publication | PASS | `publication_crash`: after restart, retry published the orphaned log entry once; independent cursors were 1/1/1. This does not establish atomic publication of structural metadata. |
+| H1 | Lose commit reply | VIOLATION | `commit_reply_lost`: retry returned version 2 rather than the original version 1. Independent log read found version 2; all three cursors reached 2. |
+| H2 | No notification after publication | PASS | `no_notification`: owner persisted Delete for head 2 without broadcasting. All three workers removed it; independent TiKV read found version 1 and cursors 1/1/1. This was omission at the sender, not packet interception. |
+| H2 | Duplicate / reorder notification | PASS | `duplicate_notification` and `reordered_notification`: workers converged on the expected head state and independent cursors were 2/2/2 in both runs. Reordering was inside a notification request, not at the TCP layer. |
+| H3 | Restore heads at 5 with separately saved cursor 7 | VIOLATION | `stale_checkpoint`: neither Delete at versions 6 and 7 replayed against the restored version-5 heads. A local query succeeded, but the worker did not rejoin the ring. |
+| H4 | Next log entry compacted | PASS | Patched run `sptag-fr-8a366639ae4e`: with entry 6 missing, the normal reconciler recovered from base v5 using the v7 snapshot and replayed entry 8. Before the fix, `compacted_gap` ended at cursors 7/5/7 (VIOLATION). |
+| H4 | Interrupt snapshot installation | PASS | In that run, SIGKILL hit `headsync.snapshot-staged` at v7. Normal restart retained complete v5, retried installation and replayed v8 without manual repair. A second reopen without a worker matched all 117,520 head slots byte-for-byte against the healthy peer. This used an existing base and private persistent disk, not empty-disk bootstrap. |
+| H5 | Entry 6 fails to read while 7 exists | PASS | `read_six_failure`: affected cursor stayed at 5 during the fault; after release, workers converged and independent cursors were 7/7/7. |
+| H5 | Entry 6 fails to apply while 7 exists | VIOLATION | `apply_six_failure`: the affected cursor reached 7 while entry 6's Add was still missing. Independent final cursors were 7/7/7; cursor agreement did not imply head agreement. |
+| H6 | Crash during checkpoint | VIOLATION | `checkpoint_crash`: after SIGKILL during checkpoint, restart loaded the older heads with cursor 7 and did not replay the missing suffix. |
+
+The [H4 snapshot receipt](headsync-sift1m/h4-sdr-verdict.json) covers recovery
+with an existing base. The separate [empty-disk H3–H6 receipt](headsync-sift1m/empty-logical-host-sdr-verdict.json)
+records a PASS on a fresh logical host: after compaction and interruption of
+the first installer, the replacement opened at cursor 5, replayed through 8,
+and preserved the expected head IDs and vectors on reopen. This is not a
+retrospective PASS for the stale-checkpoint and checkpoint-crash cases above.

@@ -1,0 +1,94 @@
+{
+  "run_id": "sptag-fr-9534d7ef1abd",
+  "image": "sha256:64d83ea0283a6f37ef4a56a34031c3ca4fc6aa0362c642c4fbb919663a3226c3",
+  "status": "PASS",
+  "failures": [],
+  "samples": {
+    "caller/cold": {
+      "live": 117520,
+      "sha256": "4dde57742735a2160260e740dc7fd777bfd628b6a954ba61a26e4dc411c4f4d7",
+      "cut": {}
+    },
+    "resume/opened": {
+      "live": 117515,
+      "sha256": "a7b5eaee878626234c77e0dad36a6e79544c7ff7c5ae194c783a0c0b9ebb977d",
+      "cut": {
+        "0": 5,
+        "1": 0,
+        "2": 0
+      }
+    },
+    "resume/applied": {
+      "live": 117512,
+      "sha256": "5c1e4f2e9daa2184c4ac7f7f6c188ce686b9dbf11b233e478c737776abf6d60c",
+      "cut": {
+        "0": 8,
+        "1": 0,
+        "2": 0
+      }
+    },
+    "reopen/opened": {
+      "live": 117512,
+      "sha256": "5c1e4f2e9daa2184c4ac7f7f6c188ce686b9dbf11b233e478c737776abf6d60c",
+      "cut": {
+        "0": 8,
+        "1": 0,
+        "2": 0
+      }
+    }
+  },
+  "subjects": [
+    1,
+    2,
+    23,
+    26,
+    36,
+    37,
+    47,
+    52
+  ],
+  "native_order": [
+    [
+      "headsync.snapshot-staged",
+      5
+    ],
+    [
+      "insert.sync.applied-delete",
+      37
+    ],
+    [
+      "insert.sync.applied-delete",
+      47
+    ],
+    [
+      "insert.sync.applied-delete",
+      52
+    ],
+    [
+      "headsync.cursor-stored",
+      8
+    ]
+  ],
+  "durable": {
+    "cursors": [
+      8,
+      0,
+      0
+    ],
+    "entries": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      "0125000000000000000000000000000000",
+      "012f000000000000000000000000000000",
+      "0134000000000000000000000000000000"
+    ],
+    "version": 8
+  },
+  "query": {
+    "code": 0,
+    "vid": 551188
+  }
+}
