@@ -72,3 +72,17 @@ and the [I4 readback and replay evidence](insert-sift1m/i4-sdr-verdict.json).
 | P8 | Fail first read of oversized cascade child | PASS | `cascade_child_retry`: child 3329 retried the failed Get successfully; triggering VID 651610 remained reachable. |
 
 For the three Split replacement runs, only the affected worker was replaced. None received the ring within 15 seconds. Independent TiKV reads followed a further 15-second observation; the results establish state in that window, not permanent loss.
+
+## Merge (M1–M7)
+
+| ID | Fault branch | Result | Observation / missing execution |
+|---|---|---|---|
+| M1 | Fail source read | PASS | `source_read_failure`: one hit on head 52; disk error, both postings unchanged, neither retired. |
+| M1 | Source retired | PASS | `retired_source`: the attempt stopped with the original postings intact. |
+| M2 | Local / remote candidate lock contention | PASS | `local_candidate_busy`, `remote_candidate_busy`: each retried the same source exactly once. |
+| M3 | Fail locked candidate Get | PASS | `candidate_read_failure`: both original postings remained intact and both locks were released. |
+| M4 | Fail survivor Put before write | PASS | `survivor_put_failure`: the two original postings retained 7 and 24 records. |
+| M4 | Lose successful survivor Put reply | PASS | `survivor_reply_lost`: the deduplicated 30-record union was durable and the loser remained intact. |
+| M5 | Fail loser deletion / lose successful deletion reply | VIOLATION | `loser_delete_failure`, `loser_reply_lost`: the survivor retained the union in both. Within 15 seconds neither run published Delete; two peers still exposed loser 52. Later convergence was not measured. |
+| M6 | Holder crashes after write / after delete, before unlock | VIOLATION | Both runs rejected the expired token before owner restart. After restart the owner reissued the old token: a stale write persisted and a stale unlock revoked the replacement lease. This was process restart, not cross-host takeover. |
+| M7 | Delay / duplicate / reorder Delete | PASS | `delay_delete`, `duplicate_delete`, `reorder_delete`: peers retired head 52 during delayed delivery; neither duplicate Delete nor reordered stale Add revived it. |

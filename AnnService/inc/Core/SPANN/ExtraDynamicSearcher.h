@@ -72,17 +72,41 @@ namespace SPTAG::SPANN {
         private:
             ExtraDynamicSearcher<ValueType>* m_extraIndex;
             SizeType m_headID;
+            unsigned m_attempt;
             std::function<void()> m_callback;
         public:
-            MergeAsyncJob(ExtraDynamicSearcher<ValueType>* extraIndex, SizeType headID, std::function<void()> p_callback)
-                : m_extraIndex(extraIndex), m_headID(headID), m_callback(std::move(p_callback)) {}
+            MergeAsyncJob(ExtraDynamicSearcher<ValueType>* extraIndex, SizeType headID, std::function<void()> p_callback, unsigned attempt = 0)
+                : m_extraIndex(extraIndex), m_headID(headID), m_attempt(attempt), m_callback(std::move(p_callback)) {}
 
             ~MergeAsyncJob() {}
             inline void exec(IAbortOperation* p_abort) {
                 SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Cannot support job.exec(abort)!\n");
             }
             inline void exec(void* p_workSpace, IAbortOperation* p_abort) override {
-                ErrorCode ret = m_extraIndex->MergePostings((ExtraWorkSpace*)p_workSpace, m_headID);
+                bool busy = false;
+                auto run = [&] { return m_extraIndex->MergePostings((ExtraWorkSpace*)p_workSpace, m_headID, &busy); };
+#ifdef SPTAG_FAILURE_TESTS
+                FailureTest::Hit("merge.job-start", m_headID);
+#endif
+#ifdef SPTAG_FAILURE_TESTS
+                ErrorCode ret = m_extraIndex->m_mergeTaskForTest ?
+                    m_extraIndex->m_mergeTaskForTest(m_headID, run) : run();
+#else
+                ErrorCode ret = run();
+#endif
+#ifdef SPTAG_FAILURE_TESTS
+                FailureTest::Hit("merge.job-finished", m_headID);
+#endif
+                if (busy && m_attempt < 4) {
+                    // Keep the reservation but release both posting locks before backoff.
+                    std::this_thread::sleep_for(std::chrono::milliseconds((2u << m_attempt) + m_headID % 7));
+                    m_extraIndex->EnqueueReservedMerge(m_headID, std::move(m_callback), m_attempt + 1);
+                    ret = ErrorCode::Success;
+                    m_callback = nullptr;
+                } else if (busy) {
+                    std::unique_lock<std::shared_timed_mutex> guard(m_extraIndex->m_mergeListLock);
+                    m_extraIndex->m_mergeList.unsafe_erase(m_headID);
+                }
                 if (ret != ErrorCode::Success)
                     m_extraIndex->m_asyncStatus = ret;
                 m_extraIndex->m_mergeJobsInFlight--;
@@ -341,6 +365,10 @@ namespace SPTAG::SPANN {
         bool InspectDeletedForTest(SizeType vid) {
             return m_versionMap->Deleted(vid, COMMON::VersionReadPolicy::UseCache);
         }
+        std::unique_lock<std::shared_timed_mutex> TryPostingLockForTest(SizeType head) {
+            return std::unique_lock<std::shared_timed_mutex>(m_rwLocks[head], std::try_to_lock);
+        }
+        std::function<ErrorCode(SizeType, std::function<ErrorCode()>)> m_mergeTaskForTest;
         ErrorCode MergeForTest(ExtraWorkSpace* workspace, SizeType head) {
             {
                 std::unique_lock<std::shared_timed_mutex> lock(m_mergeListLock);
@@ -2227,7 +2255,7 @@ namespace SPTAG::SPANN {
             return ErrorCode::Success;
         }
 
-        ErrorCode MergePostings(ExtraWorkSpace *p_exWorkSpace, SizeType headID)
+        ErrorCode MergePostings(ExtraWorkSpace *p_exWorkSpace, SizeType headID, bool* candidateBusy = nullptr)
         {
             std::unique_lock<std::shared_timed_mutex> lock(m_rwLocks[headID]);
 
@@ -2331,17 +2359,6 @@ namespace SPTAG::SPANN {
             m_headIndex->SearchHeadIndex(queryResults, m_layer + 1, p_exWorkSpace);
 
             std::string nextPostingList;
-            // If a candidate is unavailable (remote lease busy or local
-            // lock held by a peer op), skip it and try the next neighbor
-            // instead of re-enqueueing the whole Merge job.  Re-enqueue
-            // is a livelock trap when two adjacent heads pick each other
-            // as the top merge candidate -- each fails to lock the other,
-            // both re-enqueue, and the new copies race back through the
-            // same path with zero backoff.  Skipping degrades to "no
-            // merge this round", which is fine: the head will become
-            // merge-eligible again in the next round once its posting
-            // list crosses the threshold.
-
             for (int i = 1; i < queryResults.GetResultNum(); ++i)
             {
                 BasicResult* queryResult = queryResults.GetResult(i);
@@ -2369,12 +2386,23 @@ namespace SPTAG::SPANN {
 
                     if (isRemoteCandidate) {
                         if (!remoteLease.acquire(m_worker, remoteNodeIndex, m_layer, queryResult->VID)) {
-                            continue;
+                            if (candidateBusy) *candidateBusy = true;
+                            return ErrorCode::Fail;
                         }
+#ifdef SPTAG_FAILURE_TESTS
+                        FailureTest::Hit("merge.remote-candidate-locked", queryResult->VID);
+#endif
                     } else {
                         if (m_rwLocks.hash_func(queryResult->VID) != m_rwLocks.hash_func(headID)) {
+#ifdef SPTAG_FAILURE_TESTS
+                            FailureTest::Hit("merge.before-candidate-lock", queryResult->VID);
+#endif
                             if (!anotherLock.try_lock()) {
-                                continue;
+#ifdef SPTAG_FAILURE_TESTS
+                                FailureTest::Hit("merge.candidate-lock-busy", queryResult->VID);
+#endif
+                                if (candidateBusy) *candidateBusy = true;
+                                return ErrorCode::Fail;
                             }
                         }
                     }
@@ -2432,6 +2460,10 @@ namespace SPTAG::SPANN {
                         mergedPostingList.resize(currentLength * m_vectorInfoSize);
                         continue;
                     }
+#ifdef SPTAG_FAILURE_TESTS
+                    FailureTest::Hit("merge.survivor-selected", currentLength >= nextLength ? headID : queryResult->VID);
+                    FailureTest::Hit("merge.loser-selected", currentLength >= nextLength ? queryResult->VID : headID);
+#endif
                     if (currentLength >= nextLength) 
                     {               
                         if (vectorIdSet.find(headID) == vectorIdSet.end() && nextVectorIdSet.find(headID) == nextVectorIdSet.end() && headVec != nullptr) {
@@ -2442,6 +2474,9 @@ namespace SPTAG::SPANN {
                             return ret;
                         }
                         CheckCentroid(headID, mergedPostingList, "MergePostings-currentLength >= nextLength");
+#ifdef SPTAG_FAILURE_TESTS
+                        FailureTest::Hit("merge.before-loser-cleanup", queryResult->VID);
+#endif
                         m_headIndex->DeleteIndex(queryResult->VID, m_layer + 1);
                         if ((ret=db->Delete(DBKey(queryResult->VID))) != ErrorCode::Success)
                         {
@@ -2472,6 +2507,9 @@ namespace SPTAG::SPANN {
                             return ret;
                         }
                         CheckCentroid(queryResult->VID, mergedPostingList, "MergePostings-currentLength < nextLength");
+#ifdef SPTAG_FAILURE_TESTS
+                        FailureTest::Hit("merge.before-loser-cleanup", headID);
+#endif
                         m_headIndex->DeleteIndex(headID, m_layer + 1);
                         if ((ret = db->Delete(DBKey(headID))) != ErrorCode::Success)
                         {
@@ -2485,6 +2523,9 @@ namespace SPTAG::SPANN {
                         deletedPostingList = &currentPostingList;
                         deletedLength = currentLength;
                     }
+#ifdef SPTAG_FAILURE_TESTS
+                    FailureTest::Hit("merge.loser-deleted", deletedHeadVID);
+#endif
                     if (isRemoteCandidate) {
                         // Release advisory remote lease before reassign below.
                         remoteLease.release();
@@ -2618,12 +2659,22 @@ namespace SPTAG::SPANN {
                 }
             }
 
-            auto* curJob = new MergeAsyncJob(this, headID, p_callback);
+            EnqueueReservedMerge(headID, std::move(p_callback), 0);
+        }
+
+    private:
+        void EnqueueReservedMerge(SizeType headID, std::function<void()> callback, unsigned attempt)
+        {
+            auto* curJob = new MergeAsyncJob(this, headID, std::move(callback), attempt);
+#ifdef SPTAG_FAILURE_TESTS
+            FailureTest::Hit("merge.job-submitted", headID);
+#endif
             m_mergeJobsInFlight++;
             m_totalMergeSubmitted++;
             m_splitThreadPool->add(curJob);
         }
 
+    public:
         inline void AppendAsync(SizeType headID, std::shared_ptr<std::string> postingList, bool urgent = false,std::function<void()> p_callback = nullptr)
         {
             auto* curJob = new AppendAsyncJob(this, headID, std::move(postingList), p_callback);

@@ -385,7 +385,7 @@ namespace SPTAG::SPANN {
             RemoteAppendRequest req;
             req.m_layer = layer;
             req.m_headID = headID;
-            req.m_headVec = *headVec;
+            if (headVec) req.m_headVec = *headVec;
             req.m_appendNum = appendNum;
             req.m_appendPosting = appendPosting;
             req.m_fencingToken = fencingToken;
@@ -658,6 +658,12 @@ namespace SPTAG::SPANN {
             std::shared_ptr<std::vector<HeadSyncEntry>> entriesShared =
                 std::make_shared<std::vector<HeadSyncEntry>>(std::move(entries));
             const bool wasRetry = isRetry;
+#ifdef SPTAG_FAILURE_TESTS
+            for (const auto& entry : *entriesShared) {
+                if (entry.op == HeadSyncEntry::Op::Delete && entry.m_shard >= 0)
+                    FailureTest::Hit("insert.sync.send-delete", entry.headVID);
+            }
+#endif
 
             m_net->GetClient()->SendPacket(connID, std::move(pkt),
                 [this, nodeIdx, entriesShared, sentCount, wasRetry](bool success) {
