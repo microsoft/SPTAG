@@ -5,7 +5,10 @@ Multi-machine SPTAG SPANN distributed benchmark for an **insert-dominant** workl
 SIFT1B. All nodes share a single TiKV raft cluster (see "TiKV deployment model"
 below).
 
-## Files in this folder
+## Job scripts and configuration
+
+The paths in this table are relative to [`evaluation/distributed/`](../distributed/).
+Run the shell examples from the repository root.
 
 | File | Purpose |
 | --- | --- |
@@ -16,7 +19,7 @@ below).
 | `configs/tikv.toml` | TiKV server config baked into the containers. |
 | `run_distributed.sh` | Orchestrator: `deploy` / `setup-bins` / `start-tikv` / `run` / `bench` / `stop-tikv` / `cleanup`. |
 | `bin/` | `tikv-server` + `pd-server` binaries used by the containers (`setup-bins` downloads them if missing). |
-| `README.md` | This file. |
+| [`Readme.md`](../distributed/Readme.md) | Distributed index build instructions. |
 
 `run_distributed.sh` fills the template's `IndexPath`, `TiKVPDAddresses`,
 `TiKVKeyPrefix`, and `[Distributed]` section from the cluster config.
