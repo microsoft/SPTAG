@@ -108,3 +108,23 @@ records a PASS on a fresh logical host: after compaction and interruption of
 the first installer, the replacement opened at cursor 5, replayed through 8,
 and preserved the expected head IDs and vectors on reopen. This is not a
 retrospective PASS for the stale-checkpoint and checkpoint-crash cases above.
+
+## Membership (G1–G3) and ownership transfer (E1–E6)
+
+| ID | Fault branch | Result | Observation / missing execution |
+|---|---|---|---|
+| G1 | Stale membership routes to departed worker | VIOLATION | After A exited, the same dispatcher sent two more searches to A. Both expired correctly at 3 s, but timeout only expires the request; this dispatcher has no path to reconcile its configured ring or authorize eviction. |
+| G2 | Queued mutation after grant revocation | NOT RUN | A committed under its old ring after B took over (G3). No actual grant was revoked; this cannot establish behavior after a revocation. |
+| G3 | Partition source during handover | VIOLATION | With A isolated from its dispatcher but connected to TiKV, replacement B committed and then A committed to the same posting. This falsifies exclusive commit on cold replacement. |
+| E1 | Lose heartbeat / stale gossip | NOT RUN | A missed heartbeat 3, received 2 and 4, and continued writing. This was a dispatcher-to-worker heartbeat, not an authoritative investigation of a missing owner heartbeat. |
+| E2 | Crash after decision, before revocation | NOT RUN | Dispatcher loss was tested; there is no recorded transfer decision to interrupt before revocation. |
+| E3 | Partition source / resume queued write | VIOLATION | After A's pre-cut write, B wrote without confirmation A was fenced. Resuming A committed a third marker. Independent TiKV bytes matched all three appends in order (740 to 851 bytes). |
+| E4 | Target cannot read through cut / readiness reply lost | NOT RUN | B acknowledged installing its ring. There is no read-through-cut readiness request or reply to interrupt. |
+| E5 | Crash granting ownership / lose grant reply | NOT RUN | Both dispatchers advertised ring version 1 for different endpoints; no durable ownership grant commit or reply was reached. |
+| E6 | Sender retains the old ring | VIOLATION | Disconnected A retained its route and committed after B. It neither rejected the stale write nor refreshed the route; see G3. |
+| E6 | Former owner restarts with queued mutations | VIOLATION | A died with VID 512 pending in WAL batch 1. After replacement B committed VID 514 to head 142, an independent reader found B's bytes but not A's. A restarted from its own disk, replayed batch 1, appended its exact 37-byte record and cleared the WAL; B's bytes remained intact. This is a separate restart run under cold reconfiguration, not a consensus grant revocation. |
+
+[Membership evidence and reproduction](membership/README.md). G3, E3 and E6
+describe different requirements falsified by the **same** in-flight stale commit,
+not three independent failures. The [E6 restart run](logical-hosts/recorded-e6/verdicts.json)
+separately exercised native WAL replay.

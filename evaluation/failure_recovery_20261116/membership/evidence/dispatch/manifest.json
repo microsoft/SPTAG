@@ -1,0 +1,10 @@
+{
+  "run": "sptag-fr-2d85db5e08a4",
+  "probe_image": "sha256:600ee476d5a3f91a564023ed53b0eb173d5efc194ab6a3577310483636ce27ea",
+  "seed_image": "sha256:e18259e5d9551ce4227ce1f63bb4dfa0cc93f6e64175c1c0fc5275cb333379cc",
+  "source_sha256": {
+    "probe.cpp": "78bb4c4ba5a47d73dc30929d4940ab3ce9dc2ab81597ed4004fb8e3cb08884ef",
+    "run.py": "f8e6a94b358a0ba95b453c0e24fcb99a87adb0744bb1279bd9fbe8915149bc0d",
+    "Dockerfile": "e8c85878619eaf92de5c3cebf663d3631e082de9ff816a5741b3c28ec729b9bc"
+  }
+}

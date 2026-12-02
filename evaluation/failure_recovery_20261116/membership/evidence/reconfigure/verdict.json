@@ -1,0 +1,45 @@
+{
+  "configured_replacement_fences_old_commit": "VIOLATION",
+  "scope": "operator cold reconfiguration, NOT authoritative revocation or quorum failover",
+  "evidence": {
+    "source-acked": {
+      "endpoint": "source",
+      "nodes": [
+        1
+      ]
+    },
+    "precut": {
+      "bytes": 777,
+      "head": 0,
+      "owner_endpoint": "source"
+    },
+    "at-commit": {
+      "head": 0,
+      "point": "storage.multimerge.before"
+    },
+    "target-acked": {
+      "endpoint": "target",
+      "nodes": [
+        1
+      ]
+    },
+    "new-write": {
+      "exact": true,
+      "head": 0,
+      "ok": true,
+      "owner_endpoint": "target"
+    },
+    "late": {
+      "code": 0,
+      "ok": true,
+      "owner_endpoint": "source"
+    },
+    "observed": {
+      "base_bytes": 740,
+      "final_bytes": 851,
+      "head": 0,
+      "includes_stale_append": true,
+      "pre_and_target_only": false
+    }
+  }
+}

@@ -1,0 +1,24 @@
+{"time": 1796127903.06127, "action": "start", "name": "sptag-fr-2d85db5e08a4-pd", "container_id": "64fa884fbff5946e718babf4e34c3b21413c81c57a94978210fed1398317858a", "command": ["/runtime/pd-server", "--name=pd", "--data-dir=/case/data", "--config=/case/pd.toml", "--client-urls=http://0.0.0.0:2379", "--advertise-client-urls=http://pd:2379", "--peer-urls=http://0.0.0.0:2380", "--advertise-peer-urls=http://pd:2380", "--initial-cluster=pd=http://pd:2380"]}
+{"time": 1796127905.0347748, "action": "start", "name": "sptag-fr-2d85db5e08a4-tikv", "container_id": "5ee6d3c8cef4e64f02d071fd7ca3c6cd7dd6dad9be190cd54d261813b92fda2c", "command": ["/runtime/tikv-server", "--addr=0.0.0.0:20160", "--advertise-addr=tikv:20160", "--status-addr=0.0.0.0:20180", "--pd=pd:2379", "--data-dir=/case/data", "--config=/case/tikv.toml"]}
+{"time": 1796127915.836597, "action": "start", "name": "sptag-fr-2d85db5e08a4-seed", "container_id": "0c7d19384b9ec025aac02e3a4b41ec057e135ba69c6681ab69095aa56c75abc7", "command": ["/runtime/FailureRecoveryCases", "local", "pd:2379", "sptag-fr-2d85db5e08a4", "/case", "write_control"]}
+{"time": 1796127923.1228075, "action": "start", "name": "sptag-fr-2d85db5e08a4-driver", "container_id": "3a1372ddde7950bc4b999326859df6604f8cc25070a07f7c1d68ba0ac7e00fa2", "command": ["/runtime/MembershipProbe", "driver"]}
+{"time": 1796127923.3958697, "action": "start", "name": "sptag-fr-2d85db5e08a4-a", "container_id": "32dff85b69932360c10729541cf46a7144334de3c154f810ee328a19c1230fde", "command": ["/runtime/MembershipProbe", "1"]}
+{"time": 1796127923.5872502, "action": "start", "name": "sptag-fr-2d85db5e08a4-b", "container_id": "bbbc5700257b70fc383c7cb419ca3a4cf64ffa9d9ed295b7c9bd2bdf04632554", "command": ["/runtime/MembershipProbe", "2"]}
+{"time": 1796127923.7845917, "action": "start", "name": "sptag-fr-2d85db5e08a4-c", "container_id": "66aeeaad1993382307ff16804f23552bf7fa4ca3d7f059bdb71790047d5e582b", "command": ["/runtime/MembershipProbe", "3"]}
+{"time": 1796127925.181833, "action": "pause", "name": "sptag-fr-2d85db5e08a4-b"}
+{"time": 1796127955.1302152, "action": "unpause", "name": "sptag-fr-2d85db5e08a4-b"}
+{"time": 1796127955.413494, "action": "kill --signal KILL", "name": "sptag-fr-2d85db5e08a4-a"}
+{"time": 1796127966.8949957, "action": "stop", "name": "sptag-fr-2d85db5e08a4-c"}
+{"time": 1796127966.9562466, "action": "exit", "name": "sptag-fr-2d85db5e08a4-c", "exit_code": "0", "log": "sptag-fr-2d85db5e08a4-c-1.log"}
+{"time": 1796127966.9818075, "action": "stop", "name": "sptag-fr-2d85db5e08a4-b"}
+{"time": 1796127967.0396256, "action": "exit", "name": "sptag-fr-2d85db5e08a4-b", "exit_code": "0", "log": "sptag-fr-2d85db5e08a4-b-2.log"}
+{"time": 1796127967.0650508, "action": "stop", "name": "sptag-fr-2d85db5e08a4-a"}
+{"time": 1796127967.1237109, "action": "exit", "name": "sptag-fr-2d85db5e08a4-a", "exit_code": "137", "log": "sptag-fr-2d85db5e08a4-a-3.log"}
+{"time": 1796127967.1483617, "action": "stop", "name": "sptag-fr-2d85db5e08a4-driver"}
+{"time": 1796127967.211435, "action": "exit", "name": "sptag-fr-2d85db5e08a4-driver", "exit_code": "0", "log": "sptag-fr-2d85db5e08a4-driver-4.log"}
+{"time": 1796127967.239275, "action": "stop", "name": "sptag-fr-2d85db5e08a4-seed"}
+{"time": 1796127967.3047032, "action": "exit", "name": "sptag-fr-2d85db5e08a4-seed", "exit_code": "0", "log": "sptag-fr-2d85db5e08a4-seed-5.log"}
+{"time": 1796127967.3322985, "action": "stop", "name": "sptag-fr-2d85db5e08a4-tikv"}
+{"time": 1796127967.787001, "action": "exit", "name": "sptag-fr-2d85db5e08a4-tikv", "exit_code": "0", "log": "sptag-fr-2d85db5e08a4-tikv-6.log"}
+{"time": 1796127967.8116736, "action": "stop", "name": "sptag-fr-2d85db5e08a4-pd"}
+{"time": 1796127968.0206501, "action": "exit", "name": "sptag-fr-2d85db5e08a4-pd", "exit_code": "0", "log": "sptag-fr-2d85db5e08a4-pd-7.log"}

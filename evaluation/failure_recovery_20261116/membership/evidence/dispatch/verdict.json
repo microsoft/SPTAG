@@ -1,0 +1,144 @@
+{
+  "G1": {
+    "status": "PARTIAL",
+    "deadline_branch": true,
+    "departed_slot_retained_in_both_retries": true,
+    "dispatch": {
+      "1": {
+        "all_acked": true,
+        "broadcast_sec": 9.7685e-05,
+        "deadline": 3,
+        "id": 1,
+        "nodes": [
+          1,
+          2,
+          3
+        ],
+        "times": [
+          0.007991,
+          0.008081,
+          0.01019
+        ],
+        "wait_sec": 0.022614441,
+        "reply_slots": [
+          1,
+          2,
+          3
+        ],
+        "product_timeout": false
+      },
+      "5": {
+        "all_acked": true,
+        "broadcast_sec": 0.00010677,
+        "deadline": 3,
+        "id": 5,
+        "nodes": [
+          1,
+          2,
+          3
+        ],
+        "times": [
+          0.007318,
+          0.007884,
+          0.008729
+        ],
+        "wait_sec": 0.009701683,
+        "reply_slots": [
+          1,
+          2,
+          3
+        ],
+        "product_timeout": false
+      },
+      "6": {
+        "all_acked": true,
+        "broadcast_sec": 6.0271e-05,
+        "deadline": 3,
+        "id": 6,
+        "nodes": [
+          1,
+          2,
+          3
+        ],
+        "times": [],
+        "wait_sec": 3.00019334,
+        "reply_slots": [
+          2,
+          3
+        ],
+        "product_timeout": true
+      },
+      "7": {
+        "all_acked": true,
+        "broadcast_sec": 8.3953e-05,
+        "deadline": 3,
+        "id": 7,
+        "nodes": [
+          1,
+          2,
+          3
+        ],
+        "times": [],
+        "wait_sec": 3.000189834,
+        "reply_slots": [
+          2,
+          3
+        ],
+        "product_timeout": true
+      }
+    }
+  },
+  "E1": {
+    "status": "PARTIAL",
+    "lost_heartbeat": {
+      "id": 3,
+      "round": 2,
+      "slot": 1
+    },
+    "owner_after_loss": 1,
+    "committed_while_heartbeat_missing": true,
+    "grant_investigation": "not implemented"
+  },
+  "M6_live_owner_control": {
+    "status": "PASS",
+    "before_pause": {
+      "after_bytes": 555,
+      "exact": true,
+      "head": 18,
+      "owner": 1,
+      "prior_bytes": 518,
+      "token": 1,
+      "write_ok": true
+    },
+    "replacement": {
+      "denials": 85,
+      "exact": true,
+      "head": 18,
+      "token": 2,
+      "write_ok": true
+    },
+    "resumed_holder": {
+      "unchanged": true,
+      "unlock_api": 0,
+      "write_code": 1,
+      "write_ok": false
+    },
+    "final": {
+      "bytes": 629,
+      "exact": true,
+      "release_api": 1,
+      "write_ok": true
+    }
+  },
+  "blocked": {
+    "G2": "no revocation/commit grant",
+    "G3": "no transfer state",
+    "E2": "no durable transfer intent",
+    "E3": "no owner fence/cut",
+    "E4": "no target readiness",
+    "E5": "no durable grant commit",
+    "E6": "no ownership epoch refresh/restart recovery",
+    "E3-E5/M6": "live structural lease is not an ownership transfer",
+    "control_plane_quorum": "no SPTAG membership quorum to interrupt"
+  }
+}

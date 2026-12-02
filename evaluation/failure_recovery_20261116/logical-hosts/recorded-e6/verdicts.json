@@ -1,0 +1,68 @@
+[
+  {
+    "case": "former-owner-restart",
+    "run": "sptag-fr-9ce1a835ca45",
+    "image": "sha256:12e30b4be69e12cd197c97dde333d364e0e91b167b0df53cb71ba9dc1885d410",
+    "probe_sha256": "aaa4c87b96930e9fbfccb4d80ca5fb97f9204ee63e05da2e577ae0bef411a527",
+    "verdict": "VIOLATION",
+    "attributable_old_commit": true,
+    "head": 142,
+    "batch_id": 1,
+    "wal_key": "wal/rappend/1/1",
+    "former_vid": 512,
+    "version": 255,
+    "former_payload": "da3d693f7d3f03418d971441fed42840fa7e6a3f9318d8405ebab140560ecd3f",
+    "replacement": {
+      "head": 142,
+      "owner": 3,
+      "payload": "da3d693f964303418d971441fed42840fa7e6a3f9318d8405ebab140560ecd3f",
+      "ring": [
+        1,
+        2,
+        3
+      ],
+      "vid": 514
+    },
+    "wal_present": [
+      false,
+      true,
+      true,
+      true,
+      false
+    ],
+    "old_aligned_copies": [
+      0,
+      0,
+      0,
+      0,
+      1
+    ],
+    "replacement_aligned_copies": [
+      0,
+      0,
+      0,
+      1,
+      1
+    ],
+    "posting_bytes": [
+      370,
+      370,
+      370,
+      407,
+      444
+    ],
+    "receiver_epochs": [
+      1796129995155364551,
+      1796130010878505273
+    ],
+    "restarted_owner_view": 3,
+    "restarted_local_multimerge_success": true,
+    "snapshot_sha256": [
+      "cc1467dd507c8541126dfe674d66c1316cf0e0066cdc800d769c50b558e80c52",
+      "703f3d57e13450de29bcb3eff3a880a4e4755ece170203c524e48707b7c1b137",
+      "703f3d57e13450de29bcb3eff3a880a4e4755ece170203c524e48707b7c1b137",
+      "fd0c974992d8b08a105c55abd63bb66838dcaab82d499ae3545ae44c2fdbe709",
+      "97fbdbc470bc8b4e9c9c475b26a0816e8ccefed643b751a0001e3f4c6b77b59d"
+    ]
+  }
+]
