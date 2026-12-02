@@ -53,3 +53,22 @@ and the [I4 readback and replay evidence](insert-sift1m/i4-sdr-verdict.json).
 | I8 | Final status when remote flush fails | VIOLATION | `before_commit`: 3/5 persisted; `partial_commit`: 4/5. Both returned successful worker packets. In `after_commit` all 5 persisted, but the worker still hid a failed flush. |
 | I8 | Fallback-generated work still queued | VIOLATION | `fallback_barrier`: dispatch returned success while the receiver's derived append was held. Not all records were reachable at return or at final inspection. |
 | I8 | Receiver WAL admission versus final success | VIOLATION | `receiver_crash_wal_retry`: the first dispatch reported success when not all five records were reachable. Durable WAL admission and later replay did not make that first success valid. |
+
+## Split (P1–P8)
+
+| ID | Fault branch | Result | Observation / missing execution |
+|---|---|---|---|
+| P1 | Fail locked source read | PASS | `source_read_failure`: one targeted hit on head 1120; disk error, no children, all 31 source records unchanged byte-for-byte. |
+| P1 | Source retired | PASS | `source_retired`: stale Split issued no source Get and left both existing children unchanged. |
+| P2 | Fail high-water-mark publication | PASS | `watermark_failure`: growth to 900001 failed; durable maximum stayed at 899999 and mapped postings were unchanged. |
+| P3 | Opposing owners contend for child locks | PASS | `opposed_owners`: source 25567 exhausted lock retries twice, ran again and retained record coverage. |
+| P4 | Fail first child Put | PASS | `first_child_put`: all 31 source records survived the failed first write. |
+| P4 | Fail second child Put | PASS | `second_child_put`: first write committed, second failed. The source remained unchanged and no orphan remained. |
+| P5 | Crash after one remote child is durable | VIOLATION | `remote_child_crash`: child 5066 retained 15 records but was not published. Its Split WAL entry remained after worker replacement. |
+| P6 | Fail source deletion | VIOLATION | `source_delete_failure`: source survived, but neither durable child was published. |
+| P6 | Lose successful source deletion reply | VIOLATION | `source_delete_reply_lost`: source was physically absent but still mapped; neither child was published. |
+| P6 | Crash after both child writes, before cleanup | VIOLATION | `children_written_crash`: children retained 15 and 16 records respectively, but neither was reachable. |
+| P7 | Lose notification; restore peer from older checkpoint | VIOLATION | `peer_checkpoint_replay`: after three dropped notifications, the restored peer retained cursor 3 and the old source; both published children were missing from its map. |
+| P8 | Fail first read of oversized cascade child | PASS | `cascade_child_retry`: child 3329 retried the failed Get successfully; triggering VID 651610 remained reachable. |
+
+For the three Split replacement runs, only the affected worker was replaced. None received the ring within 15 seconds. Independent TiKV reads followed a further 15-second observation; the results establish state in that window, not permanent loss.

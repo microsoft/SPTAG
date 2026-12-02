@@ -98,10 +98,11 @@ namespace SPTAG::SPANN {
         private:
             ExtraDynamicSearcher<ValueType>* m_extraIndex;
             SizeType m_headID;
+            unsigned m_backoffMs;
             std::function<void()> m_callback;
         public:
-            SplitAsyncJob(ExtraDynamicSearcher<ValueType>* extraIndex, SizeType headID, std::function<void()> p_callback)
-                : m_extraIndex(extraIndex), m_headID(headID), m_callback(std::move(p_callback)) {}
+            SplitAsyncJob(ExtraDynamicSearcher<ValueType>* extraIndex, SizeType headID, std::function<void()> p_callback, unsigned backoffMs)
+                : m_extraIndex(extraIndex), m_headID(headID), m_backoffMs(backoffMs), m_callback(std::move(p_callback)) {}
 
             ~SplitAsyncJob() {}
             inline void exec(IAbortOperation* p_abort) {
@@ -109,7 +110,22 @@ namespace SPTAG::SPANN {
             }
             inline void exec(void* p_workSpace, IAbortOperation* p_abort) override {
                 auto splitStart = std::chrono::high_resolution_clock::now();
-                ErrorCode ret = m_extraIndex->Split((ExtraWorkSpace*)p_workSpace, m_headID);
+                if (m_backoffMs) std::this_thread::sleep_for(std::chrono::milliseconds(m_backoffMs));
+                ErrorCode ret;
+                for (unsigned attempt = 0; ; ++attempt) {
+                    bool sourceReadFailed = false;
+                    auto run = [&] { return m_extraIndex->Split((ExtraWorkSpace*)p_workSpace, m_headID, true, &sourceReadFailed); };
+#ifdef SPTAG_FAILURE_TESTS
+                    FailureTest::Hit("split.job-start", m_headID);
+                    ret = m_extraIndex->m_splitTaskForTest ?
+                        m_extraIndex->m_splitTaskForTest(m_headID, run) : run();
+                    FailureTest::Hit(ret == ErrorCode::Success ? "split.job-succeeded" : "split.job-failed", m_headID);
+#else
+                    ret = run();
+#endif
+                    if (!sourceReadFailed || attempt == 3) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2u << attempt));
+                }
                 auto splitEnd = std::chrono::high_resolution_clock::now();
                 uint64_t elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(splitEnd - splitStart).count();
                 m_extraIndex->m_totalSplitTimeUs += elapsedUs;
@@ -306,6 +322,18 @@ namespace SPTAG::SPANN {
             if (!io) throw std::invalid_argument("test posting IO cannot be null");
             db = std::move(io);
         }
+        void SetVersionIOForTest(std::shared_ptr<Helper::KeyValueIO> io) {
+            if (!io) throw std::invalid_argument("test version IO cannot be null");
+#ifdef TIKV
+            auto* versions = dynamic_cast<COMMON::TiKVVersionMap*>(m_versionMap.get());
+            if (versions) {
+                versions->SetDB(std::move(io));
+                return;
+            }
+#endif
+            throw std::logic_error("test version IO requires TiKVVersionMap");
+        }
+        std::function<ErrorCode(SizeType, std::function<ErrorCode()>)> m_splitTaskForTest;
         int PostingSizeLimitForTest() const { return m_postingSizeLimit; }
         std::uint8_t InspectVersionForTest(SizeType vid) {
             return m_versionMap->GetVersion(vid, COMMON::VersionReadPolicy::UseCache);
@@ -778,6 +806,9 @@ namespace SPTAG::SPANN {
                     std::uint64_t tok = m_remoteLeaseTable->TryAcquire(bucket);
                     if (tok == 0) return 0;
                     if (!m_rwLocks[headID].try_lock()) {
+#ifdef SPTAG_FAILURE_TESTS
+                        FailureTest::Hit("lease.remote-denied-source-busy", headID);
+#endif
                         m_remoteLeaseTable->Release(bucket, tok);
                         return 0;
                     }
@@ -1389,7 +1420,7 @@ namespace SPTAG::SPANN {
             }
         }
 
-        ErrorCode Split(ExtraWorkSpace* p_exWorkSpace, const SizeType headID, bool requirelock = true)
+        ErrorCode Split(ExtraWorkSpace* p_exWorkSpace, const SizeType headID, bool requirelock = true, bool* sourceReadFailed = nullptr)
         {
             auto splitBegin = std::chrono::high_resolution_clock::now();
             std::vector<SizeType> newHeadsID(2, -1);
@@ -1431,6 +1462,7 @@ namespace SPTAG::SPANN {
                         SPTAGLIB_LOG(Helper::LogLevel::LL_Error,
                                      "Split fail to get oversized postings: key=%lld read size=%d\n",
                                      (std::int64_t)headID, (int)(postingList.size()), (int)(ret == ErrorCode::Success));
+                        if (sourceReadFailed && retry == 0 && ret != ErrorCode::Key_NotFound) *sourceReadFailed = true;
                         return ret;
                     }
                 }
@@ -1669,7 +1701,7 @@ namespace SPTAG::SPANN {
                     remoteTokens.clear();
                 };
 
-                auto reenqueueAndExit = [&](const char* reason) -> ErrorCode {
+                auto reenqueueAndExit = [&](const char* reason, SizeType contender) -> ErrorCode {
                     SPTAGLIB_LOG(Helper::LogLevel::LL_Warning,
                                  "Split: lock acquisition failed (%s) for srcHead %lld; re-enqueueing via SplitAsync\n",
                                  reason, (std::int64_t)headID);
@@ -1679,7 +1711,10 @@ namespace SPTAG::SPANN {
                         std::unique_lock<std::shared_timed_mutex> tmplock(m_splitListLock);
                         m_splitList.unsafe_erase(headID);
                     }
-                    SplitAsync(headID, postingList.size() / m_vectorInfoSize);
+                    // Opposed sources otherwise retake their own locks on each
+                    // retry. Yield one side for longer than the peer's 60ms probe interval.
+                    SplitAsync(headID, postingList.size() / m_vectorInfoSize, nullptr,
+                               headID < contender ? 120u : 0u);
                     return ErrorCode::Success;
                 };
 
@@ -1714,13 +1749,19 @@ namespace SPTAG::SPANN {
                                 token = m_worker->SendRemoteLock(p.ownerNode, m_layer,
                                                                  p.newHeadVID, true, 0);
                                 if (token != 0) break;
+#ifdef SPTAG_FAILURE_TESTS
+                                FailureTest::Hit("split.remote-lock-rejected", p.newHeadVID);
+#endif
                                 SPTAGLIB_LOG(Helper::LogLevel::LL_Warning,
                                              "Split: remote newHead VID %lld owner=%d bucket=%u lease busy (attempt %d)\n",
                                              (std::int64_t)p.newHeadVID, p.ownerNode, bucket, attempt + 1);
                                 std::this_thread::sleep_for(std::chrono::milliseconds(3 * (attempt + 1)));
                             }
                             if (token == 0) {
-                                return reenqueueAndExit("remote child lock");
+#ifdef SPTAG_FAILURE_TESTS
+                                FailureTest::Hit("split.remote-child-lock-exhausted", p.newHeadVID);
+#endif
+                                return reenqueueAndExit("remote child lock", p.newHeadVID);
                             }
                             remoteTokens[key] = { token, 1, p.newHeadVID };
                         } else {
@@ -1737,7 +1778,10 @@ namespace SPTAG::SPANN {
                                 std::this_thread::sleep_for(std::chrono::milliseconds(3 * rtry));
                             }
                             if (!ul.owns_lock()) {
-                                return reenqueueAndExit("local child lock");
+#ifdef SPTAG_FAILURE_TESTS
+                                FailureTest::Hit("split.child-lock-exhausted", p.newHeadVID);
+#endif
+                                return reenqueueAndExit("local child lock", p.newHeadVID);
                             }
                             localChildLocks.push_back(std::move(ul));
                             prevLocalVid = p.newHeadVID;
@@ -1805,6 +1849,13 @@ namespace SPTAG::SPANN {
                 SizeType newHeadVID = -1;
                 for (int k : ks) {
                     if (!plans[k].active) continue;
+#ifdef SPTAG_FAILURE_TESTS
+                    if (FailureTest::Hit("split.before-child", plans[k].newHeadVID)) {
+                        rollbackCommitted();
+                        releaseRemoteTokens();
+                        return ErrorCode::Fail;
+                    }
+#endif
 
                     if (plans[k].isSameHead) {
                         newHeadsID[k] = headID;
@@ -2037,6 +2088,9 @@ namespace SPTAG::SPANN {
                             }
 
                             if (ec == ErrorCode::Success) {
+#ifdef SPTAG_FAILURE_TESTS
+                                FailureTest::Hit("split.remote-child-durable", newHeadVID);
+#endif
                                 if (m_splitWAL) m_splitWAL->Clear(headID, jobID);
                                 if (headExistsInIndex) {
                                     m_stat.m_splitExistingHeadMergeCount.fetch_add(1, std::memory_order_relaxed);
@@ -2140,6 +2194,9 @@ namespace SPTAG::SPANN {
                 for (int k = 0; k < 2; k++) {
                     if (args.counts[k] > m_postingSizeLimit) {
                         {
+#ifdef SPTAG_FAILURE_TESTS
+                            FailureTest::Hit("split.cascade-scheduled", newHeadsID[k]);
+#endif
                             SplitAsync(newHeadsID[k], args.counts[k]);
                         }
                     }
@@ -2518,7 +2575,7 @@ namespace SPTAG::SPANN {
             return ErrorCode::Success;
         }
 
-        inline void SplitAsync(SizeType headID, int postingSize, std::function<void()> p_callback = nullptr)
+        inline void SplitAsync(SizeType headID, int postingSize, std::function<void()> p_callback = nullptr, unsigned backoffMs = 0)
         {
             // SPTAGLIB_LOG(Helper::LogLevel::LL_Info,"Into SplitAsync, current headID: %lld, size: %d\n", (std::int64_t)headID, m_postingSizes.GetSize(headID));
             // tbb::concurrent_hash_map<SizeType, SizeType>::const_accessor headIDAccessor;
@@ -2540,7 +2597,7 @@ namespace SPTAG::SPANN {
                 }
             }
 
-            auto* curJob = new SplitAsyncJob(this, headID, p_callback);
+            auto* curJob = new SplitAsyncJob(this, headID, p_callback, backoffMs);
             m_splitJobsInFlight++;
             m_totalSplitSubmitted++;
             m_splitThreadPool->add(curJob);
@@ -3894,7 +3951,8 @@ namespace SPTAG::SPANN {
             if (m_opt->m_distCalcMethod == DistCalcMethod::Cosine && !p_reader->IsNormalized() && !p_headIndex->m_pQuantizer) fullVectors->Normalize(m_opt->m_iSSDNumberOfThreads);
 
             if (m_opt->m_storage == Storage::TIKVIO) {
-                m_versionMap->SetR(m_opt->m_vectorSize);
+                auto capacityRet = m_versionMap->SetR(m_opt->m_vectorSize);
+                if (capacityRet != ErrorCode::Success) return false;
                 if (p_localToGlobal.R() > 0) {
                     for (SizeType i = 0; i < p_localToGlobal.R(); i++) {
                         SizeType globalID = *(p_localToGlobal[i]);
@@ -4184,7 +4242,8 @@ namespace SPTAG::SPANN {
             SizeType begin, bool disableSplit = false) override {
             const SizeType vidStride = static_cast<SizeType>(GetNumWorkerNodes());
             if (m_opt->m_storage == Storage::TIKVIO && p_vectorSet->Count() > 0) {
-                m_versionMap->SetR(begin + (p_vectorSet->Count() - 1) * vidStride + 1);
+                auto capacityRet = m_versionMap->SetR(begin + (p_vectorSet->Count() - 1) * vidStride + 1);
+                if (capacityRet != ErrorCode::Success) return capacityRet;
             }
 
             const SizeType count = p_vectorSet->Count();

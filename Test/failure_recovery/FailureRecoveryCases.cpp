@@ -129,6 +129,7 @@ std::string Unhex(const std::string& text) {
 
 #include "SiftSearchTestbench.inc"
 #include "SiftInsertTestbench.inc"
+#include "SiftSplitTestbench.inc"
 #include "SiftInsertProducers.inc"
 }
 
@@ -141,10 +142,16 @@ int main(int argc, char** argv) {
         EventsTo(root / (mode + "-events.jsonl"));
         if (mode == "sift-build") SiftBuild(pd, prefix);
         else if (mode == "sift-insert-build") SiftBuild(pd, prefix, kSiftInsertBaseCount);
-        else if (scenario == "control" && (mode == "sift-merge-driver" || mode == "sift-split-driver"))
+        else if (mode.rfind("sift-split-", 0) == 0) {
+            Require(SiftSplitCase(scenario), "unknown SIFT split case");
+            if (mode == "sift-split-driver") SiftSplitDriver(root, scenario);
+            else if (mode == "sift-split-inspect") SiftSplitInspect(pd, prefix, root, scenario);
+            else if (mode == "sift-split-worker0" || mode == "sift-split-worker1" || mode == "sift-split-worker2")
+                SiftMaintenanceWorker(pd, prefix, root, scenario, mode.back()-'0', SiftSplitTask);
+            else throw std::runtime_error("unknown SIFT split role");
+        }
+        else if (scenario == "control" && mode == "sift-merge-driver")
             SiftSplitDriver(root, scenario);
-        else if (scenario == "control" && mode == "sift-split-inspect")
-            SiftSplitInspect(pd, prefix, root, scenario);
         else if (scenario == "control" && mode == "sift-merge-inspect")
             SiftMergeInspect(pd, prefix, root, scenario);
         else if (scenario == "control" && (mode == "sift-merge-worker0" || mode == "sift-merge-worker1" || mode == "sift-merge-worker2"))

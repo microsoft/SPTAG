@@ -6,6 +6,7 @@
 #include "inc/Helper/KeyValueIO.h"
 
 #include <memory>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 
@@ -74,6 +75,11 @@ public:
     ErrorCode CompareAndSwap(const std::string& k, const std::string& v, bool absent,
                              const std::string& previous, Timeout t, Requests r,
                              bool* swapped, bool* actualAbsent, std::string* actual) override {
+        if (k == "vm:0" && v.size() == sizeof(SizeType)) {
+            SizeType watermark;
+            std::memcpy(&watermark, v.data(), sizeof(watermark));
+            if (Hit("storage.version-max-cas.before", watermark)) return ErrorCode::DiskIOFail;
+        }
         return Invoke("cas", -1, [&] {
             return m_inner->CompareAndSwap(k, v, absent, previous, t, r,
                                            swapped, actualAbsent, actual);

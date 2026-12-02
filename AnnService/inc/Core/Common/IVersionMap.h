@@ -50,7 +50,7 @@ namespace SPTAG
             virtual uint8_t GetVersion(const SizeType& key) = 0;
             virtual uint8_t GetVersion(const SizeType& key, VersionReadPolicy policy) { return GetVersion(key); }
             virtual bool TryGetDefaultVersionForNewVector(uint8_t& version) const { return false; }
-            virtual void SetR(SizeType num) {}
+            virtual ErrorCode SetR(SizeType num) { return ErrorCode::Success; }
             virtual void SetVersion(const SizeType& key, const uint8_t& version) = 0;
 
             /// Batch SetVersion: apply (vids[i] -> versions[i]) for all i.

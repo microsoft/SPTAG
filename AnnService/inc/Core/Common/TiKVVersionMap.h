@@ -165,9 +165,9 @@ namespace SPTAG
                 }
             }
 
-            void EnsureMaxVIDAtLeast(SizeType maxVID)
+            ErrorCode EnsureMaxVIDAtLeast(SizeType maxVID)
             {
-                if (maxVID < 0) return;
+                if (maxVID < 0) return ErrorCode::Success;
 
                 SizeType cached = m_maxVID.load(std::memory_order_relaxed);
                 while (cached < maxVID &&
@@ -181,7 +181,7 @@ namespace SPTAG
                 // a posting before any peer can observe the new bound, and a
                 // peer's Split/ReAssign scan would then drop that VID as
                 // out-of-range.
-                if (m_maxVIDDurable.load(std::memory_order_acquire) >= maxVID) return;
+                if (m_maxVIDDurable.load(std::memory_order_acquire) >= maxVID) return ErrorCode::Success;
 
                 std::string currentValue;
                 bool currentNotExist = false;
@@ -193,7 +193,7 @@ namespace SPTAG
                     SPTAGLIB_LOG(Helper::LogLevel::LL_Error,
                         "TiKVVersionMap::EnsureMaxVIDAtLeast failed to read max VID layer=%d ret=%d\n",
                         m_layer, static_cast<int>(getRet));
-                    return;
+                    return getRet;
                 }
 
                 for (int attempt = 0; attempt < 64; ++attempt) {
@@ -203,7 +203,7 @@ namespace SPTAG
                     }
                     if (current >= maxVID) {
                         PublishMaxVID(current);
-                        return;
+                        return ErrorCode::Success;
                     }
 
                     std::string desired(reinterpret_cast<const char*>(&maxVID), sizeof(SizeType));
@@ -218,11 +218,11 @@ namespace SPTAG
                         SPTAGLIB_LOG(Helper::LogLevel::LL_Error,
                             "TiKVVersionMap::EnsureMaxVIDAtLeast CAS failed layer=%d ret=%d\n",
                             m_layer, static_cast<int>(ret));
-                        return;
+                        return ret;
                     }
                     if (swapped) {
                         PublishMaxVID(maxVID);
-                        return;
+                        return ErrorCode::Success;
                     }
                     currentNotExist = actualNotExist;
                     currentValue = std::move(actualValue);
@@ -231,6 +231,7 @@ namespace SPTAG
                 SPTAGLIB_LOG(Helper::LogLevel::LL_Error,
                     "TiKVVersionMap::EnsureMaxVIDAtLeast CAS conflict layer=%d maxVID=%d\n",
                     m_layer, maxVID);
+                return ErrorCode::Fail;
             }
 
             // Monotonically publish a max VID that is known to be durable in
@@ -513,10 +514,11 @@ namespace SPTAG
                 UpdateDeleteCount(oldVal, storedVersion);
             }
 
-            void SetR(SizeType num) override
+            ErrorCode SetR(SizeType num) override
             {
-                EnsureCountAtLeast(num);
-                EnsureMaxVIDAtLeast(num - 1);
+                auto ret = EnsureMaxVIDAtLeast(num - 1);
+                if (ret == ErrorCode::Success) EnsureCountAtLeast(num);
+                return ret;
             }
 
             // Per-VID batch write: mirrors SetVersion() for each (vid, ver) pair.
