@@ -1,0 +1,31 @@
+[package]
+name = "sptag-spann"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sptag-common.workspace = true
+sptag-simd.workspace = true
+sptag-quant.workspace = true
+sptag-kv.workspace = true
+sptag-tikv.workspace = true
+sptag-index.workspace = true
+parking_lot.workspace = true
+dashmap.workspace = true
+rayon.workspace = true
+crossbeam-channel.workspace = true
+crossbeam-queue.workspace = true
+bytemuck.workspace = true
+byteorder.workspace = true
+crc32fast.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+approx.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tokio-stream.workspace = true

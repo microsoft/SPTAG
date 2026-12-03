@@ -1,0 +1,2140 @@
+//! `SpannIndex<T>` top-level SPANN/SPFresh index orchestrator.
+//! Owned by Wave 2 `w2-spann-dynamic`.
+
+use crate::dynamic_searcher::ExtraDynamicSearcher;
+use crate::iterator::SpannResultIterator;
+use crate::options::Options;
+use crate::select_head::select_head_internal;
+use crate::shared_state::SharedIndexState;
+use crate::static_searcher::ExtraStaticSearcher;
+use crate::stats::SearchStats;
+use crate::traits::IExtraSearcher;
+use crate::workspace::ExtraWorkSpace;
+use crate::SpannIndexOps;
+use sptag_common::{
+    create_vector_reader, BasicResult, BasicVectorSet, Dataset, DefaultVectorReader, DimensionType,
+    DistCalcMethod, ErrorCode, IQuantizer, IndexAlgoType, IniReader, KeyValueIO, MemMetadataSet,
+    MemoryVectorReader, MetadataSet, QueryResult, ReaderOptions, SizeType, SptagResult, Storage,
+    VectorElement, VectorFileType, VectorIndex, VectorSetReader, VectorValueType, EPSILON,
+    MAX_DIST,
+};
+use sptag_index::{
+    create_instance, load_index_from_folder as load_mem_index_from_folder,
+    prepare_query_quantized_target, query_add_point, query_sort_result, ResultIterator,
+};
+use sptag_quant::load_quantizer_from_file;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub struct SpannIndex<T: VectorElement> {
+    state: Arc<SharedIndexState<T>>,
+}
+
+impl<T: VectorElement> Default for SpannIndex<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: VectorElement> SpannIndex<T> {
+    pub fn new() -> Self {
+        let mut opts = Options::default();
+        opts.value_type = T::VALUE_TYPE;
+        Self::from_options(opts)
+    }
+
+    pub fn from_options(mut opts: Options) -> Self {
+        opts.value_type = T::VALUE_TYPE;
+        Self {
+            state: Arc::new(SharedIndexState::new(opts)),
+        }
+    }
+
+    fn from_shared_state(state: Arc<SharedIndexState<T>>) -> Self {
+        Self { state }
+    }
+
+    /// Injects or clears a pre-configured `KeyValueIO` backend (e.g. `TikvIo` with custom limits or `MemoryKV`).
+    pub fn set_shared_db(&self, db: Option<Arc<dyn KeyValueIO>>) {
+        *self.state.shared_db.write() = db;
+    }
+
+    pub fn shared_db(&self) -> Option<Arc<dyn KeyValueIO>> {
+        self.state.shared_db.read().clone()
+    }
+
+    pub fn shared_state(&self) -> &Arc<SharedIndexState<T>> {
+        &self.state
+    }
+
+    pub fn dynamic_searcher(&self, layer: usize) -> Option<Arc<ExtraDynamicSearcher<T>>> {
+        self.state
+            .dynamic_searchers
+            .read()
+            .get(layer)
+            .and_then(|o| o.clone())
+    }
+
+    pub fn load_index_from_folder(folder: &Path) -> SptagResult<Self> {
+        let idx = Self::new();
+        idx.load_from_folder(folder)?;
+        Ok(idx)
+    }
+
+    /// Loads SPANN index from `folder`, preserving recovery flags (`recovery`, `enable_wal`,
+    /// `persistent_buffer_path`) if already configured on `self`.
+    pub fn load_from_folder(&self, folder: &Path) -> SptagResult<()> {
+        let ini_path = folder.join("indexloader.ini");
+        let mut ini = IniReader::new();
+        ini.load_ini_file(&ini_path)?;
+
+        let (pre_recovery, pre_wal, pre_pb_path) = {
+            let g = self.state.options.read();
+            (g.recovery, g.enable_wal, g.persistent_buffer_path.clone())
+        };
+
+        {
+            let mut opts = self.state.options.write();
+            opts.load_from_ini(&ini)?;
+            opts.value_type = T::VALUE_TYPE;
+            opts.index_directory = folder.to_string_lossy().into_owned();
+            if pre_recovery {
+                opts.recovery = true;
+            }
+            if pre_wal {
+                opts.enable_wal = true;
+            }
+            if !pre_pb_path.is_empty() {
+                opts.persistent_buffer_path = pre_pb_path;
+            }
+        }
+
+        // Capture `[BuildHead]` custom parameters
+        {
+            let mut top_params = self.state.top_parameters.write();
+            top_params.clear();
+            for (k, v) in ini.get_parameters("BuildHead") {
+                if !k.eq_ignore_ascii_case("isExecute") {
+                    top_params.push((k.to_string(), v.to_string()));
+                }
+            }
+        }
+
+        let opts_snap = self.state.options.read().clone();
+        if !opts_snap.persistent_buffer_path.is_empty()
+            && opts_snap.persistent_buffer_path != ":memory:"
+        {
+            let _ = fs::create_dir_all(&opts_snap.persistent_buffer_path);
+        }
+
+        // Load quantizer if configured
+        if !opts_snap.quantizer_file_path.is_empty() {
+            let q_direct = Path::new(&opts_snap.quantizer_file_path);
+            let q_in_folder = folder.join(&opts_snap.quantizer_file_path);
+            let resolved_q = if q_in_folder.exists() {
+                Some(q_in_folder)
+            } else if q_direct.exists() {
+                Some(q_direct.to_path_buf())
+            } else {
+                None
+            };
+            if let Some(qp) = resolved_q {
+                if let Some(q) = load_quantizer_from_file(&qp)? {
+                    q.set_enable_adc(opts_snap.enable_adc);
+                    *self.state.quantizer.write() = Some(q);
+                }
+            }
+        }
+
+        // Load metadata if `[MetaData]` section exists
+        if ini.does_section_exist("MetaData") {
+            let m_file = ini.get_parameter("MetaData", "MetaDataFilePath", "metadata.bin".to_string());
+            let mi_file = ini.get_parameter(
+                "MetaData",
+                "MetaDataIndexPath",
+                "metadataIndex.bin".to_string(),
+            );
+            let mp = folder.join(&m_file);
+            let mip = folder.join(&mi_file);
+            if mp.exists() && mip.exists() {
+                let mut mf = BufReader::new(File::open(&mp).map_err(|_| ErrorCode::FailedOpenFile)?);
+                let mut mif =
+                    BufReader::new(File::open(&mip).map_err(|_| ErrorCode::FailedOpenFile)?);
+                let mem_meta = MemMetadataSet::load_from_readers(&mut mf, &mut mif, 0, -1)?;
+                let meta_arc: Arc<dyn MetadataSet> = Arc::new(mem_meta);
+                let with_map = ini
+                    .get_parameter("MetaData", "MetaDataToVectorIndex", "false".to_string())
+                    .eq_ignore_ascii_case("true");
+                if with_map {
+                    let mut map = HashMap::new();
+                    for vid in 0..meta_arc.count() {
+                        if let Some(b) = meta_arc.get_metadata(vid) {
+                            map.insert(b, vid);
+                        }
+                    }
+                    *self.state.meta_to_vec.write() = Some(map);
+                }
+                *self.state.metadata.write() = Some(meta_arc);
+            }
+        }
+
+        // Load top in-memory head index (from `persistent_buffer_path` if `recovery` is active)
+        let head_folder = if opts_snap.recovery
+            && !opts_snap.persistent_buffer_path.is_empty()
+            && opts_snap.persistent_buffer_path != ":memory:"
+        {
+            let ckpt_head =
+                Path::new(&opts_snap.persistent_buffer_path).join(&opts_snap.head_index_folder);
+            if ckpt_head.exists() {
+                ckpt_head
+            } else {
+                folder.join(&opts_snap.head_index_folder)
+            }
+        } else {
+            folder.join(&opts_snap.head_index_folder)
+        };
+
+        let top_idx = load_mem_index_from_folder(&head_folder)?;
+        if let Some(q) = self.state.quantizer.read().clone() {
+            top_idx.set_quantizer(Some(q));
+            top_idx.set_quantizer_adc(opts_snap.enable_adc);
+        }
+        let _ = top_idx.set_parameter(
+            "NumberOfThreads",
+            &opts_snap.ssd_number_of_threads.to_string(),
+            None,
+        );
+        let _ = top_idx.set_parameter("MaxCheck", &opts_snap.max_check.to_string(), None);
+        let _ =
+            top_idx.set_parameter("HashTableExponent", &opts_snap.hash_exp.to_string(), None);
+
+        // Load `top_local_to_global_id`
+        let head_id_path = if opts_snap.recovery
+            && !opts_snap.persistent_buffer_path.is_empty()
+            && opts_snap.persistent_buffer_path != ":memory:"
+        {
+            let ckpt_hid =
+                Path::new(&opts_snap.persistent_buffer_path).join(&opts_snap.head_id_file);
+            if ckpt_hid.exists() {
+                ckpt_hid
+            } else {
+                folder.join(&opts_snap.head_id_file)
+            }
+        } else {
+            folder.join(&opts_snap.head_id_file)
+        };
+
+        self.state.top_local_to_global_id.load_from_file(
+            &head_id_path,
+            opts_snap.dataset_rows_in_block,
+            opts_snap.dataset_capacity,
+        )?;
+        self.state
+            .rebuild_top_global_to_local(top_idx.get_num_samples());
+        *self.state.top_index.write() = Some(top_idx);
+
+        self.state.allocator.set_vector_size(opts_snap.vector_size);
+
+        if opts_snap.share_db
+            && opts_snap.storage != Storage::STATIC
+            && self.state.shared_db.read().is_none()
+        {
+            let db = crate::traits::SpannParentOps::prepare_db(self.state.as_ref(), 0)?;
+            *self.state.shared_db.write() = Some(db);
+        }
+
+        let layers = opts_snap.layers.max(1) as usize;
+        let mut built_layers: Vec<Option<Arc<dyn IExtraSearcher>>> = vec![None; layers];
+        let mut max_replayed: i32 = -1;
+        let parent_ops = self.state.parent_handle();
+
+        // Initialize from top disk layer down to layer 0 so upper layers exist during WAL replay!
+        self.state.dynamic_searchers.write().clear();
+        for layer_idx in (0..layers).rev() {
+            let mut layer_opts = self.state.options.read().clone();
+            let (searcher, dyn_opt): (
+                Arc<dyn IExtraSearcher>,
+                Option<Arc<ExtraDynamicSearcher<T>>>,
+            ) = if layer_opts.storage == Storage::STATIC {
+                (
+                    Arc::new(ExtraStaticSearcher::<T>::new(
+                        layer_idx,
+                        Arc::clone(&parent_ops),
+                    )),
+                    None,
+                )
+            } else {
+                let db_opt = if layer_opts.share_db {
+                    self.state.shared_db.read().clone()
+                } else {
+                    None
+                };
+                let dyn_s = Arc::new(ExtraDynamicSearcher::<T>::new(
+                    &mut layer_opts,
+                    layer_idx,
+                    Arc::clone(&parent_ops),
+                    db_opt,
+                )?);
+                if !dyn_s.available() {
+                    return Err(ErrorCode::Fail);
+                }
+                (
+                    Arc::clone(&dyn_s) as Arc<dyn IExtraSearcher>,
+                    Some(dyn_s),
+                )
+            };
+
+            // Publish upper layers into `state.extra_searchers` progressively so lower layer WAL replay
+            // can search/split against `layer + 1`!
+            built_layers[layer_idx] = Some(Arc::clone(&searcher));
+            {
+                let mut es_guard = self.state.extra_searchers.write();
+                es_guard.resize_with(layers, || {
+                    Arc::new(ExtraStaticSearcher::<T>::new(0, Arc::clone(&parent_ops)))
+                });
+                es_guard[layer_idx] = Arc::clone(&searcher);
+            }
+            {
+                let mut ds_guard = self.state.dynamic_searchers.write();
+                ds_guard.resize_with(layers, || None);
+                ds_guard[layer_idx] = dyn_opt.clone();
+            }
+
+            if !searcher.load_index(&mut layer_opts) {
+                return Err(ErrorCode::Fail);
+            }
+            if layer_idx == 0 {
+                if let Some(ref ds) = dyn_opt {
+                    max_replayed = max_replayed.max(ds.max_replayed_vid());
+                }
+                let samples = searcher.get_num_samples();
+                if let Ok(contained) = searcher.get_contained_ids() {
+                    if let Some(&mx) = contained.iter().max() {
+                        max_replayed = max_replayed.max(mx as i32);
+                    }
+                }
+                if samples > 0 {
+                    max_replayed = max_replayed.max((samples - 1) as i32);
+                }
+            }
+            *self.state.options.write() = layer_opts;
+        }
+
+        if max_replayed >= 0 {
+            let min_vec_sz = (max_replayed as SizeType) + 1;
+            self.state.allocator.bump_vector_size_at_least(min_vec_sz);
+            let mut og = self.state.options.write();
+            if og.vector_size < min_vec_sz {
+                og.vector_size = min_vec_sz;
+            }
+        }
+
+        self.state.ready.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn get_options(&self) -> Options {
+        self.state.options.read().clone()
+    }
+
+    pub fn set_options(&self, mut opts: Options) {
+        opts.value_type = T::VALUE_TYPE;
+        if opts.vector_size > 0 {
+            self.state.allocator.set_vector_size(opts.vector_size);
+        }
+        *self.state.options.write() = opts;
+    }
+
+    pub fn update_options(&self, f: impl FnOnce(&mut Options)) {
+        let mut guard = self.state.options.write();
+        f(&mut guard);
+        guard.value_type = T::VALUE_TYPE;
+    }
+
+    pub fn memory_index(&self) -> Option<Arc<dyn VectorIndex>> {
+        self.state.top_index.read().clone()
+    }
+
+    pub fn disk_index(&self, layer: usize) -> Option<Arc<dyn IExtraSearcher>> {
+        self.state.extra_searchers.read().get(layer).cloned()
+    }
+
+    pub fn build_index_from_options(&self, normalized: bool) -> SptagResult<()> {
+        let opts = self.state.options.read().clone();
+        let quantizer = self.state.quantizer.read().clone();
+        let threads = opts.ssd_number_of_threads.max(1) as u32;
+        let (vt, dim) = if let Some(ref q) = quantizer {
+            (VectorValueType::UInt8, q.num_subvectors())
+        } else {
+            (T::VALUE_TYPE, opts.dim)
+        };
+
+        let reader_opts = ReaderOptions::new(vt, dim, opts.vector_type)
+            .with_delimiter(&opts.vector_delimiter)
+            .with_threads(threads)
+            .with_normalized(normalized);
+
+        let mut reader = create_vector_reader(reader_opts)?;
+        if !opts.vector_path.is_empty() {
+            let load_ok = match reader.load_file(&opts.vector_path) {
+                Ok(()) => reader.get_all_vectors(),
+                Err(e) => Err(e),
+            };
+            let vs = match (load_ok, quantizer.as_ref()) {
+                (Ok(v), _) => v,
+                (Err(_), Some(q)) => {
+                    // Fallback: `VectorPath` contains unquantized reconstruction-type vectors; quantize on the fly.
+                    let raw_opts = ReaderOptions::new(
+                        q.reconstruct_type(),
+                        q.reconstruct_dim(),
+                        opts.vector_type,
+                    )
+                    .with_delimiter(&opts.vector_delimiter)
+                    .with_threads(threads)
+                    .with_normalized(normalized);
+                    let mut raw_reader = create_vector_reader(raw_opts)?;
+                    raw_reader.load_file(&opts.vector_path)?;
+                    let mut raw_vs = raw_reader.get_all_vectors()?;
+                    if opts.dist_calc_method == DistCalcMethod::Cosine && !normalized {
+                        raw_vs.normalize(threads as usize);
+                    }
+                    let n = raw_vs.count().max(0) as usize;
+                    let sub_dim = q.num_subvectors();
+                    let sub_u = sub_dim.max(1) as usize;
+                    let mut codes = vec![0u8; n * sub_u];
+                    for i in 0..n {
+                        let row = raw_vs.get_vector(i as SizeType).ok_or(ErrorCode::LackOfInputs)?;
+                        q.quantize_vector(row, &mut codes[i * sub_u..(i + 1) * sub_u], false);
+                    }
+                    let q_vs =
+                        BasicVectorSet::from_bytes(codes, VectorValueType::UInt8, sub_dim, n as SizeType)?;
+                    if let Ok(Some(meta)) = raw_reader.get_metadata_set() {
+                        *self.state.metadata.write() = Some(meta);
+                    }
+                    reader = Box::new(MemoryVectorReader::new(
+                        ReaderOptions::new(VectorValueType::UInt8, sub_dim, VectorFileType::DEFAULT)
+                            .with_threads(threads)
+                            .with_normalized(true),
+                        q_vs.clone(),
+                    ));
+                    q_vs
+                }
+                (Err(e), None) => return Err(e),
+            };
+
+            let cnt = vs.count();
+            let fdim = if let Some(ref q) = quantizer {
+                if opts.dim > 0 {
+                    opts.dim
+                } else {
+                    q.reconstruct_dim()
+                }
+            } else {
+                vs.dimension()
+            };
+            {
+                let mut og = self.state.options.write();
+                og.vector_size = cnt;
+                if og.dim <= 0 {
+                    og.dim = fdim;
+                }
+            }
+            self.state.allocator.set_vector_size(cnt);
+            if self.state.metadata.read().is_none() {
+                if let Ok(Some(meta)) = reader.get_metadata_set() {
+                    *self.state.metadata.write() = Some(meta);
+                }
+            }
+        }
+
+        self.build_index_internal(reader.as_ref())
+    }
+
+    fn build_index_internal(&self, base_reader: &dyn VectorSetReader) -> SptagResult<()> {
+        let init_opts = self.state.options.read().clone();
+        // During index construction (`SelectHead`, `BuildHead`, `BuildSSDIndex`), all vector-to-vector
+        // comparisons operate on stored `u8` codewords (SDC), never on query ADC LUTs.
+        let desired_adc = init_opts.enable_adc;
+        if let Some(q) = self.state.quantizer.read().as_ref() {
+            q.set_enable_adc(false);
+        }
+        let is_mem_dir =
+            init_opts.index_directory.is_empty() || init_opts.index_directory == ":memory:";
+        if !is_mem_dir {
+            fs::create_dir_all(&init_opts.index_directory)
+                .map_err(|_| ErrorCode::FailedCreateFile)?;
+        }
+        if !init_opts.persistent_buffer_path.is_empty()
+            && init_opts.persistent_buffer_path != ":memory:"
+        {
+            fs::create_dir_all(&init_opts.persistent_buffer_path)
+                .map_err(|_| ErrorCode::FailedCreateFile)?;
+        }
+
+        if init_opts.share_db
+            && init_opts.storage != Storage::STATIC
+            && self.state.shared_db.read().is_none()
+        {
+            let db = crate::traits::SpannParentOps::prepare_db(self.state.as_ref(), 0)?;
+            *self.state.shared_db.write() = Some(db);
+        }
+
+        let layers = init_opts.layers.max(1) as usize;
+        let orig_head_id_file = init_opts.head_id_file.clone();
+        let orig_head_vec_file = init_opts.head_vector_file.clone();
+        let orig_head_idx_folder = init_opts.head_index_folder.clone();
+
+        let set_layer_paths = |opts: &mut Options, layer: usize| {
+            if layers > 1 && layer < layers - 1 {
+                let suffix = format!("_layer{}", layer);
+                opts.head_id_file = format!("{}{}", orig_head_id_file, suffix);
+                opts.head_vector_file = format!("{}{}", orig_head_vec_file, suffix);
+                opts.head_index_folder = format!("{}{}", orig_head_idx_folder, suffix);
+            } else {
+                opts.head_id_file = orig_head_id_file.clone();
+                opts.head_vector_file = orig_head_vec_file.clone();
+                opts.head_index_folder = orig_head_idx_folder.clone();
+            }
+        };
+
+        self.state.extra_searchers.write().clear();
+        self.state.dynamic_searchers.write().clear();
+        *self.state.top_index.write() = None;
+
+        // Optional external global_id_path for layer 0
+        let mut cur_local_to_global: Vec<SizeType> = Vec::new();
+        if !init_opts.global_id_path.is_empty() && Path::new(&init_opts.global_id_path).exists() {
+            let ds = Dataset::<SizeType>::new();
+            if ds
+                .load_from_file(
+                    Path::new(&init_opts.global_id_path),
+                    init_opts.dataset_rows_in_block,
+                    init_opts.dataset_capacity,
+                )
+                .is_ok()
+            {
+                for r in 0..ds.rows() {
+                    if let Some(gid) = ds.with_row(r, |row| row[0]) {
+                        cur_local_to_global.push(gid);
+                    }
+                }
+            }
+        }
+
+        let mut prev_head_vectors: Option<BasicVectorSet> = None;
+
+        for layer in 0..layers {
+            {
+                let mut og = self.state.options.write();
+                set_layer_paths(&mut og, layer);
+            }
+            *self.state.top_index.write() = None;
+
+            let build_res = if layer == 0 {
+                self.build_index_internal_layer(base_reader, &cur_local_to_global)
+            } else if let Some(ref prev_vs) = prev_head_vectors {
+                let r_opts = ReaderOptions::new(
+                    prev_vs.value_type(),
+                    prev_vs.dimension(),
+                    VectorFileType::DEFAULT,
+                )
+                .with_normalized(true);
+                let mem_reader = MemoryVectorReader::new(r_opts, prev_vs.clone());
+                self.build_index_internal_layer(&mem_reader, &cur_local_to_global)
+            } else {
+                // Disk fallback if `prev_head_vectors` wasn't in memory
+                let mut prev_opts = self.state.options.read().clone();
+                set_layer_paths(&mut prev_opts, layer - 1);
+                let prev_path = Path::new(&prev_opts.index_directory).join(&prev_opts.head_vector_file);
+                let quant = self.state.quantizer.read().clone();
+                let (vt, dim) = if let Some(ref q) = quant {
+                    (VectorValueType::UInt8, q.num_subvectors())
+                } else {
+                    (T::VALUE_TYPE, prev_opts.dim)
+                };
+                let mut d_reader = DefaultVectorReader::new(
+                    ReaderOptions::new(vt, dim, VectorFileType::DEFAULT).with_normalized(true),
+                );
+                d_reader.load_path(&prev_path)?;
+                self.build_index_internal_layer(&d_reader, &cur_local_to_global)
+            };
+
+            let (layer_head_vs, layer_head_global_ids) = match build_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if let Some(q) = self.state.quantizer.read().as_ref() {
+                        q.set_enable_adc(desired_adc);
+                    }
+                    let mut og = self.state.options.write();
+                    og.head_id_file = orig_head_id_file;
+                    og.head_vector_file = orig_head_vec_file;
+                    og.head_index_folder = orig_head_idx_folder;
+                    return Err(err);
+                }
+            };
+
+            prev_head_vectors = Some(layer_head_vs);
+            cur_local_to_global = layer_head_global_ids;
+        }
+
+        if let Some(q) = self.state.quantizer.read().as_ref() {
+            q.set_enable_adc(desired_adc);
+        }
+        if let Some(top) = self.state.top_index.read().as_ref() {
+            top.set_quantizer_adc(desired_adc);
+        }
+
+        {
+            let mut og = self.state.options.write();
+            og.head_id_file = orig_head_id_file;
+            og.head_vector_file = orig_head_vec_file;
+            og.head_index_folder = orig_head_idx_folder;
+        }
+
+        // Remove last layer's temporary head vector file matching `SPANNIndex.cpp` line 1640,
+        // and write `indexloader.ini` so `index_directory` is immediately loadable.
+        if !is_mem_dir {
+            let final_opts = self.state.options.read().clone();
+            let last_hv = Path::new(&final_opts.index_directory).join(&final_opts.head_vector_file);
+            if last_hv.exists() {
+                let _ = fs::remove_file(last_hv);
+            }
+            let _ = self.write_index_ini(Path::new(&final_opts.index_directory));
+        }
+
+        self.state.ready.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Builds one SPANN layer (`SelectHead` -> `BuildHead` -> `BuildSSDIndex`) and returns
+    /// `(selected_head_vectors, mapped_global_head_ids)` for the next upper layer (if any).
+    fn build_index_internal_layer(
+        &self,
+        reader: &dyn VectorSetReader,
+        local_to_global: &[SizeType],
+    ) -> SptagResult<(BasicVectorSet, Vec<SizeType>)> {
+        let mut opts = self.state.options.read().clone();
+        let is_mem_dir = opts.index_directory.is_empty() || opts.index_directory == ":memory:";
+        let quantizer = self.state.quantizer.read().clone();
+
+        // 1. SelectHead
+        let mut in_mem_head_vs: Option<BasicVectorSet> = None;
+        let mut in_mem_head_local_ids: Option<Vec<SizeType>> = None;
+
+        if opts.select_head && self.state.top_index.read().is_none() {
+            let selected = if let Some(ref q) = quantizer {
+                select_head_internal::<u8>(&mut opts, reader, Some(Arc::clone(q)))?
+            } else {
+                select_head_internal::<T>(&mut opts, reader, None)?
+            };
+
+            if selected.is_empty() {
+                return Err(ErrorCode::Fail);
+            }
+
+            let mut sorted_sel = selected;
+            sorted_sel.sort_unstable();
+            sorted_sel.dedup();
+
+            let mut full_vs = reader.get_all_vectors()?;
+            if opts.dist_calc_method == DistCalcMethod::Cosine
+                && !reader.is_normalized()
+                && quantizer.is_none()
+            {
+                full_vs.normalize(opts.select_head_number_of_threads.max(1) as usize);
+            }
+
+            let mut head_vs = BasicVectorSet::new(full_vs.value_type(), full_vs.dimension());
+            for &hid in &sorted_sel {
+                let row = full_vs.get_vector(hid).ok_or(ErrorCode::VectorNotFound)?;
+                head_vs.append_vector(row)?;
+            }
+
+            if !opts.no_output && !is_mem_dir {
+                let dir = Path::new(&opts.index_directory);
+                fs::create_dir_all(dir).map_err(|_| ErrorCode::FailedCreateFile)?;
+                let hv_path = dir.join(&opts.head_vector_file);
+                let hid_path = dir.join(&opts.head_id_file);
+                if !hv_path.exists() {
+                    head_vs.save(&hv_path)?;
+                }
+                if !hid_path.exists() {
+                    let id_ds = Dataset::<SizeType>::with_shape(
+                        sorted_sel.len() as SizeType,
+                        1,
+                        opts.dataset_rows_in_block,
+                        opts.dataset_capacity,
+                        Some(&sorted_sel),
+                    );
+                    id_ds.save_to_file(&hid_path)?;
+                }
+            }
+
+            in_mem_head_vs = Some(head_vs);
+            in_mem_head_local_ids = Some(sorted_sel);
+            *self.state.options.write() = opts.clone();
+        }
+
+        // Resolve head vectors (from memory if just selected, else from `head_vector_file`)
+        let head_vs = match in_mem_head_vs {
+            Some(vs) => vs,
+            None => {
+                if is_mem_dir {
+                    return Err(ErrorCode::FailedOpenFile);
+                }
+                let (vt, _) = if let Some(ref q) = quantizer {
+                    (VectorValueType::UInt8, q.num_subvectors())
+                } else {
+                    (T::VALUE_TYPE, opts.dim)
+                };
+                BasicVectorSet::load(&Path::new(&opts.index_directory).join(&opts.head_vector_file), vt)?
+            }
+        };
+
+        // Resolve unmapped `head_local_ids` (`0..prev_layer_count`)
+        let head_local_ids: Vec<SizeType> = match in_mem_head_local_ids {
+            Some(ids) => ids,
+            None => {
+                let ds = Dataset::<SizeType>::new();
+                ds.load_from_file(
+                    &Path::new(&opts.index_directory).join(&opts.head_id_file),
+                    opts.dataset_rows_in_block,
+                    opts.dataset_capacity,
+                )?;
+                let mut v = Vec::with_capacity(ds.rows().max(0) as usize);
+                for i in 0..ds.rows() {
+                    if let Some(id) = ds.with_row(i, |r| r[0]) {
+                        v.push(id);
+                    }
+                }
+                v
+            }
+        };
+
+        // 2. BuildHead
+        if opts.build_head && self.state.top_index.read().is_none() {
+            let (vt, dims) = if let Some(ref q) = quantizer {
+                (VectorValueType::UInt8, q.num_subvectors())
+            } else {
+                (T::VALUE_TYPE, opts.dim)
+            };
+
+            let top_idx = create_instance(opts.index_algo_type, vt)
+                .ok_or(ErrorCode::FailedParseValue)?;
+            let dist_str = opts.get_parameter("Base", "DistCalcMethod");
+            let _ = top_idx.set_parameter("DistCalcMethod", &dist_str, None);
+            let _ = top_idx.set_parameter(
+                "ParallelBKTBuild",
+                if opts.parallel_bkt_build {
+                    "true"
+                } else {
+                    "false"
+                },
+                None,
+            );
+            top_idx.set_quantizer(quantizer.clone());
+
+            for (k, v) in self.state.top_parameters.read().iter() {
+                let _ = top_idx.set_parameter(k, v, None);
+            }
+
+            top_idx.build_index(head_vs.data(), head_vs.count(), dims, true)?;
+
+            if !is_mem_dir {
+                let head_folder = Path::new(&opts.index_directory).join(&opts.head_index_folder);
+                top_idx.save_index_to_folder(&head_folder)?;
+                let reloaded = load_mem_index_from_folder(&head_folder)?;
+                reloaded.set_quantizer(quantizer.clone());
+                *self.state.top_index.write() = Some(reloaded);
+            } else {
+                *self.state.top_index.write() = Some(top_idx);
+            }
+        }
+
+        // 3. BuildSSDIndex
+        let mut mapped_global_head_ids = head_local_ids.clone();
+        if opts.enable_ssd {
+            if self.state.top_index.read().is_none() {
+                let head_folder = Path::new(&opts.index_directory).join(&opts.head_index_folder);
+                let loaded_top = load_mem_index_from_folder(&head_folder)?;
+                *self.state.top_index.write() = Some(loaded_top);
+            }
+            let top_idx = self
+                .state
+                .top_index
+                .read()
+                .clone()
+                .ok_or(ErrorCode::EmptyIndex)?;
+            top_idx.set_quantizer(quantizer.clone());
+            if top_idx.get_vector_value_type() != T::VALUE_TYPE && quantizer.is_none() {
+                return Err(ErrorCode::Fail);
+            }
+
+            let _ = top_idx.set_parameter(
+                "NumberOfThreads",
+                &opts.ssd_number_of_threads.to_string(),
+                None,
+            );
+            let _ = top_idx.set_parameter("MaxCheck", &opts.max_check.to_string(), None);
+            let _ = top_idx.set_parameter("HashTableExponent", &opts.hash_exp.to_string(), None);
+
+            // Populate initial `top_local_to_global_id` before calling `searcher.build_index`
+            {
+                let _wg = self.state.top_local_to_global_lock.write();
+                self.state.top_local_to_global_id.initialize(
+                    head_local_ids.len() as SizeType,
+                    1,
+                    opts.dataset_rows_in_block,
+                    opts.dataset_capacity,
+                    Some(&head_local_ids),
+                );
+                self.state.top_global_to_local_id.clear();
+                for (i, &hid) in head_local_ids.iter().enumerate() {
+                    self.state.top_global_to_local_id.insert(hid, i as SizeType);
+                }
+            }
+
+            let layer_idx = self.state.extra_searchers.read().len();
+            let parent_ops = self.state.parent_handle();
+            let (searcher, dyn_opt): (
+                Arc<dyn IExtraSearcher>,
+                Option<Arc<ExtraDynamicSearcher<T>>>,
+            ) = if opts.storage == Storage::STATIC {
+                (
+                    Arc::new(ExtraStaticSearcher::<T>::new(
+                        layer_idx,
+                        Arc::clone(&parent_ops),
+                    )),
+                    None,
+                )
+            } else {
+                let db_opt = if opts.share_db {
+                    self.state.shared_db.read().clone()
+                } else {
+                    None
+                };
+                let dyn_s = Arc::new(ExtraDynamicSearcher::<T>::new(
+                    &mut opts,
+                    layer_idx,
+                    Arc::clone(&parent_ops),
+                    db_opt,
+                )?);
+                (
+                    Arc::clone(&dyn_s) as Arc<dyn IExtraSearcher>,
+                    Some(dyn_s),
+                )
+            };
+
+            if opts.build_ssd_index {
+                if opts.storage != Storage::STATIC && !searcher.available() {
+                    return Err(ErrorCode::Fail);
+                }
+                if !searcher.build_index(
+                    reader,
+                    Arc::clone(&top_idx),
+                    &mut opts,
+                    &head_local_ids,
+                    &self.state.top_global_to_local_id,
+                    local_to_global,
+                    -1,
+                ) {
+                    return Err(ErrorCode::Fail);
+                }
+            }
+
+            // Refresh `mapped_global_head_ids` & `top_local_to_global_id` after `build_index` mapped them
+            if !local_to_global.is_empty() {
+                mapped_global_head_ids = head_local_ids
+                    .iter()
+                    .map(|&hid| local_to_global[hid as usize])
+                    .collect();
+            } else if !is_mem_dir {
+                let hid_file = Path::new(&opts.index_directory).join(&opts.head_id_file);
+                if hid_file.exists() {
+                    let ds = Dataset::<SizeType>::new();
+                    if ds
+                        .load_from_file(
+                            &hid_file,
+                            opts.dataset_rows_in_block,
+                            opts.dataset_capacity,
+                        )
+                        .is_ok()
+                    {
+                        let mut reloaded = Vec::with_capacity(ds.rows().max(0) as usize);
+                        for i in 0..ds.rows() {
+                            if let Some(g) = ds.with_row(i, |r| r[0]) {
+                                reloaded.push(g);
+                            }
+                        }
+                        if !reloaded.is_empty() {
+                            mapped_global_head_ids = reloaded;
+                        }
+                    }
+                }
+            }
+
+            {
+                let _wg = self.state.top_local_to_global_lock.write();
+                self.state.top_local_to_global_id.initialize(
+                    mapped_global_head_ids.len() as SizeType,
+                    1,
+                    opts.dataset_rows_in_block,
+                    opts.dataset_capacity,
+                    Some(&mapped_global_head_ids),
+                );
+                self.state.top_global_to_local_id.clear();
+                for (i, &gid) in mapped_global_head_ids.iter().enumerate() {
+                    self.state.top_global_to_local_id.insert(gid, i as SizeType);
+                }
+            }
+
+            if !searcher.load_index(&mut opts) {
+                if opts.build_ssd_index {
+                    return Err(ErrorCode::Fail);
+                }
+            } else {
+                self.state.extra_searchers.write().push(searcher);
+                self.state.dynamic_searchers.write().push(dyn_opt);
+            }
+            *self.state.options.write() = opts;
+        }
+
+        Ok((head_vs, mapped_global_head_ids))
+    }
+
+    pub fn search_with_stats(
+        &self,
+        query: &mut QueryResult,
+        mut stats: Option<&mut SearchStats>,
+        _search_deleted: bool,
+    ) -> SptagResult<()> {
+        if !self.state.ready.load(Ordering::Acquire) {
+            return Err(ErrorCode::EmptyIndex);
+        }
+        let top = self
+            .state
+            .top_index
+            .read()
+            .clone()
+            .ok_or(ErrorCode::EmptyIndex)?;
+        let internal_num = self.state.options.read().search_internal_result_num.max(1) as usize;
+        let quantizer = self.state.quantizer.read().clone();
+
+        let search_start = Instant::now();
+        if query.result_num >= internal_num {
+            if let Some(ref q) = quantizer {
+                prepare_query_quantized_target(query, q);
+            }
+            top.search_index(query, false)?;
+            let head_end = Instant::now();
+            if let Some(st) = stats.as_deref_mut() {
+                st.total_latency = head_end.duration_since(search_start).as_secs_f64() * 1000.0;
+            }
+            {
+                let _rg = self.state.top_local_to_global_lock.read();
+                let n = query.result_num.min(query.results.len());
+                for res in &mut query.results[..n] {
+                    if res.vid == -1 {
+                        break;
+                    }
+                    res.vid = self
+                        .state
+                        .top_local_to_global_id
+                        .with_row(res.vid, |r| r[0])
+                        .unwrap_or(-1);
+                }
+            }
+            self.state
+                .search_disk_index_internal(query, stats.as_deref_mut(), 0, None)?;
+            let disk_end = Instant::now();
+            if let Some(st) = stats {
+                st.ex_latency = disk_end.duration_since(head_end).as_secs_f64() * 1000.0;
+                let tot = disk_end.duration_since(search_start).as_secs_f64() * 1000.0;
+                st.total_latency = tot;
+                st.total_search_latency = tot;
+            }
+        } else {
+            let mut internal_qr = QueryResult::new(&query.target, internal_num, query.with_meta);
+            internal_qr.quantized_target = query.quantized_target.clone();
+            if let Some(ref q) = quantizer {
+                prepare_query_quantized_target(&mut internal_qr, q);
+            }
+            top.search_index(&mut internal_qr, false)?;
+            let head_end = Instant::now();
+            if let Some(st) = stats.as_deref_mut() {
+                st.total_latency = head_end.duration_since(search_start).as_secs_f64() * 1000.0;
+            }
+            {
+                let _rg = self.state.top_local_to_global_lock.read();
+                for res in &mut internal_qr.results[..internal_num] {
+                    if res.vid == -1 {
+                        break;
+                    }
+                    res.vid = self
+                        .state
+                        .top_local_to_global_id
+                        .with_row(res.vid, |r| r[0])
+                        .unwrap_or(-1);
+                }
+            }
+            self.state.search_disk_index_internal(
+                &mut internal_qr,
+                stats.as_deref_mut(),
+                0,
+                None,
+            )?;
+            let disk_end = Instant::now();
+            if let Some(st) = stats {
+                st.ex_latency = disk_end.duration_since(head_end).as_secs_f64() * 1000.0;
+                let tot = disk_end.duration_since(search_start).as_secs_f64() * 1000.0;
+                st.total_latency = tot;
+                st.total_search_latency = tot;
+            }
+            let copy_n = query
+                .result_num
+                .min(query.results.len())
+                .min(internal_qr.results.len());
+            query.results[..copy_n].clone_from_slice(&internal_qr.results[..copy_n]);
+        }
+
+        if query.with_meta {
+            if let Some(meta) = self.state.metadata.read().clone() {
+                let n = query.result_num.min(query.results.len());
+                for item in &mut query.results[..n] {
+                    if item.vid >= 0 {
+                        item.meta = meta.get_metadata(item.vid).unwrap_or_default();
+                    } else {
+                        item.meta.clear();
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn search_head_index(
+        &self,
+        query: &mut QueryResult,
+        to_layer: usize,
+        ws: Option<&mut ExtraWorkSpace>,
+    ) -> SptagResult<()> {
+        self.state.search_head_index_internal(query, to_layer, ws)
+    }
+
+    pub fn search_disk_index(
+        &self,
+        query: &mut QueryResult,
+        stats: Option<&mut SearchStats>,
+        to_layer: usize,
+        ws: Option<&mut ExtraWorkSpace>,
+    ) -> SptagResult<()> {
+        self.state
+            .search_disk_index_internal(query, stats, to_layer, ws)
+    }
+
+    pub fn debug_search_disk_index(
+        &self,
+        query: &mut QueryResult,
+        sub_internal_result_num: i32,
+        internal_result_num: i32,
+        mut stats: Option<&mut SearchStats>,
+        truth: Option<&BTreeSet<SizeType>>,
+        mut found: Option<&mut BTreeMap<SizeType, BTreeSet<SizeType>>>,
+    ) -> SptagResult<()> {
+        let top_disk = self
+            .state
+            .extra_searchers
+            .read()
+            .last()
+            .cloned()
+            .ok_or(ErrorCode::EmptyIndex)?;
+
+        let mut new_results = query.clone();
+        {
+            let _rg = self.state.top_local_to_global_lock.read();
+            let has_map = self.state.top_local_to_global_id.rows() > 0;
+            for res in &mut new_results.results {
+                if res.vid == -1 {
+                    break;
+                }
+                let local_vid = res.vid;
+                let global_vid = if has_map {
+                    self.state
+                        .top_local_to_global_id
+                        .with_row(local_vid, |r| r[0])
+                        .unwrap_or(-1)
+                } else {
+                    -1
+                };
+                if let (Some(t), Some(f)) = (truth, found.as_deref_mut()) {
+                    if t.contains(&global_vid) {
+                        f.entry(local_vid).or_default().insert(global_vid);
+                    }
+                }
+                res.vid = global_vid;
+            }
+        }
+
+        // Convert sorted ascending `new_results` into a max-heap by resetting and re-inserting
+        let initial_cands: Vec<BasicResult> = new_results.results.clone();
+        new_results.reset();
+        for c in initial_cands {
+            if c.vid >= 0 {
+                query_add_point(&mut new_results, c.vid, c.dist);
+            }
+        }
+
+        let mut ws = self.state.rent_extra_workspace();
+        ws.deduper.clear();
+
+        let sub_n = sub_internal_result_num.max(1) as usize;
+        let tot_n = internal_result_num.max(0) as usize;
+        let partitions = tot_n.div_ceil(sub_n);
+        let max_dist_ratio = self.state.options.read().max_dist_ratio;
+        let limit_dist = query
+            .results
+            .first()
+            .map_or(MAX_DIST, |r| r.dist * max_dist_ratio);
+
+        for p in 0..partitions {
+            let cur_sub = sub_n.min(tot_n - sub_n * p);
+            ws.posting_ids.clear();
+            let start = p * sub_n;
+            let end = (start + cur_sub).min(query.results.len());
+            for item in &mut query.results[start..end] {
+                if item.vid == -1 || (limit_dist > 0.1 && item.dist > limit_dist) {
+                    break;
+                }
+                if let Some(gid) = self.state.map_top_local_to_global(item.vid) {
+                    item.vid = gid;
+                }
+                ws.posting_ids.push(item.vid);
+            }
+            top_disk.search_index(
+                &mut ws,
+                &mut new_results,
+                stats.as_deref_mut(),
+                truth,
+                found.as_deref_mut(),
+                true,
+            )?;
+        }
+
+        self.state.return_extra_workspace(ws);
+        query_sort_result(&mut new_results);
+        let copy_n = query.results.len().min(new_results.results.len());
+        query.results[..copy_n].clone_from_slice(&new_results.results[..copy_n]);
+        Ok(())
+    }
+
+    pub fn add_index_with_vids(
+        &self,
+        data: &[u8],
+        vector_num: SizeType,
+        dimension: DimensionType,
+        metadata: Option<Arc<dyn MetadataSet>>,
+        with_meta_index: bool,
+        normalized: bool,
+    ) -> SptagResult<Vec<SizeType>> {
+        let (storage, method, threads, capacity) = {
+            let g = self.state.options.read();
+            (
+                g.storage,
+                g.dist_calc_method,
+                g.ssd_number_of_threads.max(1) as usize,
+                g.dataset_capacity,
+            )
+        };
+        let layer0 = self
+            .state
+            .extra_searchers
+            .read()
+            .first()
+            .cloned()
+            .ok_or(ErrorCode::Fail)?;
+        if storage == Storage::STATIC {
+            return Err(ErrorCode::Fail);
+        }
+        if data.is_empty() || vector_num <= 0 || dimension <= 0 {
+            return Err(ErrorCode::EmptyData);
+        }
+        let expected_dim = self.get_feature_dim();
+        if expected_dim > 0 && dimension != expected_dim {
+            return Err(ErrorCode::DimensionSizeMismatch);
+        }
+
+        // Phase 1 Lock Hierarchy:
+        // 1. Acquire `checkpoint_lock.read()`.
+        // 2. Acquire `allocator.add_lock`, allocate `[begin, end)` + metadata, update `vector_size`,
+        //    and release `allocator.add_lock` BEFORE posting search/append!
+        let _ckpt_guard = self.state.checkpoint_lock.read();
+
+        if with_meta_index && self.state.meta_to_vec.read().is_none() {
+            *self.state.meta_to_vec.write() = Some(HashMap::new());
+        }
+        if metadata.is_some() && self.state.metadata.read().is_none() {
+            let existing_sz = self.state.allocator.vector_size().max(0);
+            let mem_meta = MemMetadataSet::new();
+            for _ in 0..existing_sz {
+                mem_meta.add(&[]);
+            }
+            *self.state.metadata.write() = Some(Arc::new(mem_meta));
+        }
+
+        let (begin, end) = {
+            let idx_meta = self.state.metadata.read().clone();
+            let mut m2v_guard = self.state.meta_to_vec.write();
+            self.state.allocator.allocate_batch(
+                vector_num,
+                capacity,
+                idx_meta.as_ref(),
+                metadata.as_ref(),
+                m2v_guard.as_mut(),
+                |_b, e| {
+                    self.state.options.write().vector_size = e;
+                    Ok((0, 0))
+                },
+            )?
+        };
+
+        let vids: Vec<SizeType> = (begin..end).collect();
+        let quantizer = self.state.quantizer.read().clone();
+
+        let vector_set = if let Some(ref q) = quantizer {
+            let sub_dim = q.num_subvectors();
+            let sub_u = sub_dim.max(1) as usize;
+            let rec_sz = q.reconstruct_size();
+            let n = vector_num as usize;
+            if data.len() == n * sub_u && n * sub_u != n * rec_sz {
+                BasicVectorSet::from_bytes(
+                    data.to_vec(),
+                    VectorValueType::UInt8,
+                    sub_dim,
+                    vector_num,
+                )?
+            } else {
+                if data.len() < n * rec_sz {
+                    return Err(ErrorCode::LackOfInputs);
+                }
+                let mut raw_vs = BasicVectorSet::from_bytes(
+                    data[..n * rec_sz].to_vec(),
+                    q.reconstruct_type(),
+                    dimension,
+                    vector_num,
+                )?;
+                if method == DistCalcMethod::Cosine && !normalized {
+                    raw_vs.normalize(threads);
+                }
+                let mut codes = vec![0u8; n * sub_u];
+                for i in 0..n {
+                    q.quantize_vector(
+                        raw_vs.get_vector(i as SizeType).unwrap(),
+                        &mut codes[i * sub_u..(i + 1) * sub_u],
+                        false,
+                    );
+                }
+                BasicVectorSet::from_bytes(codes, VectorValueType::UInt8, sub_dim, vector_num)?
+            }
+        } else {
+            let per_vec = (dimension as usize) * std::mem::size_of::<T>();
+            let needed = (vector_num as usize)
+                .checked_mul(per_vec)
+                .ok_or(ErrorCode::MemoryOverFlow)?;
+            if data.len() < needed {
+                return Err(ErrorCode::LackOfInputs);
+            }
+            let mut vs = BasicVectorSet::from_bytes(
+                data[..needed].to_vec(),
+                T::VALUE_TYPE,
+                dimension,
+                vector_num,
+            )?;
+            if method == DistCalcMethod::Cosine && !normalized {
+                vs.normalize(threads);
+            }
+            vs
+        };
+
+        let mut ws = self.state.rent_extra_workspace();
+        ws.deduper.clear();
+        ws.posting_ids.clear();
+        let res = layer0.add_index(&mut ws, &vector_set, begin, false);
+        self.state.return_extra_workspace(ws);
+        res?;
+
+        Ok(vids)
+    }
+
+    pub fn delete_index_in_layer(&self, id: SizeType, layer: usize) -> SptagResult<()> {
+        crate::traits::SpannParentOps::delete_in_layer(self.state.as_ref(), id, layer)
+    }
+
+    pub fn reset_index_in_layer(&self, id: SizeType, layer: usize) -> SptagResult<()> {
+        let _dg = self.state.data_delete_lock.read();
+        let searcher_opt = self.state.extra_searchers.read().get(layer).cloned();
+        if let Some(searcher) = searcher_opt {
+            return searcher.reset_index(id);
+        }
+        let Some(local_id) = self.state.top_global_to_local_id.get(&id).map(|v| *v) else {
+            return Err(ErrorCode::VectorNotFound);
+        };
+        let top = self
+            .state
+            .top_index
+            .read()
+            .clone()
+            .ok_or(ErrorCode::EmptyIndex)?;
+        top.reset_index_by_id(local_id)
+    }
+
+    pub fn get_iterator(
+        &self,
+        target: &[u8],
+        search_deleted: bool,
+        filter: Option<Arc<dyn Fn(&[u8]) -> bool + Send + Sync>>,
+        max_check: i32,
+    ) -> SptagResult<SpannResultIterator<T>> {
+        if !self.state.ready.load(Ordering::Acquire) {
+            return Err(ErrorCode::EmptyIndex);
+        }
+        let top = self
+            .state
+            .top_index
+            .read()
+            .clone()
+            .ok_or(ErrorCode::EmptyIndex)?;
+
+        let opts = self.state.options.read().clone();
+        let eff_max_check = if max_check > 0 {
+            max_check
+        } else {
+            opts.max_check
+        };
+        let Some(head_iter) = ResultIterator::from_index(&top, target, false, None, eff_max_check)
+        else {
+            return Err(ErrorCode::Fail);
+        };
+
+        let mut extra_ws = self.state.rent_extra_workspace();
+        extra_ws.filter_func = filter;
+        extra_ws.version_read_policy = sptag_common::VersionReadPolicy::BypassCacheNoFill;
+        extra_ws.relaxed_mono = false;
+        extra_ws.loaded_posting_num = 0;
+        extra_ws.deduper.clear();
+        extra_ws.posting_ids.clear();
+        extra_ws.reset_iterator_state(
+            self.state.extra_searchers.read().len(),
+            eff_max_check.max(16),
+            opts.hash_exp,
+        );
+
+        Ok(SpannResultIterator::new(
+            Arc::clone(&self.state),
+            head_iter,
+            extra_ws,
+            target.to_vec(),
+            search_deleted,
+        ))
+    }
+
+    pub fn all_finished(&self) -> bool {
+        if self.state.options.read().storage == Storage::STATIC {
+            return true;
+        }
+        let searchers = self.state.extra_searchers.read().clone();
+        searchers.iter().all(|s| s.all_finished())
+    }
+
+    pub fn get_db_stat(&self) {
+        if self.state.options.read().storage != Storage::STATIC {
+            let searchers = self.state.extra_searchers.read().clone();
+            for s in searchers {
+                s.get_db_stats();
+            }
+        }
+    }
+
+    pub fn force_compaction(&self) {
+        if self.state.options.read().storage != Storage::STATIC {
+            let searchers = self.state.extra_searchers.read().clone();
+            for s in searchers {
+                s.force_compaction();
+            }
+        }
+    }
+
+    pub fn stop_merge(&self) {
+        self.state.options.write().in_place = true;
+    }
+
+    pub fn open_merge(&self) {
+        self.state.options.write().in_place = false;
+    }
+
+    pub fn checkpoint(&self) -> SptagResult<()> {
+        while !self.all_finished() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let pb_path = self.state.options.read().persistent_buffer_path.clone();
+        if pb_path.is_empty() {
+            return Err(ErrorCode::FailedCreateFile);
+        }
+
+        let _ckpt_guard = self.state.checkpoint_lock.write();
+
+        let searchers = self.state.extra_searchers.read().clone();
+        for searcher in &searchers {
+            searcher.checkpoint(&pb_path)?;
+        }
+
+        if pb_path != ":memory:" {
+            let pb_dir = Path::new(&pb_path);
+            fs::create_dir_all(pb_dir).map_err(|_| ErrorCode::FailedCreateFile)?;
+            let opts = self.state.options.read().clone();
+            if let Some(top) = self.state.top_index.read().clone() {
+                top.save_index_to_folder(&pb_dir.join(&opts.head_index_folder))?;
+            }
+            let _rg = self.state.top_local_to_global_lock.read();
+            self.state
+                .top_local_to_global_id
+                .save_to_file(&pb_dir.join(&opts.head_id_file))?;
+        }
+
+        Ok(())
+    }
+
+    pub fn check(&self) -> SptagResult<()> {
+        while !self.all_finished() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let searchers = self.state.extra_searchers.read().clone();
+        let num_threads = self.state.options.read().ssd_number_of_threads.max(1) as usize;
+
+        for layer in (0..searchers.len()).rev() {
+            let gids =
+                crate::traits::SpannParentOps::get_head_index_mapping(self.state.as_ref(), layer + 1)?;
+            if gids.is_empty() {
+                continue;
+            }
+            let sent = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let workers = num_threads.min(gids.len()).max(1);
+            let searcher = &searchers[layer];
+
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    let sent_ref = &sent;
+                    let failed_ref = &failed;
+                    let gids_ref = &gids;
+                    s.spawn(move || {
+                        let mut ws = self.state.rent_extra_workspace();
+                        loop {
+                            if failed_ref.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let idx = sent_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= gids_ref.len() {
+                                break;
+                            }
+                            let pid = gids_ref[idx];
+                            if crate::traits::SpannParentOps::contain_sample_in_layer(
+                                self.state.as_ref(),
+                                pid,
+                                layer + 1,
+                            ) && searcher.check_posting(pid, None, Some(&mut ws)).is_err()
+                            {
+                                failed_ref.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                        self.state.return_extra_workspace(ws);
+                    });
+                }
+            });
+
+            if failed.load(Ordering::Acquire) {
+                return Err(ErrorCode::Fail);
+            }
+        }
+        Ok(())
+    }
+
+    fn write_index_ini(&self, folder: &Path) -> SptagResult<()> {
+        fs::create_dir_all(folder).map_err(|_| ErrorCode::FailedCreateFile)?;
+        let ini_file = File::create(folder.join("indexloader.ini"))
+            .map_err(|_| ErrorCode::FailedCreateFile)?;
+        let mut writer = BufWriter::new(ini_file);
+
+        if self.state.metadata.read().is_some() {
+            writeln!(writer, "[MetaData]").map_err(|_| ErrorCode::DiskIOFail)?;
+            writeln!(writer, "MetaDataFilePath=metadata.bin").map_err(|_| ErrorCode::DiskIOFail)?;
+            writeln!(writer, "MetaDataIndexPath=metadataIndex.bin")
+                .map_err(|_| ErrorCode::DiskIOFail)?;
+            if self.state.meta_to_vec.read().is_some() {
+                writeln!(writer, "MetaDataToVectorIndex=true")
+                    .map_err(|_| ErrorCode::DiskIOFail)?;
+            }
+            writeln!(writer).map_err(|_| ErrorCode::DiskIOFail)?;
+        }
+
+        let opts = self.state.options.read().clone();
+        let top_params = self.state.top_parameters.read().clone();
+        opts.save_config(&mut writer, &top_params)?;
+        writer.flush().map_err(|_| ErrorCode::DiskIOFail)?;
+        Ok(())
+    }
+}
+
+impl<T: VectorElement> VectorIndex for SpannIndex<T> {
+    fn build_index(
+        &self,
+        data: &[u8],
+        vector_num: SizeType,
+        dimension: DimensionType,
+        normalized: bool,
+    ) -> SptagResult<()> {
+        if data.is_empty() || vector_num <= 0 || dimension <= 0 {
+            return Err(ErrorCode::EmptyData);
+        }
+
+        let (method, threads) = {
+            let mut g = self.state.options.write();
+            g.value_type = T::VALUE_TYPE;
+            g.dim = dimension;
+            g.vector_size = vector_num;
+            // Ensure build stages are enabled when invoked via `VectorIndex::build_index`
+            if !g.select_head && !g.build_head && !g.enable_ssd {
+                g.select_head = true;
+                g.build_head = true;
+                g.enable_ssd = true;
+                g.build_ssd_index = true;
+            }
+            (g.dist_calc_method, g.ssd_number_of_threads.max(1) as usize)
+        };
+        self.state.allocator.set_vector_size(vector_num);
+
+        let quantizer = self.state.quantizer.read().clone();
+        let (vector_set, vt, vdim) = if let Some(ref q) = quantizer {
+            let sub_dim = q.num_subvectors();
+            let sub_u = sub_dim.max(1) as usize;
+            let rec_sz = q.reconstruct_size();
+            let n = vector_num as usize;
+            if data.len() == n * sub_u && n * sub_u != n * rec_sz {
+                let vs = BasicVectorSet::from_bytes(
+                    data.to_vec(),
+                    VectorValueType::UInt8,
+                    sub_dim,
+                    vector_num,
+                )?;
+                (vs, VectorValueType::UInt8, sub_dim)
+            } else {
+                if data.len() < n * rec_sz {
+                    return Err(ErrorCode::LackOfInputs);
+                }
+                let mut raw_vs = BasicVectorSet::from_bytes(
+                    data[..n * rec_sz].to_vec(),
+                    q.reconstruct_type(),
+                    dimension,
+                    vector_num,
+                )?;
+                if method == DistCalcMethod::Cosine && !normalized {
+                    raw_vs.normalize(threads);
+                }
+                let mut codes = vec![0u8; n * sub_u];
+                for i in 0..n {
+                    q.quantize_vector(
+                        raw_vs.get_vector(i as SizeType).unwrap(),
+                        &mut codes[i * sub_u..(i + 1) * sub_u],
+                        false,
+                    );
+                }
+                let vs =
+                    BasicVectorSet::from_bytes(codes, VectorValueType::UInt8, sub_dim, vector_num)?;
+                (vs, VectorValueType::UInt8, sub_dim)
+            }
+        } else {
+            let per_vec = (dimension as usize) * std::mem::size_of::<T>();
+            let needed = (vector_num as usize)
+                .checked_mul(per_vec)
+                .ok_or(ErrorCode::MemoryOverFlow)?;
+            if data.len() < needed {
+                return Err(ErrorCode::LackOfInputs);
+            }
+            let mut vs = BasicVectorSet::from_bytes(
+                data[..needed].to_vec(),
+                T::VALUE_TYPE,
+                dimension,
+                vector_num,
+            )?;
+            if method == DistCalcMethod::Cosine && !normalized {
+                vs.normalize(threads);
+            }
+            (vs, T::VALUE_TYPE, dimension)
+        };
+
+        let r_opts = ReaderOptions::new(vt, vdim, VectorFileType::DEFAULT)
+            .with_threads(threads as u32)
+            .with_normalized(true);
+        let mem_reader = MemoryVectorReader::new(r_opts, vector_set);
+        self.build_index_internal(&mem_reader)
+    }
+
+    fn add_index(
+        &self,
+        data: &[u8],
+        vector_num: SizeType,
+        dimension: DimensionType,
+        metadata: Option<Arc<dyn MetadataSet>>,
+        with_meta_index: bool,
+        normalized: bool,
+    ) -> SptagResult<()> {
+        self.add_index_with_vids(
+            data,
+            vector_num,
+            dimension,
+            metadata,
+            with_meta_index,
+            normalized,
+        )
+        .map(|_| ())
+    }
+
+    fn delete_index_by_id(&self, id: SizeType) -> SptagResult<()> {
+        self.delete_index_in_layer(id, 0)
+    }
+
+    fn reset_index_by_id(&self, id: SizeType) -> SptagResult<()> {
+        self.reset_index_in_layer(id, 0)
+    }
+
+    fn delete_index_by_vectors(&self, vectors: &[u8], vector_num: SizeType) -> SptagResult<()> {
+        if vector_num <= 0 {
+            return Ok(());
+        }
+        let dim = self.get_feature_dim();
+        if dim <= 0 {
+            return Err(ErrorCode::EmptyIndex);
+        }
+        let (method, threads) = {
+            let g = self.state.options.read();
+            (g.dist_calc_method, g.ssd_number_of_threads.max(1) as usize)
+        };
+        let per_vec = crate::traits::SpannParentOps::raw_vector_bytes(self.state.as_ref());
+        let needed = (vector_num as usize)
+            .checked_mul(per_vec)
+            .ok_or(ErrorCode::MemoryOverFlow)?;
+        if vectors.len() < needed {
+            return Err(ErrorCode::LackOfInputs);
+        }
+
+        let mut vs = BasicVectorSet::from_bytes(
+            vectors[..needed].to_vec(),
+            T::VALUE_TYPE,
+            dim,
+            vector_num,
+        )?;
+        if method == DistCalcMethod::Cosine && self.state.quantizer.read().is_none() {
+            vs.normalize(threads);
+        }
+
+        for i in 0..vector_num {
+            let vec_bytes = vs.get_vector(i).ok_or(ErrorCode::LackOfInputs)?;
+            let mut qr = QueryResult::new(vec_bytes, 1, false);
+            self.search_head_index(&mut qr, 0, None)?;
+            let Some(best) = qr.results.first() else {
+                return Err(ErrorCode::VectorNotFound);
+            };
+            if best.vid >= 0 && best.dist < EPSILON {
+                self.delete_index_by_id(best.vid)?;
+            } else {
+                return Err(ErrorCode::VectorNotFound);
+            }
+        }
+        Ok(())
+    }
+
+    fn search_index(&self, query: &mut QueryResult, search_deleted: bool) -> SptagResult<()> {
+        self.search_with_stats(query, None, search_deleted)
+    }
+
+    fn search_index_with_filter(
+        &self,
+        query: &mut QueryResult,
+        filter: &dyn Fn(&[u8]) -> bool,
+        max_check: i32,
+        search_deleted: bool,
+    ) -> SptagResult<()> {
+        if !self.state.ready.load(Ordering::Acquire) {
+            return Err(ErrorCode::EmptyIndex);
+        }
+        let k = query.result_num.max(1);
+        query.reset();
+
+        let mut iter = self.get_iterator(&query.target, search_deleted, None, max_check)?;
+        let meta_opt = self.state.metadata.read().clone();
+        let pull_step = k.max(32);
+        let max_candidates = (if max_check > 0 {
+            max_check
+        } else {
+            self.state.options.read().max_check
+        })
+        .max(k as i32) as usize
+            * 4;
+
+        let mut scanned = 0usize;
+        let mut accepted = 0usize;
+        while accepted < k && scanned < max_candidates {
+            let batch = iter.next_batch(pull_step);
+            if batch.is_empty() {
+                break;
+            }
+            for item in batch {
+                scanned += 1;
+                let mbytes = meta_opt
+                    .as_ref()
+                    .and_then(|m| m.get_metadata(item.vid))
+                    .unwrap_or_default();
+                if filter(&mbytes) {
+                    query_add_point(query, item.vid, item.dist);
+                    accepted += 1;
+                    if accepted >= k {
+                        break;
+                    }
+                }
+            }
+        }
+        iter.close();
+        query_sort_result(query);
+
+        if query.with_meta {
+            if let Some(ref meta) = meta_opt {
+                let n = k.min(query.results.len());
+                for slot in &mut query.results[..n] {
+                    if slot.vid >= 0 {
+                        slot.meta = meta.get_metadata(slot.vid).unwrap_or_default();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn compute_distance(&self, p_x: &[u8], p_y: &[u8]) -> f32 {
+        crate::traits::SpannParentOps::compute_distance(self.state.as_ref(), p_x, p_y)
+    }
+
+    fn accurate_distance(&self, p_x: &[u8], p_y: &[u8]) -> f32 {
+        self.state.accurate_distance(p_x, p_y)
+    }
+
+    fn get_sample_bytes(&self, _idx: SizeType) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn contain_sample(&self, idx: SizeType) -> bool {
+        crate::traits::SpannParentOps::contain_sample_in_layer(self.state.as_ref(), idx, 0)
+    }
+
+    fn need_refine(&self) -> bool {
+        if let Some(top) = self.state.top_index.read().as_ref() {
+            if top.need_refine() {
+                return true;
+            }
+        }
+        let ratio = self.state.options.read().delete_percentage_for_refine;
+        let total = self.get_num_samples();
+        let deleted = self.get_num_deleted();
+        total > 0 && (deleted as f32) > (total as f32) * ratio
+    }
+
+    fn refine_index(
+        &self,
+        old_to_new: Option<&mut Vec<SizeType>>,
+    ) -> SptagResult<Arc<dyn VectorIndex>> {
+        let top = self
+            .state
+            .top_index
+            .read()
+            .clone()
+            .ok_or(ErrorCode::EmptyIndex)?;
+
+        while !self.all_finished() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Phase 1 Lock Order: `allocator.add_lock` (`m_dataAddLock`) -> `data_delete_lock.write()` (`m_dataDeleteLock`)
+        let _add_guard = self.state.allocator.lock_add();
+        let _del_guard = self.state.data_delete_lock.write();
+
+        let mut head_old_to_new = Vec::new();
+        let refined_top = top.refine_index(Some(&mut head_old_to_new))?;
+
+        {
+            let _wg = self.state.top_local_to_global_lock.write();
+            let old_rows = self.state.top_local_to_global_id.rows();
+            let new_rows = refined_top.get_num_samples().max(0);
+            let mut new_l2g = vec![-1 as SizeType; new_rows as usize];
+            for old_i in 0..old_rows {
+                if top.contain_sample(old_i) {
+                    if let Some(&new_i) = head_old_to_new.get(old_i as usize) {
+                        if new_i >= 0 && (new_i as usize) < new_l2g.len() {
+                            if let Some(gid) =
+                                self.state.top_local_to_global_id.with_row(old_i, |r| r[0])
+                            {
+                                new_l2g[new_i as usize] = gid;
+                            }
+                        }
+                    }
+                }
+            }
+            let opts = self.state.options.read();
+            self.state.top_local_to_global_id.initialize(
+                new_rows,
+                1,
+                opts.dataset_rows_in_block,
+                opts.dataset_capacity,
+                Some(&new_l2g),
+            );
+            self.state.top_global_to_local_id.clear();
+            for (new_i, &gid) in new_l2g.iter().enumerate() {
+                if gid >= 0 {
+                    self.state
+                        .top_global_to_local_id
+                        .insert(gid, new_i as SizeType);
+                }
+            }
+        }
+
+        *self.state.top_index.write() = Some(refined_top);
+        if let Some(out_map) = old_to_new {
+            *out_map = head_old_to_new;
+        }
+
+        Ok(Arc::new(Self::from_shared_state(Arc::clone(&self.state))))
+    }
+
+    fn get_feature_dim(&self) -> DimensionType {
+        if let Some(q) = self.state.quantizer.read().as_ref() {
+            return q.reconstruct_dim();
+        }
+        crate::traits::SpannParentOps::feature_dim(self.state.as_ref())
+    }
+
+    fn get_num_samples(&self) -> SizeType {
+        if let Some(s0) = self.state.extra_searchers.read().first() {
+            return s0.get_num_samples();
+        }
+        if let Some(top) = self.state.top_index.read().as_ref() {
+            return top.get_num_samples();
+        }
+        0
+    }
+
+    fn get_num_deleted(&self) -> SizeType {
+        if let Some(s0) = self.state.extra_searchers.read().first() {
+            return s0.get_num_deleted();
+        }
+        if let Some(top) = self.state.top_index.read().as_ref() {
+            return top.get_num_deleted();
+        }
+        0
+    }
+
+    fn get_dist_calc_method(&self) -> DistCalcMethod {
+        self.state.options.read().dist_calc_method
+    }
+
+    fn get_index_algo_type(&self) -> IndexAlgoType {
+        IndexAlgoType::SPANN
+    }
+
+    fn get_vector_value_type(&self) -> VectorValueType {
+        T::VALUE_TYPE
+    }
+
+    fn get_parameter(&self, param: &str, section: Option<&str>) -> String {
+        if let Some(sec) = section {
+            if sec.eq_ignore_ascii_case("BuildHead") && !param.eq_ignore_ascii_case("isExecute") {
+                if let Some(top) = self.state.top_index.read().as_ref() {
+                    return top.get_parameter(param, None);
+                }
+                for (k, v) in self.state.top_parameters.read().iter() {
+                    if k.eq_ignore_ascii_case(param) {
+                        return v.clone();
+                    }
+                }
+                return "Undefined!".to_string();
+            }
+            return self.state.options.read().get_parameter(sec, param);
+        }
+        self.state
+            .options
+            .read()
+            .get_parameter("BuildSSDIndex", param)
+    }
+
+    fn set_parameter(&self, param: &str, value: &str, section: Option<&str>) -> SptagResult<()> {
+        if let Some(sec) = section {
+            if sec.eq_ignore_ascii_case("BuildHead") && !param.eq_ignore_ascii_case("isExecute") {
+                if let Some(top) = self.state.top_index.read().as_ref() {
+                    return top.set_parameter(param, value, None);
+                }
+                let mut tp = self.state.top_parameters.write();
+                if let Some(existing) = tp.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(param)) {
+                    existing.1 = value.to_string();
+                } else {
+                    tp.push((param.to_string(), value.to_string()));
+                }
+                return Ok(());
+            }
+            self.state.options.write().set_parameter(sec, param, value)?;
+        } else {
+            let mut guard = self.state.options.write();
+            for sec in ["Base", "SelectHead", "BuildHead", "BuildSSDIndex"] {
+                let _ = guard.set_parameter(sec, param, value);
+            }
+        }
+
+        if param.eq_ignore_ascii_case("EnableADC") {
+            let adc = self.state.options.read().enable_adc;
+            if let Some(q) = self.state.quantizer.read().as_ref() {
+                q.set_enable_adc(adc);
+            }
+            if let Some(top) = self.state.top_index.read().as_ref() {
+                top.set_quantizer_adc(adc);
+            }
+        }
+        Ok(())
+    }
+
+    fn set_quantizer(&self, quantizer: Option<Arc<dyn IQuantizer>>) {
+        let adc = self.state.options.read().enable_adc;
+        if let Some(ref q) = quantizer {
+            q.set_enable_adc(adc);
+        }
+        *self.state.quantizer.write() = quantizer.clone();
+        if let Some(top) = self.state.top_index.read().as_ref() {
+            top.set_quantizer(quantizer);
+        }
+    }
+
+    fn get_quantizer(&self) -> Option<Arc<dyn IQuantizer>> {
+        self.state.quantizer.read().clone()
+    }
+
+    fn set_quantizer_adc(&self, enable_adc: bool) {
+        self.state.options.write().enable_adc = enable_adc;
+        if let Some(q) = self.state.quantizer.read().as_ref() {
+            q.set_enable_adc(enable_adc);
+        }
+        if let Some(top) = self.state.top_index.read().as_ref() {
+            top.set_quantizer_adc(enable_adc);
+        }
+    }
+
+    fn set_metadata(&self, metadata: Option<Arc<dyn MetadataSet>>) {
+        *self.state.metadata.write() = metadata;
+    }
+
+    fn get_metadata(&self) -> Option<Arc<dyn MetadataSet>> {
+        self.state.metadata.read().clone()
+    }
+
+    fn save_index_to_folder(&self, folder: &Path) -> SptagResult<()> {
+        let top = self
+            .state
+            .top_index
+            .read()
+            .clone()
+            .ok_or(ErrorCode::EmptyIndex)?;
+
+        while !self.all_finished() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        fs::create_dir_all(folder).map_err(|_| ErrorCode::FailedCreateFile)?;
+        let orig_index_dir = self.state.options.read().index_directory.clone();
+
+        {
+            let mut og = self.state.options.write();
+            let cur_alloc = self.state.allocator.vector_size();
+            if cur_alloc > og.vector_size {
+                og.vector_size = cur_alloc;
+            }
+            og.index_directory = folder.to_string_lossy().into_owned();
+        }
+
+        let opts = self.state.options.read().clone();
+        top.save_index_to_folder(&folder.join(&opts.head_index_folder))?;
+
+        {
+            let _rg = self.state.top_local_to_global_lock.read();
+            self.state
+                .top_local_to_global_id
+                .save_to_file(&folder.join(&opts.head_id_file))?;
+        }
+
+        if let Some(q) = self.state.quantizer.read().clone() {
+            let q_name = if opts.quantizer_file_path.is_empty() {
+                "quantizer.bin".to_string()
+            } else {
+                Path::new(&opts.quantizer_file_path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "quantizer.bin".to_string())
+            };
+            let q_file =
+                File::create(folder.join(&q_name)).map_err(|_| ErrorCode::FailedCreateFile)?;
+            let mut qw = BufWriter::new(q_file);
+            q.save_quantizer(&mut qw)?;
+            qw.flush().map_err(|_| ErrorCode::DiskIOFail)?;
+            self.state.options.write().quantizer_file_path = q_name;
+        }
+
+        if let Some(meta) = self.state.metadata.read().clone() {
+            meta.save_to_files(&folder.join("metadata.bin"), &folder.join("metadataIndex.bin"))?;
+        }
+
+        let folder_str = folder.to_str().ok_or(ErrorCode::FailedCreateFile)?;
+        let searchers = self.state.extra_searchers.read().clone();
+        for searcher in &searchers {
+            searcher.checkpoint(folder_str)?;
+        }
+
+        // If saving to a new folder different from `orig_index_dir` under `FILEIO`, copy raw `_postings` files too.
+        if opts.storage == Storage::FILEIO
+            && !orig_index_dir.is_empty()
+            && orig_index_dir != ":memory:"
+            && Path::new(&orig_index_dir) != folder
+        {
+            let src_dir = Path::new(&orig_index_dir);
+            let max_l = if opts.share_db { 1 } else { searchers.len() };
+            for l in 0..max_l {
+                let p_name = format!("{}_{}_postings", opts.ssd_mapping_file, l);
+                let src_p = src_dir.join(&p_name);
+                let dst_p = folder.join(&p_name);
+                if src_p.exists() && src_p != dst_p {
+                    let _ = fs::copy(&src_p, &dst_p);
+                }
+            }
+        }
+
+        self.write_index_ini(folder)
+    }
+}
+
+impl<T: VectorElement> SpannIndexOps for SpannIndex<T> {
+    fn get_options(&self) -> Options {
+        SpannIndex::get_options(self)
+    }
+
+    fn set_options(&self, opts: Options) {
+        SpannIndex::set_options(self, opts)
+    }
+
+    fn build_index_from_options(&self, normalized: bool) -> SptagResult<()> {
+        SpannIndex::build_index_from_options(self, normalized)
+    }
+
+    fn search_with_stats(
+        &self,
+        query: &mut QueryResult,
+        stats: Option<&mut SearchStats>,
+        search_deleted: bool,
+    ) -> SptagResult<()> {
+        SpannIndex::search_with_stats(self, query, stats, search_deleted)
+    }
+
+    fn debug_search_disk_index(
+        &self,
+        query: &mut QueryResult,
+        sub_internal_result_num: i32,
+        internal_result_num: i32,
+        stats: Option<&mut SearchStats>,
+        truth: Option<&BTreeSet<SizeType>>,
+        found: Option<&mut BTreeMap<SizeType, BTreeSet<SizeType>>>,
+    ) -> SptagResult<()> {
+        SpannIndex::debug_search_disk_index(
+            self,
+            query,
+            sub_internal_result_num,
+            internal_result_num,
+            stats,
+            truth,
+            found,
+        )
+    }
+
+    fn add_index_with_vids(
+        &self,
+        data: &[u8],
+        vector_num: SizeType,
+        dimension: DimensionType,
+        metadata: Option<Arc<dyn MetadataSet>>,
+        with_meta_index: bool,
+        normalized: bool,
+    ) -> SptagResult<Vec<SizeType>> {
+        SpannIndex::add_index_with_vids(
+            self,
+            data,
+            vector_num,
+            dimension,
+            metadata,
+            with_meta_index,
+            normalized,
+        )
+    }
+
+    fn delete_index_in_layer(&self, id: SizeType, layer: usize) -> SptagResult<()> {
+        SpannIndex::delete_index_in_layer(self, id, layer)
+    }
+
+    fn reset_index_in_layer(&self, id: SizeType, layer: usize) -> SptagResult<()> {
+        SpannIndex::reset_index_in_layer(self, id, layer)
+    }
+
+    fn all_finished(&self) -> bool {
+        SpannIndex::all_finished(self)
+    }
+
+    fn get_db_stat(&self) {
+        SpannIndex::get_db_stat(self)
+    }
+
+    fn force_compaction(&self) {
+        SpannIndex::force_compaction(self)
+    }
+
+    fn stop_merge(&self) {
+        SpannIndex::stop_merge(self)
+    }
+
+    fn open_merge(&self) {
+        SpannIndex::open_merge(self)
+    }
+
+    fn checkpoint(&self) -> SptagResult<()> {
+        SpannIndex::checkpoint(self)
+    }
+
+    fn check(&self) -> SptagResult<()> {
+        SpannIndex::check(self)
+    }
+
+    fn memory_index(&self) -> Option<Arc<dyn VectorIndex>> {
+        SpannIndex::memory_index(self)
+    }
+
+    fn disk_index(&self, layer: usize) -> Option<Arc<dyn IExtraSearcher>> {
+        SpannIndex::disk_index(self, layer)
+    }
+}
+
