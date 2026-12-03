@@ -659,17 +659,68 @@ def append_step_summary(markdown_text):
             handle.write(markdown_text + "\n")
 
 
-def cmd_verify_published(_args):
-    verifier = REPO_ROOT / "evaluation/2026-11-05-sift10m-tikv-pool16-cq8/publish_report.py"
-    require(verifier.is_file(), f"Missing report verifier: {verifier}")
-    for rel_report in PUBLISHED_SIFT10M_REPORTS:
-        report_path = REPO_ROOT / rel_report
-        require(report_path.is_dir(), f"Missing published report directory: {report_path}")
-        subprocess.run(
-            [sys.executable, str(verifier), "verify", "--report-root", str(report_path)],
-            cwd=REPO_ROOT,
-            check=True,
+def structures_close(lhs, rhs, rel_tol=1e-11, abs_tol=1e-11):
+    """Recursively compare JSON-like structures tolerating Python 3.12 Neumaier float ULP diffs."""
+    if type(lhs) is not type(rhs):
+        if isinstance(lhs, (int, float)) and isinstance(rhs, (int, float)) and \
+           not isinstance(lhs, bool) and not isinstance(rhs, bool):
+            return math.isclose(float(lhs), float(rhs), rel_tol=rel_tol, abs_tol=abs_tol)
+        return False
+    if isinstance(lhs, float):
+        return math.isclose(lhs, rhs, rel_tol=rel_tol, abs_tol=abs_tol)
+    if isinstance(lhs, dict):
+        return lhs.keys() == rhs.keys() and all(
+            structures_close(lhs[k], rhs[k], rel_tol=rel_tol, abs_tol=abs_tol) for k in lhs
         )
+    if isinstance(lhs, (list, tuple)):
+        return len(lhs) == len(rhs) and all(
+            structures_close(a, b, rel_tol=rel_tol, abs_tol=abs_tol) for a, b in zip(lhs, rhs)
+        )
+    return lhs == rhs
+
+
+def cmd_verify_published(_args):
+    recipe_dir = REPO_ROOT / "evaluation/2026-11-05-sift10m-tikv-pool16-cq8"
+    require((recipe_dir / "publish_report.py").is_file(), f"Missing report verifier in {recipe_dir}")
+    if str(recipe_dir) not in sys.path:
+        sys.path.insert(0, str(recipe_dir))
+    import publish_report  # pylint: disable=import-outside-toplevel
+    import reproduce  # pylint: disable=import-outside-toplevel
+
+    source_prov = json.loads((recipe_dir / "publication-provenance.json").read_text())
+    for rel_report in PUBLISHED_SIFT10M_REPORTS:
+        root = (REPO_ROOT / rel_report).resolve()
+        require(root.is_dir(), f"Missing published report directory: {root}")
+        for line in (root / "artifacts.sha256").read_text().splitlines():
+            checksum, name = line.split("  ", 1)
+            path = root / name
+            require(not Path(name).is_absolute() and ".." not in Path(name).parts,
+                    f"Artifact path escapes report: {name}")
+            require(sha256_file(path) == checksum, f"Published artifact changed: {rel_report}/{name}")
+        manifest, metrics = publish_report.read_measurements(root)
+        published_results = json.loads((root / "results.json").read_text())
+        require(structures_close(published_results, metrics),
+                f"Published metrics differ from raw outputs in {rel_report}")
+        provenance = json.loads((root / "binary-provenance.json").read_text())
+        require(manifest["source_checkout"] == provenance["source_commit"] ==
+                source_prov["published_source_commit"], f"Unmeasured source in {rel_report}")
+        require(provenance["binary_sha256"] == manifest["binary_sha256"] ==
+                source_prov["measured_binary_sha256"] and
+                provenance["checker_sha256"] == manifest["count_checker_sha256"] ==
+                source_prov["measured_count_checker_sha256"],
+                f"Wrong measured executable in {rel_report}")
+        require(provenance["source_sha256"] == source_prov["source_sha256"],
+                f"Source fingerprints differ in {rel_report}")
+        for name, checksum in manifest["recipe_sha256"].items():
+            require(sha256_file(root / "recorded-recipe" / name) == checksum,
+                    f"Archived measured recipe changed: {rel_report}/{name}")
+        inputs = json.loads((root / "input-checksums.json").read_text())
+        require(inputs["native_base_sha256"] == reproduce.HASHES["input/sift-first-10m.u8bin"] and
+                inputs["native_queries_sha256"] == reproduce.HASHES["input/query.10K.u8bin"] and
+                inputs["phase_truth_sha256"] == reproduce.HASHES["tikv/" + reproduce.TRUTH],
+                f"Wrong input identities in {rel_report}")
+        if manifest.get("storage", "TIKVIO") == "TIKVIO":
+            publish_report.verify_presplit(root, manifest)
         print(f"VERIFIED published report: {rel_report}", flush=True)
 
     sift1m_sha = REPO_ROOT / "evaluation/2026-10-28-sift1m/artifacts.sha256"

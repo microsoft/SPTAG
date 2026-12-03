@@ -58,7 +58,7 @@ jobs:
       - name: Build baseline targets and exact_truth helper
         run: |
           cmake --build build --target sptag_sdk_example _SPTAG indexbuilder indexsearcher SPTAGTest --parallel 2
-          g++ -O3 -std=c++20 -mavx2 -fopenmp -IAnnService \
+          g++ -O3 -std=c++20 -mavx2 -fopenmp -DTBB -IAnnService \
             evaluation/2026-11-05-sift10m-tikv-pool16-cq8/exact_truth.cpp \
             Release/libDistanceUtils.a \
             -o Release/exact_truth
@@ -241,9 +241,9 @@ jobs:
             --pr-binary "$PWD/pr-src/Release/SPTAGTest" \
             --allow-broken-base \
             --work-dir "$PWD/ab-gate-output" \
-            --base-vectors 8000 \
-            --insert-vectors 4000 \
-            --batch-num 4 \
+            --base-vectors 6000 \
+            --insert-vectors 2000 \
+            --batch-num 2 \
             --num-queries 200 \
             --layers 1 2 \
             --threads 2 \

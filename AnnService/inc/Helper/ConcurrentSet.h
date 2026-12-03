@@ -200,7 +200,7 @@ namespace SPTAG
                 ConcurrentPriorityQueue() {}
                 ~ConcurrentPriorityQueue() {}
 
-            size_type size() const {
+            size_t size() const {
                 std::lock_guard<std::mutex> lock(m_lock);
                 return m_queue.size();
             }
