@@ -380,7 +380,8 @@ impl<T: VectorElement> SpannIndex<T> {
             .with_normalized(normalized);
 
         let mut reader = create_vector_reader(reader_opts)?;
-        if !opts.vector_path.is_empty() {
+        let need_base_vectors = opts.select_head || opts.build_ssd_index;
+        if need_base_vectors && !opts.vector_path.is_empty() {
             let load_ok = match reader.load_file(&opts.vector_path) {
                 Ok(()) => reader.get_all_vectors(),
                 Err(e) => Err(e),
@@ -598,7 +599,9 @@ impl<T: VectorElement> SpannIndex<T> {
 
         // Remove last layer's temporary head vector file matching `SPANNIndex.cpp` line 1640,
         // and write `indexloader.ini` so `index_directory` is immediately loadable.
-        if !is_mem_dir {
+        let any_build =
+            init_opts.select_head || init_opts.build_head || init_opts.build_ssd_index;
+        if !is_mem_dir && any_build {
             let final_opts = self.state.options.read().clone();
             let last_hv = Path::new(&final_opts.index_directory).join(&final_opts.head_vector_file);
             if last_hv.exists() {
@@ -680,19 +683,28 @@ impl<T: VectorElement> SpannIndex<T> {
             *self.state.options.write() = opts.clone();
         }
 
-        // Resolve head vectors (from memory if just selected, else from `head_vector_file`)
+        // Resolve head vectors (from memory if just selected, else from `head_vector_file` when needed)
         let head_vs = match in_mem_head_vs {
             Some(vs) => vs,
             None => {
-                if is_mem_dir {
-                    return Err(ErrorCode::FailedOpenFile);
-                }
-                let (vt, _) = if let Some(ref q) = quantizer {
+                let (vt, dim) = if let Some(ref q) = quantizer {
                     (VectorValueType::UInt8, q.num_subvectors())
                 } else {
                     (T::VALUE_TYPE, opts.dim)
                 };
-                BasicVectorSet::load(&Path::new(&opts.index_directory).join(&opts.head_vector_file), vt)?
+                if is_mem_dir {
+                    if opts.build_head {
+                        return Err(ErrorCode::FailedOpenFile);
+                    }
+                    BasicVectorSet::new(vt, dim)
+                } else {
+                    let hv_path = Path::new(&opts.index_directory).join(&opts.head_vector_file);
+                    if opts.build_head || hv_path.exists() {
+                        BasicVectorSet::load(&hv_path, vt)?
+                    } else {
+                        BasicVectorSet::new(vt, dim)
+                    }
+                }
             }
         };
 
