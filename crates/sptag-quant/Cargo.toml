@@ -1,0 +1,20 @@
+[package]
+name = "sptag-quant"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sptag-common.workspace = true
+sptag-simd.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+bytemuck.workspace = true
+byteorder.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+approx.workspace = true

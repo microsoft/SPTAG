@@ -1,0 +1,19 @@
+[package]
+name = "sptag-kv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sptag-common.workspace = true
+parking_lot.workspace = true
+dashmap.workspace = true
+crossbeam-queue.workspace = true
+byteorder.workspace = true
+bytemuck.workspace = true
+crc32fast.workspace = true
+zstd.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

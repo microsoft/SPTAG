@@ -1,0 +1,14 @@
+[package]
+name = "sptag-simd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sptag-common.workspace = true
+bytemuck.workspace = true
+
+[dev-dependencies]
+approx.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true

@@ -1,0 +1,653 @@
+use parking_lot::Mutex;
+use sptag_common::{BasicResult, IQuantizer, QueryResult, SizeType, VectorElement, MAX_DIST};
+use std::sync::Arc;
+
+/// Exact counterpart to `SPTAG::NodeDistPair`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NodeDistPair {
+    pub node: SizeType,
+    pub distance: f32,
+}
+
+impl Default for NodeDistPair {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            node: -1,
+            distance: MAX_DIST,
+        }
+    }
+}
+
+impl NodeDistPair {
+    #[inline]
+    pub const fn new(node: SizeType, distance: f32) -> Self {
+        Self { node, distance }
+    }
+}
+
+impl PartialOrd for NodeDistPair {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        self.distance.partial_cmp(&other.distance)
+    }
+}
+
+/// 1-based bounded min-heap matching `SPTAG::COMMON::Heap<T>`.
+/// Preserves exact C++ `Top()` sentinel behavior (`heap[0] == T::default()` when empty)
+/// and leaf-level eviction when `count == length`.
+#[derive(Debug, Clone)]
+pub struct Heap<T: Default + Copy + PartialOrd> {
+    heap: Vec<T>,
+    length: usize,
+    count: usize,
+    lastlevel: usize,
+}
+
+impl<T: Default + Copy + PartialOrd> Default for Heap<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Default + Copy + PartialOrd> Heap<T> {
+    pub fn new() -> Self {
+        Self {
+            heap: vec![T::default()],
+            length: 0,
+            count: 0,
+            lastlevel: 0,
+        }
+    }
+
+    pub fn with_capacity(size: usize) -> Self {
+        let mut h = Self::new();
+        h.resize(size);
+        h
+    }
+
+    pub fn resize(&mut self, size: usize) {
+        let sz = size.max(1);
+        self.length = sz;
+        self.heap.clear();
+        self.heap.resize(sz + 1, T::default());
+        self.count = 0;
+        self.lastlevel = 1usize << ((sz as f32).log2().floor() as usize);
+    }
+
+    #[inline]
+    pub fn size(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    pub fn empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline]
+    pub fn clear(&mut self, size: usize) {
+        if size > self.length || self.length == 0 {
+            self.resize(size.max(1));
+        } else {
+            self.heap[0] = T::default();
+            self.count = 0;
+        }
+    }
+
+    #[inline]
+    pub fn top(&self) -> &T {
+        if self.count == 0 {
+            &self.heap[0]
+        } else {
+            &self.heap[1]
+        }
+    }
+
+    #[inline]
+    pub fn top_mut(&mut self) -> &mut T {
+        if self.count == 0 {
+            &mut self.heap[0]
+        } else {
+            &mut self.heap[1]
+        }
+    }
+
+    pub fn insert(&mut self, value: T) {
+        if self.length == 0 {
+            self.resize(16);
+        }
+        let mut loc: usize;
+        if self.count == self.length {
+            let mut maxi = self.lastlevel;
+            for i in (self.lastlevel + 1)..=self.length {
+                if self.heap[maxi] < self.heap[i] {
+                    maxi = i;
+                }
+            }
+            if value > self.heap[maxi] {
+                return;
+            }
+            loc = maxi;
+        } else {
+            self.count += 1;
+            loc = self.count;
+        }
+
+        let mut par = loc >> 1;
+        while par > 0 && value < self.heap[par] {
+            self.heap[loc] = self.heap[par];
+            loc = par;
+            par >>= 1;
+        }
+        self.heap[loc] = value;
+    }
+
+    pub fn pop(&mut self) -> Option<T> {
+        if self.count == 0 {
+            return None;
+        }
+        let out = self.heap[1];
+        self.heap.swap(1, self.count);
+        self.count -= 1;
+        self.heapify();
+        Some(out)
+    }
+
+    fn heapify(&mut self) {
+        let mut parent = 1usize;
+        let mut next = 2usize;
+        while next < self.count {
+            if self.heap[next] > self.heap[next + 1] {
+                next += 1;
+            }
+            if self.heap[next] < self.heap[parent] {
+                self.heap.swap(parent, next);
+                parent = next;
+                next <<= 1;
+            } else {
+                break;
+            }
+        }
+        if next == self.count && self.heap[next] < self.heap[parent] {
+            self.heap.swap(parent, next);
+        }
+    }
+}
+
+/// Bounded max-heap of top distances matching `SPTAG::COMMON::DistPriorityQueue`.
+#[derive(Debug, Clone)]
+pub struct DistPriorityQueue {
+    size: usize,
+    data: Vec<f32>,
+    length: usize,
+    count: usize,
+}
+
+impl Default for DistPriorityQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DistPriorityQueue {
+    pub fn new() -> Self {
+        Self {
+            size: 0,
+            data: vec![MAX_DIST, MAX_DIST],
+            length: 1,
+            count: 0,
+        }
+    }
+
+    pub fn resize(&mut self, size: usize) {
+        let sz = size.max(1);
+        self.size = sz;
+        self.data.clear();
+        self.data.resize(sz + 1, MAX_DIST);
+        self.data[1] = MAX_DIST;
+        self.length = 1;
+        self.count = sz;
+    }
+
+    pub fn clear(&mut self, count: usize) {
+        let cnt = count.max(1);
+        if cnt > self.size {
+            self.size = cnt;
+            self.data.resize(cnt + 1, MAX_DIST);
+        }
+        self.data[1] = MAX_DIST;
+        self.length = 1;
+        self.count = cnt;
+    }
+
+    pub fn insert(&mut self, dist: f32) -> bool {
+        if dist > self.data[1] {
+            return false;
+        }
+        if self.length == self.count {
+            self.data[1] = dist;
+            let mut parent = 1usize;
+            let mut next = 2usize;
+            while next < self.length {
+                if self.data[next] < self.data[next + 1] {
+                    next += 1;
+                }
+                if self.data[next] > self.data[parent] {
+                    self.data.swap(parent, next);
+                    parent = next;
+                    next <<= 1;
+                } else {
+                    break;
+                }
+            }
+            if next == self.length && self.data[next] > self.data[parent] {
+                self.data.swap(parent, next);
+            }
+        } else {
+            self.length += 1;
+            let mut next = self.length;
+            let mut parent = next >> 1;
+            while parent > 0 && dist > self.data[parent] {
+                self.data[next] = self.data[parent];
+                next = parent;
+                parent >>= 1;
+            }
+            self.data[next] = dist;
+        }
+        true
+    }
+
+    #[inline]
+    pub fn worst(&self) -> f32 {
+        self.data[1]
+    }
+}
+
+/// 2-block open-addressing candidate deduplication hash table matching `SPTAG::COMMON::OptHashPosVector`.
+#[derive(Debug, Clone)]
+pub struct OptHashPosVector {
+    second_hash: bool,
+    exp: i32,
+    pool_size: u64,
+    hash_table: Vec<SizeType>,
+}
+
+impl Default for OptHashPosVector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OptHashPosVector {
+    const MAX_LOOP: usize = 8;
+
+    pub fn new() -> Self {
+        let mut s = Self {
+            second_hash: false,
+            exp: 2,
+            pool_size: 8191,
+            hash_table: Vec::new(),
+        };
+        s.init(2048, 2);
+        s
+    }
+
+    #[inline]
+    pub fn hash_func(idx: u64, pool_size: u64) -> u64 {
+        (idx.wrapping_mul(99991)
+            .wrapping_add(idx.rotate_left(2))
+            .wrapping_add(101))
+            & pool_size
+    }
+
+    #[inline]
+    fn hash_func2(idx: u64, pool_size: u64, loop_idx: usize) -> u64 {
+        (idx.wrapping_add(loop_idx as u64)) & pool_size
+    }
+
+    pub fn init(&mut self, mut size: SizeType, exp: i32) {
+        let mut ex = 0u32;
+        while size != 0 {
+            ex += 1;
+            size >>= 1;
+        }
+        let shift = (ex as i32 + exp).max(3) as u32;
+        self.second_hash = true;
+        self.exp = exp;
+        self.pool_size = (1u64 << shift) - 1;
+        let total = ((self.pool_size + 1) as usize) * 2;
+        self.hash_table.clear();
+        self.hash_table.resize(total, 0);
+        self.clear();
+    }
+
+    pub fn clear(&mut self) {
+        let block_len = (self.pool_size + 1) as usize;
+        if !self.second_hash {
+            self.hash_table[..block_len].fill(0);
+        } else {
+            self.second_hash = false;
+            self.hash_table.fill(0);
+        }
+    }
+
+    #[inline]
+    pub fn hash_table_exponent(&self) -> i32 {
+        self.exp
+    }
+
+    #[inline]
+    pub fn pool_size(&self) -> u64 {
+        self.pool_size
+    }
+
+    #[inline]
+    pub fn uses_second_block(&self) -> bool {
+        self.second_hash
+    }
+
+    #[inline]
+    pub fn bucket(&self, id: SizeType) -> u64 {
+        Self::hash_func((id + 1) as u64, self.pool_size)
+    }
+
+    #[inline]
+    pub fn max_check(&self) -> i32 {
+        let bits = ((self.pool_size + 1) as f64).log2() as i32 - self.exp;
+        1i32 << bits.max(0)
+    }
+
+    /// Returns `true` if `idx` was ALREADY present, or `false` if newly inserted.
+    #[inline]
+    pub fn check_and_set(&mut self, idx: SizeType) -> bool {
+        self.check_and_set_inner(true, idx + 1) == 0
+    }
+
+    fn double_size(&mut self) {
+        let new_pool_size = ((self.pool_size + 1) << 1) - 1;
+        let old_table = std::mem::replace(
+            &mut self.hash_table,
+            vec![0; ((new_pool_size + 1) as usize) * 2],
+        );
+        self.second_hash = false;
+        self.exp += 1;
+        self.pool_size = new_pool_size;
+        for val in old_table {
+            if val != 0 {
+                self.check_and_set_inner(true, val);
+            }
+        }
+    }
+
+    fn check_and_set_inner(&mut self, is_first_table: bool, idx: SizeType) -> i32 {
+        let offset = if is_first_table {
+            0usize
+        } else {
+            (self.pool_size + 1) as usize
+        };
+        let mut index = Self::hash_func(idx as u64, self.pool_size);
+        for loop_idx in 0..Self::MAX_LOOP {
+            let slot = offset + (index as usize);
+            let entry = self.hash_table[slot];
+            if entry == 0 {
+                self.hash_table[slot] = idx;
+                return 1;
+            }
+            if entry == idx {
+                return 0;
+            }
+            index = Self::hash_func2(index, self.pool_size, loop_idx);
+        }
+
+        if is_first_table {
+            self.second_hash = true;
+            return self.check_and_set_inner(false, idx);
+        }
+
+        self.double_size();
+        self.check_and_set_inner(true, idx)
+    }
+}
+
+pub type FilterFn = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
+
+/// Per-query search state matching `SPTAG::COMMON::WorkSpace`.
+pub struct WorkSpace {
+    pub node_check_status: OptHashPosVector,
+    pub num_of_continuous_no_better_propagation: i32,
+    pub continuous_limit: i32,
+    pub number_of_tree_checked_leaves: i32,
+    pub number_of_checked_leaves: i32,
+    pub max_check: i32,
+    pub relaxed_mono: bool,
+    pub ng_queue: Heap<NodeDistPair>,
+    pub spt_queue: Heap<NodeDistPair>,
+    pub curr_bspt_queue: Heap<NodeDistPair>,
+    pub next_bspt_queue: Heap<NodeDistPair>,
+    pub results: DistPriorityQueue,
+    pub filter_func: Option<FilterFn>,
+}
+
+impl Default for WorkSpace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorkSpace {
+    pub fn new() -> Self {
+        let mut ws = Self {
+            node_check_status: OptHashPosVector::new(),
+            num_of_continuous_no_better_propagation: 0,
+            continuous_limit: 128,
+            number_of_tree_checked_leaves: 0,
+            number_of_checked_leaves: 0,
+            max_check: 8192,
+            relaxed_mono: false,
+            ng_queue: Heap::new(),
+            spt_queue: Heap::new(),
+            curr_bspt_queue: Heap::new(),
+            next_bspt_queue: Heap::new(),
+            results: DistPriorityQueue::new(),
+            filter_func: None,
+        };
+        ws.initialize(8192, 2);
+        ws
+    }
+
+    pub fn initialize(&mut self, max_check: i32, hash_exp: i32) {
+        let mc = max_check.max(16) as usize;
+        self.node_check_status.init(max_check.max(16) as SizeType, hash_exp);
+        self.spt_queue.resize(mc * 10);
+        self.ng_queue.resize(mc * 30);
+        self.results.resize((mc / 16).max(1));
+        self.num_of_continuous_no_better_propagation = 0;
+        self.number_of_tree_checked_leaves = 0;
+        self.number_of_checked_leaves = 0;
+        self.max_check = max_check;
+        self.relaxed_mono = false;
+    }
+
+    pub fn reset(&mut self, max_check: i32, result_num: usize) {
+        let mc = max_check.max(1) as usize;
+        self.node_check_status.clear();
+        self.spt_queue.clear(mc * 10);
+        self.ng_queue.clear(mc * 30);
+        self.results.clear((mc / 16).max(result_num).max(1));
+        self.num_of_continuous_no_better_propagation = 0;
+        self.number_of_tree_checked_leaves = 0;
+        self.number_of_checked_leaves = 0;
+        self.max_check = max_check;
+        self.relaxed_mono = false;
+        self.filter_func = None;
+    }
+
+    pub fn reset_result(&mut self, max_check: i32, result_num: usize) {
+        let mc = max_check.max(0) as usize;
+        self.results.clear((mc / 16).max(result_num).max(1));
+        self.num_of_continuous_no_better_propagation = 0;
+        self.number_of_tree_checked_leaves = 0;
+        self.number_of_checked_leaves = 0;
+    }
+
+    #[inline]
+    pub fn check_and_set(&mut self, idx: SizeType) -> bool {
+        self.node_check_status.check_and_set(idx)
+    }
+
+    #[inline]
+    pub fn hash_table_exponent(&self) -> i32 {
+        self.node_check_status.hash_table_exponent()
+    }
+}
+
+/// Thread-safe reusable workspace pool matching `SPTAG::COMMON::SharedPoolWorkSpaceFactory`.
+#[derive(Default)]
+pub struct WorkSpacePool {
+    pool: Mutex<Vec<Box<WorkSpace>>>,
+}
+
+impl WorkSpacePool {
+    pub fn new() -> Self {
+        Self {
+            pool: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn rent(
+        &self,
+        init_max_check: i32,
+        hash_exp: i32,
+        effective_max_check: i32,
+        batch: usize,
+        filter: Option<FilterFn>,
+    ) -> Box<WorkSpace> {
+        let mut ws = self.pool.lock().pop().unwrap_or_else(|| {
+            let mut w = Box::new(WorkSpace::new());
+            w.initialize(init_max_check, hash_exp);
+            w
+        });
+        ws.reset(effective_max_check, batch);
+        ws.filter_func = filter;
+        ws
+    }
+
+    pub fn release(&self, mut ws: Box<WorkSpace>) {
+        ws.filter_func = None;
+        self.pool.lock().push(ws);
+    }
+
+    pub fn peek_hash_exp(&self) -> Option<i32> {
+        self.pool.lock().last().map(|w| w.hash_table_exponent())
+    }
+}
+
+#[inline]
+pub fn basic_result_less(lhs: &BasicResult, rhs: &BasicResult) -> bool {
+    lhs.dist < rhs.dist || (lhs.dist == rhs.dist && lhs.vid < rhs.vid)
+}
+
+#[inline]
+pub fn query_worst_dist(query: &QueryResult) -> f32 {
+    query.results.first().map(|r| r.dist).unwrap_or(MAX_DIST)
+}
+
+#[inline]
+pub fn query_add_point(query: &mut QueryResult, index: SizeType, dist: f32) -> bool {
+    let n = query.result_num.min(query.results.len());
+    if n == 0 {
+        return false;
+    }
+    if dist < query.results[0].dist
+        || (dist == query.results[0].dist && index < query.results[0].vid)
+    {
+        query.results[0].vid = index;
+        query.results[0].dist = dist;
+        query_heapify(&mut query.results, n);
+        return true;
+    }
+    false
+}
+
+#[inline]
+pub fn query_sort_result(query: &mut QueryResult) {
+    let n = query.result_num.min(query.results.len());
+    for i in (0..n).rev() {
+        query.results.swap(0, i);
+        query_heapify(&mut query.results, i);
+    }
+}
+
+fn query_heapify(results: &mut [BasicResult], count: usize) {
+    if count <= 1 {
+        return;
+    }
+    let mut parent = 0usize;
+    let mut next = 1usize;
+    let maxidx = count - 1;
+    while next < maxidx {
+        if basic_result_less(&results[next], &results[next + 1]) {
+            next += 1;
+        }
+        if basic_result_less(&results[parent], &results[next]) {
+            results.swap(next, parent);
+            parent = next;
+            next = (parent << 1) + 1;
+        } else {
+            break;
+        }
+    }
+    if next == maxidx && basic_result_less(&results[parent], &results[next]) {
+        results.swap(parent, next);
+    }
+}
+
+pub fn prepare_query_quantized_target(query: &mut QueryResult, quantizer: &Arc<dyn IQuantizer>) {
+    let qsize = quantizer.quantize_size();
+    let need_quantize = match &query.quantized_target {
+        Some(buf) => buf.len() != qsize,
+        None => true,
+    };
+    if need_quantize {
+        let mut buf = vec![0u8; qsize];
+        quantizer.quantize_vector(&query.target, &mut buf, quantizer.get_enable_adc());
+        query.quantized_target = Some(buf);
+    }
+}
+
+/// Exact counterpart to C++ `COMMON::Utils::Normalize<T>` in `CommonUtils.h`:
+/// Uses C-cast truncation toward zero for integer element types so `||arr||_2 <= base`
+/// holds strictly and `base * base - dot(x, y)` is never negative.
+pub fn normalize_slice_exact<T: VectorElement>(arr: &mut [T], base: i32) {
+    let col = arr.len();
+    if col == 0 {
+        return;
+    }
+    let mut vec_len_sq = 0.0_f64;
+    for v in arr.iter() {
+        let fv = v.to_f32() as f64;
+        vec_len_sq += fv * fv;
+    }
+    let vec_len = vec_len_sq.sqrt();
+    let base_f = base as f64;
+    let is_float = T::VALUE_TYPE == sptag_common::VectorValueType::Float;
+    if vec_len < 1e-6 {
+        let raw = (1.0 / (col as f64).sqrt()) * base_f;
+        let val = if is_float {
+            T::from_f32(raw as f32)
+        } else {
+            T::from_f32(raw.trunc() as f32)
+        };
+        arr.fill(val);
+    } else {
+        for v in arr.iter_mut() {
+            let scaled = (v.to_f32() as f64) / vec_len * base_f;
+            *v = if is_float {
+                T::from_f32(scaled as f32)
+            } else {
+                T::from_f32(scaled.trunc() as f32)
+            };
+        }
+    }
+}
