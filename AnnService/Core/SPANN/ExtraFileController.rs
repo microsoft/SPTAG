@@ -28,10 +28,12 @@ fn read_size_type(reader: &mut dyn Read) -> std::io::Result<SizeType> {
     Ok(SizeType::from_le_bytes(buf))
 }
 
-fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileExt;
+        let mut buf = buf;
+        let mut offset = offset;
         while !buf.is_empty() {
             let n = file.seek_read(buf, offset)?;
             if n == 0 {
@@ -52,10 +54,12 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::R
     }
 }
 
-fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+fn write_all_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileExt;
+        let mut buf = buf;
+        let mut offset = offset;
         while !buf.is_empty() {
             let n = file.seek_write(buf, offset)?;
             if n == 0 {
