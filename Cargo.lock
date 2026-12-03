@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -389,6 +395,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
 
 [[package]]
+name = "flate2"
+version = "1.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
+dependencies = [
+ "crc32fast",
+ "miniz_oxide",
+ "zlib-rs",
+]
+
+[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -764,6 +781,16 @@ name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
+
+[[package]]
+name = "miniz_oxide"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
+dependencies = [
+ "adler2",
+ "simd-adler32",
+]
 
 [[package]]
 name = "mio"
@@ -1190,6 +1217,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "simd-adler32"
+version = "0.3.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1222,176 +1255,37 @@ dependencies = [
 ]
 
 [[package]]
-name = "sptag-cli"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "clap",
- "parking_lot",
- "rand",
- "rand_chacha",
- "serde",
- "serde_json",
- "sptag-common",
- "sptag-index",
- "sptag-kv",
- "sptag-quant",
- "sptag-simd",
- "sptag-spann",
- "sptag-tikv",
- "tokio",
- "tokio-stream",
- "tonic",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "sptag-common"
+name = "sptag"
 version = "0.1.0"
 dependencies = [
  "approx",
  "base64",
  "bytemuck",
  "byteorder",
+ "clap",
  "crc32fast",
  "crossbeam-channel",
  "crossbeam-queue",
  "dashmap",
- "parking_lot",
- "rand",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "sptag-index"
-version = "0.1.0"
-dependencies = [
- "approx",
- "bytemuck",
- "byteorder",
- "crossbeam-queue",
- "dashmap",
- "parking_lot",
- "rand",
- "rand_chacha",
- "rayon",
- "sptag-common",
- "sptag-quant",
- "sptag-simd",
- "tempfile",
- "tracing",
-]
-
-[[package]]
-name = "sptag-kv"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "byteorder",
- "crc32fast",
- "crossbeam-queue",
- "dashmap",
- "parking_lot",
- "sptag-common",
- "tempfile",
- "tracing",
- "zstd",
-]
-
-[[package]]
-name = "sptag-quant"
-version = "0.1.0"
-dependencies = [
- "approx",
- "bytemuck",
- "byteorder",
- "parking_lot",
- "rand",
- "rand_chacha",
- "rayon",
- "sptag-common",
- "sptag-simd",
- "tempfile",
- "tracing",
-]
-
-[[package]]
-name = "sptag-server"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "byteorder",
- "dashmap",
- "parking_lot",
- "serde",
- "serde_json",
- "sptag-common",
- "sptag-index",
- "sptag-simd",
- "sptag-spann",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "sptag-simd"
-version = "0.1.0"
-dependencies = [
- "approx",
- "bytemuck",
- "rand",
- "rand_chacha",
- "sptag-common",
-]
-
-[[package]]
-name = "sptag-spann"
-version = "0.1.0"
-dependencies = [
- "approx",
- "bytemuck",
- "byteorder",
- "crc32fast",
- "crossbeam-channel",
- "crossbeam-queue",
- "dashmap",
- "parking_lot",
- "rand",
- "rand_chacha",
- "rayon",
- "sptag-common",
- "sptag-index",
- "sptag-kv",
- "sptag-quant",
- "sptag-simd",
- "sptag-tikv",
- "tempfile",
- "tokio",
- "tokio-stream",
- "tonic",
- "tracing",
-]
-
-[[package]]
-name = "sptag-tikv"
-version = "0.1.0"
-dependencies = [
- "byteorder",
- "dashmap",
+ "flate2",
  "parking_lot",
  "prost",
+ "prost-types",
  "protox",
- "sptag-common",
+ "rand",
+ "rand_chacha",
+ "rayon",
+ "serde",
+ "serde_json",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
  "tonic",
  "tonic-build",
  "tracing",
+ "tracing-subscriber",
+ "zstd",
 ]
 
 [[package]]
@@ -1844,6 +1738,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
 
 [[package]]
 name = "zmij"

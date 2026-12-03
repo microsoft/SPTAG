@@ -1,33 +1,112 @@
-[workspace]
-resolver = "2"
-members = [
-    "crates/sptag-common",
-    "crates/sptag-simd",
-    "crates/sptag-quant",
-    "crates/sptag-kv",
-    "crates/sptag-tikv",
-    "crates/sptag-index",
-    "crates/sptag-spann",
-    "crates/sptag-cli",
-    "crates/sptag-server",
-]
-
-[workspace.package]
+[package]
+name = "sptag"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/microsoft/SPTAG"
+build = "AnnService/build.rs"
 
-[workspace.dependencies]
-sptag-common = { path = "crates/sptag-common" }
-sptag-simd = { path = "crates/sptag-simd" }
-sptag-quant = { path = "crates/sptag-quant" }
-sptag-kv = { path = "crates/sptag-kv" }
-sptag-tikv = { path = "crates/sptag-tikv" }
-sptag-index = { path = "crates/sptag-index" }
-sptag-spann = { path = "crates/sptag-spann" }
-sptag-server = { path = "crates/sptag-server" }
+[features]
+default = []
+large-vid = []
 
+[lib]
+name = "sptag"
+path = "AnnService/lib.rs"
+
+[[bin]]
+name = "server"
+path = "AnnService/Server/main.rs"
+
+[[bin]]
+name = "client"
+path = "AnnService/Client/main.rs"
+
+[[bin]]
+name = "aggregator"
+path = "AnnService/Aggregator/main.rs"
+
+[[bin]]
+name = "indexbuilder"
+path = "AnnService/IndexBuilder/main.rs"
+
+[[bin]]
+name = "indexsearcher"
+path = "AnnService/IndexSearcher/main.rs"
+
+[[bin]]
+name = "quantizer"
+path = "AnnService/Quantizer/main.rs"
+
+[[bin]]
+name = "ssdserving"
+path = "AnnService/SSDServing/main.rs"
+
+[[bin]]
+name = "spfresh"
+path = "AnnService/SPFresh/main.rs"
+
+[[bin]]
+name = "balanceddatapartition"
+path = "AnnService/BalancedDataPartition/main.rs"
+
+[[test]]
+name = "AlgoTest"
+path = "Test/src/AlgoTest.rs"
+
+[[test]]
+name = "IniReaderTest"
+path = "Test/src/IniReaderTest.rs"
+
+[[test]]
+name = "CommonHelperTest"
+path = "Test/src/CommonHelperTest.rs"
+
+[[test]]
+name = "WorkSpacePoolTest"
+path = "Test/src/WorkSpacePoolTest.rs"
+
+[[test]]
+name = "SIMDTest"
+path = "Test/src/SIMDTest.rs"
+
+[[test]]
+name = "RaBitQQuantizerTest"
+path = "Test/src/RaBitQQuantizerTest.rs"
+
+[[test]]
+name = "KVTest"
+path = "Test/src/KVTest.rs"
+
+[[test]]
+name = "TiKVTest"
+path = "Test/src/TiKVTest.rs"
+
+[[test]]
+name = "SSDServingTest"
+path = "Test/src/SSDServingTest.rs"
+
+[[test]]
+name = "SPFreshTest"
+path = "Test/src/SPFreshTest.rs"
+
+[[test]]
+name = "CLIToolsTest"
+path = "Test/src/CLIToolsTest.rs"
+
+[[test]]
+name = "DistributedServingTest"
+path = "Test/src/DistributedServingTest.rs"
+
+[[test]]
+name = "SpannDistributedE2ETest"
+path = "Test/src/SpannDistributedE2ETest.rs"
+
+[[test]]
+name = "EndToEndParityTest"
+path = "Test/src/EndToEndParityTest.rs"
+
+[dependencies]
 parking_lot = "0.12"
 dashmap = "6.1"
 rayon = "1.10"
@@ -46,13 +125,18 @@ tokio = { version = "1.42", features = ["rt-multi-thread", "sync", "time", "net"
 tonic = { version = "0.12", features = ["transport"] }
 prost = "0.13"
 prost-types = "0.13"
-tonic-build = { version = "0.12", features = ["prost"] }
-protox = "0.7"
 clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 flate2 = "1.0"
 zstd = "0.13"
+tokio-stream = { version = "0.1", features = ["net"] }
+
+[dev-dependencies]
 tempfile = "3.14"
 approx = "0.5"
-tokio-stream = { version = "0.1", features = ["net"] }
+
+[build-dependencies]
+tonic-build = { version = "0.12", features = ["prost"] }
+protox = "0.7"
+

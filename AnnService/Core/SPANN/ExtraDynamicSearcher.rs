@@ -1,0 +1,3328 @@
+//! SPFresh dynamic posting searcher (`ExtraDynamicSearcher<T>`): Split, Merge, Append, Reassign, GC, WAL, TiKV.
+//! Owned by Wave 2 `w2-spann-dynamic`.
+
+use crate::Core::SPANN::options::Options;
+use crate::Core::SPANN::extra_static_searcher::ExtraStaticSearcher;
+use crate::Core::SPANN::stats::{IndexStats, SearchStats};
+use crate::Core::SPANN::iextra_searcher::{IExtraSearcher, SpannParentOps};
+use crate::Core::SPANN::extra_workspace::ExtraWorkSpace;
+use dashmap::DashMap;
+use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
+use rand::seq::SliceRandom;
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
+use crate::Core::{
+    AbortOperation, BasicResult, BasicVectorSet, Dataset, ErrorCode, FineGrainedRWLock,
+    IVersionMap, JobThreadPool, KeyValueIO, PostingSizeRecord, QueryResult, SizeType, SptagResult,
+    Storage, VectorElement, VectorIndex, VectorSetReader, VectorValueType, VersionReadPolicy,
+    EPSILON, MAX_DIST, MAX_SIZE, PAGE_SIZE, VERSION_DELETED,
+};
+use crate::Core::Graph::{
+    approximate_rng, kmeans_clustering, prepare_query_quantized_target, query_add_point,
+    query_sort_result, sort_selections, Edge, KmeansArgs,
+};
+use crate::Core::SPANN::{FileIO, FileIOOptions, LocalVersionMap, MemoryKV, PersistentBuffer};
+use crate::Core::SPANN::TikvVersionMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::marker::PhantomData;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const MAX_IO_TIMEOUT: Duration = Duration::from_secs(60);
+const VID_BYTES: usize = std::mem::size_of::<SizeType>();
+const META_BYTES: usize = VID_BYTES + 1;
+
+#[inline]
+fn serialize_entry(dst: &mut [u8], vid: SizeType, version: u8, vec_bytes: &[u8]) {
+    dst[..VID_BYTES].copy_from_slice(&vid.to_le_bytes());
+    dst[VID_BYTES] = version;
+    let n = vec_bytes.len().min(dst.len().saturating_sub(META_BYTES));
+    dst[META_BYTES..META_BYTES + n].copy_from_slice(&vec_bytes[..n]);
+}
+
+#[inline]
+fn parse_entry(entry: &[u8], vec_data_size: usize) -> (SizeType, u8, &[u8]) {
+    let mut id_buf = [0u8; VID_BYTES];
+    id_buf.copy_from_slice(&entry[..VID_BYTES]);
+    let vid = SizeType::from_le_bytes(id_buf);
+    let ver = entry[VID_BYTES];
+    let vec_slice = &entry[META_BYTES..META_BYTES + vec_data_size];
+    (vid, ver, vec_slice)
+}
+
+#[inline]
+fn posting_contains_head(posting: &[u8], head_id: SizeType, vec_info_size: usize) -> bool {
+    if vec_info_size == 0 {
+        return false;
+    }
+    for chunk in posting.chunks_exact(vec_info_size) {
+        let mut id_buf = [0u8; VID_BYTES];
+        id_buf.copy_from_slice(&chunk[..VID_BYTES]);
+        if SizeType::from_le_bytes(id_buf) == head_id {
+            return true;
+        }
+    }
+    false
+}
+
+struct DynamicSearcherInner<T: VectorElement> {
+    layer: usize,
+    parent: Arc<dyn SpannParentOps>,
+    db: Arc<dyn KeyValueIO>,
+    version_map: Arc<dyn IVersionMap>,
+    is_distributed_vm: bool,
+    posting_sizes: PostingSizeRecord,
+    head_vectors: DashMap<SizeType, Vec<u8>>,
+    rw_locks: FineGrainedRWLock,
+    stats: IndexStats,
+    wal: RwLock<Option<Arc<PersistentBuffer>>>,
+
+    split_list: DashMap<SizeType, i32>,
+    split_jobs_in_flight: AtomicUsize,
+    total_split_submitted: AtomicUsize,
+    total_split_completed: AtomicUsize,
+    total_split_time_us: AtomicU64,
+    max_split_time_us: AtomicU64,
+
+    merge_list: DashMap<SizeType, bool>,
+    merge_jobs_in_flight: AtomicUsize,
+    total_merge_submitted: AtomicUsize,
+    total_merge_completed: AtomicUsize,
+
+    append_jobs_in_flight: AtomicUsize,
+    total_append_submitted: AtomicUsize,
+    total_append_completed: AtomicUsize,
+    total_append_count: AtomicUsize,
+
+    reassign_jobs_in_flight: AtomicUsize,
+    total_reassign_submitted: AtomicUsize,
+    total_reassign_completed: AtomicUsize,
+
+    pool_initialized: Mutex<bool>,
+    split_pool: JobThreadPool,
+    reassign_pool: JobThreadPool,
+    use_separate_reassign_pool: AtomicBool,
+
+    vector_data_size: AtomicUsize,
+    vector_info_size: AtomicUsize,
+    posting_size_limit: AtomicUsize,
+    buffer_size_limit: AtomicUsize,
+    merge_threshold: AtomicI32,
+    hard_latency_limit_us: AtomicU64,
+    async_status: AtomicU8,
+
+    /// Callback invoked on WAL replay to advance parent `IdMetaAllocator` if needed.
+    max_replayed_vid: AtomicI32,
+    _marker: PhantomData<T>,
+}
+
+/// Rust port of `SPTAG::SPANN::ExtraDynamicSearcher<ValueType>`.
+pub struct ExtraDynamicSearcher<T: VectorElement> {
+    inner: Arc<DynamicSearcherInner<T>>,
+}
+
+impl<T: VectorElement> Drop for ExtraDynamicSearcher<T> {
+    fn drop(&mut self) {
+        self.inner.shutdown_workers();
+    }
+}
+
+impl<T: VectorElement> ExtraDynamicSearcher<T> {
+    pub fn new(
+        opts: &mut Options,
+        layer: usize,
+        parent: Arc<dyn SpannParentOps>,
+        db: Option<Arc<dyn KeyValueIO>>,
+    ) -> SptagResult<Self> {
+        let vec_data_size = {
+            let s = parent.stored_vector_bytes();
+            if s > 0 {
+                s
+            } else {
+                (opts.dim.max(1) as usize) * std::mem::size_of::<T>()
+            }
+        };
+        let vec_info_size = META_BYTES + vec_data_size;
+        let min_pages = ((opts.posting_vector_limit.max(1) as usize) * vec_info_size)
+            .div_ceil(PAGE_SIZE) as i32;
+        if opts.posting_page_limit < min_pages {
+            opts.posting_page_limit = min_pages;
+        }
+        opts.search_posting_page_limit = opts.posting_page_limit;
+
+        let posting_size_limit =
+            ((opts.posting_page_limit.max(1) as usize) * PAGE_SIZE / vec_info_size).max(2);
+        let buffer_size_limit =
+            ((opts.buffer_length.max(1) as usize) * PAGE_SIZE / vec_info_size).max(1);
+
+        let resolved_db = match db {
+            Some(d) => d,
+            None => parent.prepare_db(layer)?,
+        };
+
+        let (version_map, is_distributed_vm): (Arc<dyn IVersionMap>, bool) =
+            if opts.storage == Storage::TIKVIO && opts.distributed_version_map {
+                (
+                    Arc::new(TikvVersionMap::new(Arc::clone(&resolved_db), layer as i32)),
+                    true,
+                )
+            } else {
+                (Arc::new(LocalVersionMap::new()), false)
+            };
+
+        let latency_us = ((opts.latency_limit.max(1.0) * 1000.0) as u64).max(1000);
+
+        let inner = Arc::new(DynamicSearcherInner {
+            layer,
+            parent,
+            db: resolved_db,
+            version_map,
+            is_distributed_vm,
+            posting_sizes: PostingSizeRecord::new(),
+            head_vectors: DashMap::new(),
+            rw_locks: FineGrainedRWLock::new(),
+            stats: IndexStats::default(),
+            wal: RwLock::new(None),
+            split_list: DashMap::new(),
+            split_jobs_in_flight: AtomicUsize::new(0),
+            total_split_submitted: AtomicUsize::new(0),
+            total_split_completed: AtomicUsize::new(0),
+            total_split_time_us: AtomicU64::new(0),
+            max_split_time_us: AtomicU64::new(0),
+            merge_list: DashMap::new(),
+            merge_jobs_in_flight: AtomicUsize::new(0),
+            total_merge_submitted: AtomicUsize::new(0),
+            total_merge_completed: AtomicUsize::new(0),
+            append_jobs_in_flight: AtomicUsize::new(0),
+            total_append_submitted: AtomicUsize::new(0),
+            total_append_completed: AtomicUsize::new(0),
+            total_append_count: AtomicUsize::new(0),
+            reassign_jobs_in_flight: AtomicUsize::new(0),
+            total_reassign_submitted: AtomicUsize::new(0),
+            total_reassign_completed: AtomicUsize::new(0),
+            pool_initialized: Mutex::new(false),
+            split_pool: JobThreadPool::uninitialized(),
+            reassign_pool: JobThreadPool::uninitialized(),
+            use_separate_reassign_pool: AtomicBool::new(false),
+            vector_data_size: AtomicUsize::new(vec_data_size),
+            vector_info_size: AtomicUsize::new(vec_info_size),
+            posting_size_limit: AtomicUsize::new(posting_size_limit),
+            buffer_size_limit: AtomicUsize::new(buffer_size_limit),
+            merge_threshold: AtomicI32::new(opts.merge_threshold),
+            hard_latency_limit_us: AtomicU64::new(latency_us),
+            async_status: AtomicU8::new(0),
+            max_replayed_vid: AtomicI32::new(-1),
+            _marker: PhantomData,
+        });
+
+        if opts.update {
+            inner.ensure_workers(opts.append_thread_num, opts.reassign_thread_num);
+        }
+
+        Ok(Self { inner })
+    }
+
+    pub fn layer(&self) -> usize {
+        self.inner.layer
+    }
+
+    pub fn db(&self) -> &Arc<dyn KeyValueIO> {
+        &self.inner.db
+    }
+
+    pub fn parent(&self) -> &Arc<dyn SpannParentOps> {
+        &self.inner.parent
+    }
+
+    pub fn stats(&self) -> &IndexStats {
+        &self.inner.stats
+    }
+
+    pub fn version_map(&self) -> &Arc<dyn IVersionMap> {
+        &self.inner.version_map
+    }
+
+    pub fn posting_size_limit(&self) -> usize {
+        self.inner.posting_size_limit.load(Ordering::Acquire)
+    }
+
+    pub fn max_replayed_vid(&self) -> i32 {
+        self.inner.max_replayed_vid.load(Ordering::Acquire)
+    }
+
+    pub fn split(
+        &self,
+        ws: &mut ExtraWorkSpace,
+        head_id: SizeType,
+        require_lock: bool,
+    ) -> SptagResult<()> {
+        self.inner.split(ws, head_id, require_lock)
+    }
+
+    pub fn merge_postings(&self, ws: &mut ExtraWorkSpace, head_id: SizeType) -> SptagResult<()> {
+        self.inner.merge_postings(ws, head_id)
+    }
+
+    pub fn split_async(&self, head_id: SizeType, posting_size: i32) {
+        self.inner.split_async(head_id, posting_size);
+    }
+
+    pub fn merge_async(&self, head_id: SizeType) {
+        self.inner.merge_async(head_id);
+    }
+}
+
+impl<T: VectorElement> DynamicSearcherInner<T> {
+    #[inline]
+    fn vec_data_size(&self) -> usize {
+        self.vector_data_size.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn vec_info_size(&self) -> usize {
+        self.vector_info_size.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn posting_limit(&self) -> usize {
+        self.posting_size_limit.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn buffer_limit(&self) -> usize {
+        self.buffer_size_limit.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn io_timeout(&self) -> Duration {
+        let opts = self.parent.get_options_snapshot();
+        if opts.io_timeout > 0 {
+            Duration::from_secs(opts.io_timeout as u64)
+        } else {
+            MAX_IO_TIMEOUT
+        }
+    }
+
+    #[inline]
+    fn db_key(&self, posting_id: SizeType) -> SizeType {
+        let opts = self.parent.get_options_snapshot();
+        if !opts.share_db || self.layer == 0 {
+            return posting_id;
+        }
+        let layers_cap = opts.layers.max(1) as i64;
+        let max_id_safe = (opts.max_id.max(1) as i64).min((SizeType::MAX as i64) / layers_cap);
+        ((max_id_safe * (self.layer as i64)) + (posting_id as i64)) as SizeType
+    }
+
+    #[inline]
+    fn db_keys(&self, posting_ids: &[SizeType]) -> Vec<SizeType> {
+        posting_ids.iter().map(|&pid| self.db_key(pid)).collect()
+    }
+
+    fn refresh_limits_from_options(&self, opts: &mut Options) {
+        let vec_data_size = {
+            let s = self.parent.stored_vector_bytes();
+            if s > 0 {
+                s
+            } else {
+                (opts.dim.max(1) as usize) * std::mem::size_of::<T>()
+            }
+        };
+        let vec_info_size = META_BYTES + vec_data_size;
+        let min_pages = ((opts.posting_vector_limit.max(1) as usize) * vec_info_size)
+            .div_ceil(PAGE_SIZE) as i32;
+        if opts.posting_page_limit < min_pages {
+            opts.posting_page_limit = min_pages;
+        }
+        opts.search_posting_page_limit = opts.posting_page_limit;
+
+        let posting_limit =
+            ((opts.posting_page_limit.max(1) as usize) * PAGE_SIZE / vec_info_size).max(2);
+        let buffer_limit =
+            ((opts.buffer_length.max(1) as usize) * PAGE_SIZE / vec_info_size).max(1);
+
+        self.vector_data_size.store(vec_data_size, Ordering::Release);
+        self.vector_info_size.store(vec_info_size, Ordering::Release);
+        self.posting_size_limit
+            .store(posting_limit, Ordering::Release);
+        self.buffer_size_limit
+            .store(buffer_limit, Ordering::Release);
+        self.merge_threshold
+            .store(opts.merge_threshold, Ordering::Release);
+        let latency_us = ((opts.latency_limit.max(1.0) * 1000.0) as u64).max(1000);
+        self.hard_latency_limit_us
+            .store(latency_us, Ordering::Release);
+    }
+
+    fn ensure_workers(&self, append_threads: i32, reassign_threads: i32) {
+        let mut init_guard = self.pool_initialized.lock();
+        if *init_guard {
+            return;
+        }
+        let n_append = append_threads.max(1) as usize;
+        self.split_pool.init(n_append);
+        if reassign_threads > 0 {
+            self.reassign_pool.init(reassign_threads as usize);
+            self.use_separate_reassign_pool
+                .store(true, Ordering::Release);
+        } else {
+            self.use_separate_reassign_pool
+                .store(false, Ordering::Release);
+        }
+        *init_guard = true;
+    }
+
+    fn ensure_workers_from_parent(&self) {
+        if *self.pool_initialized.lock() {
+            return;
+        }
+        let opts = self.parent.get_options_snapshot();
+        self.ensure_workers(opts.append_thread_num, opts.reassign_thread_num);
+    }
+
+    fn shutdown_workers(&self) {
+        let mut init_guard = self.pool_initialized.lock();
+        if *init_guard {
+            self.split_pool.abort();
+            self.split_pool.shutdown();
+            if self.use_separate_reassign_pool.load(Ordering::Acquire) {
+                self.reassign_pool.abort();
+                self.reassign_pool.shutdown();
+            }
+            *init_guard = false;
+        }
+        if let Some(wal) = self.wal.write().take() {
+            let _ = wal.stop_pb();
+        }
+    }
+
+    #[inline]
+    fn should_check_version_map_in_search(&self, check_version_map: bool) -> bool {
+        let opts = self.parent.get_options_snapshot();
+        if !(opts.storage == Storage::TIKVIO
+            && opts.distributed_version_map
+            && opts.search_check_version_map_only_layer0)
+        {
+            return true;
+        }
+        check_version_map
+    }
+
+    /// Resolves stored vector bytes for head `head_vid` in `self.layer + 1`
+    /// using cached `head_vectors`, `top_index`, or posting centroid fallback.
+    fn get_head_stored_vector(&self, head_vid: SizeType) -> Option<Vec<u8>> {
+        if head_vid < 0 {
+            return None;
+        }
+        if let Some(cached) = self.head_vectors.get(&head_vid) {
+            return Some(cached.value().clone());
+        }
+        if let Some(top_vec) = self.parent.get_top_sample_bytes(head_vid, true) {
+            self.head_vectors.insert(head_vid, top_vec.clone());
+            return Some(top_vec);
+        }
+        let posting = self
+            .db
+            .get(self.db_key(head_vid), self.io_timeout())
+            .ok()??;
+        let vec_data_size = self.vec_data_size();
+        let vec_info_size = self.vec_info_size();
+        for chunk in posting.chunks_exact(vec_info_size) {
+            let (vid, _, vec_slice) = parse_entry(chunk, vec_data_size);
+            if vid == head_vid {
+                let owned = vec_slice.to_vec();
+                self.head_vectors.insert(head_vid, owned.clone());
+                return Some(owned);
+            }
+        }
+        None
+    }
+
+    fn delete_posting_ignore_missing(&self, head_id: SizeType) -> SptagResult<()> {
+        match self.db.delete(self.db_key(head_id)) {
+            Ok(()) | Err(ErrorCode::KeyNotFound) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn check_is_need_reassign(
+        &self,
+        new_heads_vec: &[Option<Vec<u8>>; 2],
+        data_vec: &[u8],
+        split_head_vec: &[u8],
+        current_head_vec: &[u8],
+        is_in_split_head: bool,
+    ) -> bool {
+        let current_head_dist = self.parent.compute_stored_distance(data_vec, current_head_vec);
+        let split_head_dist = self.parent.compute_stored_distance(data_vec, split_head_vec);
+
+        if is_in_split_head {
+            if split_head_dist >= current_head_dist {
+                return false;
+            }
+        } else {
+            let (Some(nh0), Some(nh1)) = (&new_heads_vec[0], &new_heads_vec[1]) else {
+                return false;
+            };
+            let new_head_dist_1 = self.parent.compute_stored_distance(data_vec, nh0);
+            let new_head_dist_2 = self.parent.compute_stored_distance(data_vec, nh1);
+            if split_head_dist <= new_head_dist_1 && split_head_dist <= new_head_dist_2 {
+                return false;
+            }
+            if current_head_dist <= new_head_dist_1 && current_head_dist <= new_head_dist_2 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Selects up to `opts.replica_count` RNG heads in `self.layer + 1` for `stored_query_vec`.
+    /// Returns `(is_need_reassign, selected_heads)` where `is_need_reassign` is `false` if `check_head_id`
+    /// is already among the selected RNG heads.
+    fn rng_selection(
+        &self,
+        ws: &mut ExtraWorkSpace,
+        stored_query_vec: &[u8],
+        check_head_id: SizeType,
+    ) -> SptagResult<(bool, Vec<BasicResult>)> {
+        let opts = self.parent.get_options_snapshot();
+        let cand_num = opts.internal_result_num.max(1) as usize;
+        let max_replicas = opts.replica_count.max(1) as usize;
+        let rng_factor = opts.rng_factor;
+
+        let mut qr = if let Some(q) = self.parent.quantizer() {
+            let mut rec = vec![0u8; q.reconstruct_size()];
+            q.reconstruct_vector(stored_query_vec, &mut rec);
+            let mut query = QueryResult::new(&rec, cand_num, false);
+            prepare_query_quantized_target(&mut query, &q);
+            query
+        } else {
+            QueryResult::new(stored_query_vec, cand_num, false)
+        };
+
+        self.parent
+            .search_head_index(&mut qr, self.layer + 1, Some(ws))?;
+
+        let mut selections: Vec<BasicResult> = Vec::with_capacity(max_replicas);
+        let mut selected_vecs: Vec<Vec<u8>> = Vec::with_capacity(max_replicas);
+
+        for cand in qr.results.iter().take(cand_num) {
+            if selections.len() >= max_replicas || cand.vid == -1 {
+                break;
+            }
+            let cand_vec_opt = self.get_head_stored_vector(cand.vid);
+            let mut rng_accepted = true;
+            if let Some(ref cand_vec) = cand_vec_opt {
+                for prev_vec in &selected_vecs {
+                    let nn_dist = self.parent.compute_stored_distance(cand_vec, prev_vec);
+                    if rng_factor * nn_dist <= cand.dist {
+                        rng_accepted = false;
+                        break;
+                    }
+                }
+            }
+            if !rng_accepted {
+                continue;
+            }
+            if cand.vid == check_head_id {
+                return Ok((false, selections));
+            }
+            selections.push(cand.clone());
+            if let Some(cv) = cand_vec_opt {
+                selected_vecs.push(cv);
+            }
+        }
+
+        Ok((true, selections))
+    }
+
+    fn split_async(self: &Arc<Self>, head_id: SizeType, posting_size: i32) {
+        if let Some(mut existing) = self.split_list.get_mut(&head_id) {
+            if *existing < posting_size {
+                *existing = posting_size;
+            }
+            return;
+        }
+        if self.split_list.insert(head_id, posting_size).is_some() {
+            return;
+        }
+
+        self.ensure_workers_from_parent();
+        self.split_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
+        self.total_split_submitted.fetch_add(1, Ordering::Relaxed);
+
+        let me = Arc::clone(self);
+        self.split_pool.push_job(move |abort: &dyn AbortOperation| {
+            if !abort.should_abort() {
+                let mut ws = ExtraWorkSpace::default();
+                me.parent.init_workspace(&mut ws, false);
+                let start = Instant::now();
+                if let Err(err) = me.split(&mut ws, head_id, true) {
+                    me.async_status.store(err as u8, Ordering::Relaxed);
+                }
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                me.total_split_time_us
+                    .fetch_add(elapsed_us, Ordering::Relaxed);
+                let mut prev = me.max_split_time_us.load(Ordering::Relaxed);
+                while elapsed_us > prev {
+                    match me.max_split_time_us.compare_exchange_weak(
+                        prev,
+                        elapsed_us,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => prev = actual,
+                    }
+                }
+            } else {
+                me.split_list.remove(&head_id);
+            }
+            me.total_split_completed.fetch_add(1, Ordering::Relaxed);
+            me.split_jobs_in_flight.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+
+    fn enqueue_merge_job(self: &Arc<Self>, head_id: SizeType) {
+        self.ensure_workers_from_parent();
+        self.merge_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
+        self.total_merge_submitted.fetch_add(1, Ordering::Relaxed);
+
+        let me = Arc::clone(self);
+        self.split_pool.push_job(move |abort: &dyn AbortOperation| {
+            if !abort.should_abort() {
+                let mut ws = ExtraWorkSpace::default();
+                me.parent.init_workspace(&mut ws, false);
+                if let Err(err) = me.merge_postings(&mut ws, head_id) {
+                    me.async_status.store(err as u8, Ordering::Relaxed);
+                }
+            } else {
+                me.merge_list.remove(&head_id);
+            }
+            me.total_merge_completed.fetch_add(1, Ordering::Relaxed);
+            me.merge_jobs_in_flight.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+
+    fn merge_async(self: &Arc<Self>, head_id: SizeType) {
+        if self.merge_list.contains_key(&head_id) {
+            return;
+        }
+        if self.merge_list.insert(head_id, true).is_some() {
+            return;
+        }
+        self.enqueue_merge_job(head_id);
+    }
+
+    fn append_async(self: &Arc<Self>, head_id: SizeType, posting_bytes: Vec<u8>, urgent: bool) {
+        if posting_bytes.is_empty() {
+            return;
+        }
+        self.ensure_workers_from_parent();
+        self.append_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
+        self.total_append_submitted.fetch_add(1, Ordering::Relaxed);
+
+        let me = Arc::clone(self);
+        let job = move |abort: &dyn AbortOperation| {
+            if !abort.should_abort() {
+                let mut ws = ExtraWorkSpace::default();
+                me.parent.init_workspace(&mut ws, false);
+                let vec_info_size = me.vec_info_size();
+                let append_num = posting_bytes.len() / vec_info_size;
+                if let Err(err) = me.append(&mut ws, head_id, append_num, &posting_bytes, 0, false)
+                {
+                    me.async_status.store(err as u8, Ordering::Relaxed);
+                }
+            }
+            me.total_append_completed.fetch_add(1, Ordering::Relaxed);
+            me.append_jobs_in_flight.fetch_sub(1, Ordering::SeqCst);
+        };
+
+        if urgent {
+            self.split_pool.push_job_front(job);
+        } else {
+            self.split_pool.push_job(job);
+        }
+    }
+
+    fn reassign_async(
+        self: &Arc<Self>,
+        vector_info: Vec<u8>,
+        head_prev: SizeType,
+        urgent: bool,
+    ) {
+        if vector_info.len() < self.vec_info_size() {
+            return;
+        }
+        self.ensure_workers_from_parent();
+        self.reassign_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
+        self.total_reassign_submitted
+            .fetch_add(1, Ordering::Relaxed);
+
+        let me = Arc::clone(self);
+        let job = move |abort: &dyn AbortOperation| {
+            if !abort.should_abort() {
+                let mut ws = ExtraWorkSpace::default();
+                me.parent.init_workspace(&mut ws, false);
+                let rs_start = Instant::now();
+                if let Err(err) = me.reassign(&mut ws, vector_info, head_prev) {
+                    me.async_status.store(err as u8, Ordering::Relaxed);
+                }
+                let rs_us = rs_start.elapsed().as_micros() as u64;
+                IndexStats::hist_add(&me.stats.reassign_job_latency_us, rs_us);
+                me.stats
+                    .reassign_job_latency_total_us
+                    .fetch_add(rs_us, Ordering::Relaxed);
+                me.stats
+                    .reassign_job_sample_count
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            me.total_reassign_completed.fetch_add(1, Ordering::Relaxed);
+            me.reassign_jobs_in_flight.fetch_sub(1, Ordering::SeqCst);
+        };
+
+        let target_pool = if self.use_separate_reassign_pool.load(Ordering::Acquire) {
+            &self.reassign_pool
+        } else {
+            &self.split_pool
+        };
+        if urgent {
+            target_pool.push_job_front(job);
+        } else {
+            target_pool.push_job(job);
+        }
+    }
+
+    /// Appends `append_posting` (`append_num` serialized vector entries) to posting `head_id`.
+    /// Handles head-miss reassignment, single-key TiKV `merge_with_cas`, multi-chunk `merge`,
+    /// `FileIO` `merge`, safe RMW fallback (aborting on `get` error without overwriting!), and
+    /// `ErrorCode::PostingOverFlow` split + retry.
+    fn append(
+        self: &Arc<Self>,
+        ws: &mut ExtraWorkSpace,
+        head_id: SizeType,
+        mut append_num: usize,
+        mut append_posting: &[u8],
+        reassign_threshold: usize,
+        disable_split: bool,
+    ) -> SptagResult<()> {
+        let vec_info_size = self.vec_info_size();
+        let vec_data_size = self.vec_data_size();
+        if append_posting.is_empty() || append_num == 0 {
+            return Ok(());
+        }
+
+        let opts = self.parent.get_options_snapshot();
+        let timeout = self.io_timeout();
+        let posting_limit = self.posting_limit();
+        let buffer_limit = self.buffer_limit();
+        let mut overflow_retries = 0usize;
+
+        loop {
+            if !self.parent.contain_sample_in_layer(head_id, self.layer + 1) {
+                for entry in append_posting.chunks_exact(vec_info_size) {
+                    let (vid, ver, _) = parse_entry(entry, vec_data_size);
+                    if vid >= 0 && self.version_map.get_version(vid) == ver {
+                        self.stats.head_miss.fetch_add(1, Ordering::Relaxed);
+                        self.reassign_async(entry.to_vec(), head_id, true);
+                    }
+                }
+                return Ok(());
+            }
+
+            let lock_arc = self.rw_locks.get(head_id);
+            let lock_wait_start = Instant::now();
+            let write_guard = lock_arc.write();
+            let lock_wait_us = lock_wait_start.elapsed().as_micros() as u64;
+            IndexStats::hist_add(&self.stats.append_lock_wait_us, lock_wait_us);
+            self.stats
+                .append_lock_wait_total_us
+                .fetch_add(lock_wait_us, Ordering::Relaxed);
+
+            if !self.parent.contain_sample_in_layer(head_id, self.layer + 1) {
+                drop(write_guard);
+                continue;
+            }
+
+            let db_k = self.db_key(head_id);
+            let io_start = Instant::now();
+            let merge_res = if opts.storage == Storage::TIKVIO && !opts.use_multi_chunk_posting {
+                self.db.merge_with_cas(db_k, append_posting, timeout)
+            } else {
+                match self.db.merge(db_k, append_posting, timeout) {
+                    Err(ErrorCode::Undefined) => {
+                        // Explicit RMW fallback: NEVER overwrite on real Get error!
+                        let get_start = Instant::now();
+                        let existing = match self.db.get(db_k, timeout) {
+                            Ok(opt_val) => opt_val.unwrap_or_default(),
+                            Err(err) => {
+                                self.stats.append_get_fail.fetch_add(1, Ordering::Relaxed);
+                                return Err(err);
+                            }
+                        };
+                        let get_us = get_start.elapsed().as_micros() as u64;
+                        IndexStats::hist_add(&self.stats.append_get_us, get_us);
+                        self.stats
+                            .append_get_total_us
+                            .fetch_add(get_us, Ordering::Relaxed);
+                        let pre_len = existing.len() as u64;
+                        IndexStats::hist_add(&self.stats.append_pre_bytes, pre_len);
+                        self.stats
+                            .append_pre_bytes_total
+                            .fetch_add(pre_len, Ordering::Relaxed);
+
+                        let mut combined = Vec::with_capacity(existing.len() + append_posting.len());
+                        combined.extend_from_slice(&existing);
+                        combined.extend_from_slice(append_posting);
+
+                        let put_start = Instant::now();
+                        self.db.put(db_k, &combined, timeout)?;
+                        let put_us = put_start.elapsed().as_micros() as u64;
+                        IndexStats::hist_add(&self.stats.append_put_us, put_us);
+                        self.stats
+                            .append_put_total_us
+                            .fetch_add(put_us, Ordering::Relaxed);
+                        Ok(combined.len())
+                    }
+                    other => other,
+                }
+            };
+
+            let posting_bytes = match merge_res {
+                Ok(sz) => {
+                    let io_us = io_start.elapsed().as_micros() as u64;
+                    if opts.storage == Storage::TIKVIO && opts.use_multi_chunk_posting {
+                        IndexStats::hist_add(&self.stats.mc_append_us, io_us);
+                        self.stats
+                            .mc_append_total_us
+                            .fetch_add(io_us, Ordering::Relaxed);
+                        self.stats
+                            .mc_append_sample_count
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    sz
+                }
+                Err(ErrorCode::PostingOverFlow) => {
+                    self.stats
+                        .append_triggered_split
+                        .fetch_add(1, Ordering::Relaxed);
+                    overflow_retries += 1;
+                    if overflow_retries > 8 {
+                        drop(write_guard);
+                        for entry in append_posting.chunks_exact(vec_info_size) {
+                            self.reassign_async(entry.to_vec(), head_id, true);
+                        }
+                        return Ok(());
+                    }
+
+                    // Fill remaining buffer/page capacity if possible before synchronous split under held lock.
+                    let existing_bytes = self
+                        .db
+                        .get(db_k, timeout)
+                        .ok()
+                        .flatten()
+                        .map_or(0, |b| b.len());
+                    let existing_vecs = existing_bytes / vec_info_size;
+                    let max_vecs = posting_limit + buffer_limit;
+                    let mut filled = 0usize;
+                    for cap_vecs in [max_vecs, posting_limit] {
+                        let cand_fill = cap_vecs.saturating_sub(existing_vecs).min(append_num);
+                        if cand_fill == 0 {
+                            continue;
+                        }
+                        let sub_bytes = &append_posting[..cand_fill * vec_info_size];
+                        let sub_ok =
+                            if opts.storage == Storage::TIKVIO && !opts.use_multi_chunk_posting {
+                                self.db.merge_with_cas(db_k, sub_bytes, timeout).is_ok()
+                            } else {
+                                self.db.merge(db_k, sub_bytes, timeout).is_ok()
+                            };
+                        if sub_ok {
+                            filled = cand_fill;
+                            break;
+                        }
+                    }
+                    if filled > 0 {
+                        append_posting = &append_posting[filled * vec_info_size..];
+                        append_num -= filled;
+                    }
+
+                    self.split_internal(ws, head_id, false, Some(write_guard), filled == 0)?;
+                    if append_num == 0 || append_posting.is_empty() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+
+            drop(write_guard);
+
+            IndexStats::hist_add(&self.stats.append_posting_bytes, posting_bytes as u64);
+            self.stats
+                .append_posting_bytes_total
+                .fetch_add(posting_bytes as u64, Ordering::Relaxed);
+            self.stats
+                .append_rmw_sample_count
+                .fetch_add(1, Ordering::Relaxed);
+
+            let posting_vecs = posting_bytes / vec_info_size;
+            if posting_vecs * 5 >= posting_limit * 4 {
+                self.stats
+                    .append_near_threshold
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+
+            if !disable_split && posting_vecs > posting_limit + reassign_threshold {
+                self.stats
+                    .append_triggered_split
+                    .fetch_add(1, Ordering::Relaxed);
+                if reassign_threshold == 0 {
+                    self.split_async(head_id, posting_vecs as i32);
+                } else {
+                    self.split(ws, head_id, true)?;
+                }
+            }
+
+            if reassign_threshold == 0 {
+                self.total_append_count.fetch_add(1, Ordering::Relaxed);
+                self.stats.append_task_num.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(());
+        }
+    }
+
+    /// Region/key-ordered batch append for `Storage::TIKVIO` matching `BatchAppend` in `ExtraDynamicSearcher.h`.
+    fn batch_append(
+        self: &Arc<Self>,
+        ws: &mut ExtraWorkSpace,
+        head_appends: &HashMap<SizeType, Vec<u8>>,
+        disable_split: bool,
+    ) -> SptagResult<()> {
+        if head_appends.is_empty() {
+            return Ok(());
+        }
+        let vec_info_size = self.vec_info_size();
+        let vec_data_size = self.vec_data_size();
+        let posting_limit = self.posting_limit();
+        let timeout = self.io_timeout();
+
+        let mut sorted_head_ids: Vec<SizeType> = head_appends.keys().copied().collect();
+        sorted_head_ids.sort_unstable();
+
+        let mut lock_arcs = Vec::with_capacity(sorted_head_ids.len());
+        for &hid in &sorted_head_ids {
+            lock_arcs.push((hid, self.rw_locks.get(hid)));
+        }
+
+        let mut keys: Vec<SizeType> = Vec::with_capacity(lock_arcs.len());
+        let mut values: Vec<Vec<u8>> = Vec::with_capacity(lock_arcs.len());
+        let mut guards: Vec<RwLockWriteGuard<'_, ()>> = Vec::with_capacity(lock_arcs.len());
+
+        for (hid, arc_lock) in &lock_arcs {
+            let Some(payload) = head_appends.get(hid) else {
+                continue;
+            };
+            if payload.is_empty() {
+                continue;
+            }
+            let guard = arc_lock.write();
+            if !self.parent.contain_sample_in_layer(*hid, self.layer + 1) {
+                drop(guard);
+                for entry in payload.chunks_exact(vec_info_size) {
+                    let (vid, ver, _) = parse_entry(entry, vec_data_size);
+                    if vid >= 0 && self.version_map.get_version(vid) == ver {
+                        self.stats.head_miss.fetch_add(1, Ordering::Relaxed);
+                        self.reassign_async(entry.to_vec(), *hid, true);
+                    }
+                }
+                continue;
+            }
+            keys.push(*hid);
+            values.push(payload.clone());
+            guards.push(guard);
+        }
+
+        if keys.is_empty() {
+            return Ok(());
+        }
+
+        let db_ks = self.db_keys(&keys);
+        match self.db.multi_merge(&db_ks, &values, timeout) {
+            Ok(posting_sizes) => {
+                drop(guards);
+                for (&hid, &pbytes) in keys.iter().zip(posting_sizes.iter()) {
+                    IndexStats::hist_add(&self.stats.append_posting_bytes, pbytes as u64);
+                    self.stats
+                        .append_posting_bytes_total
+                        .fetch_add(pbytes as u64, Ordering::Relaxed);
+                    self.stats
+                        .append_rmw_sample_count
+                        .fetch_add(1, Ordering::Relaxed);
+                    let pvecs = pbytes / vec_info_size;
+                    if pvecs > posting_limit && !disable_split {
+                        self.stats
+                            .append_triggered_split
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.split_async(hid, pvecs as i32);
+                    }
+                    self.total_append_count.fetch_add(1, Ordering::Relaxed);
+                    self.stats.append_task_num.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+            Err(ErrorCode::PostingOverFlow) => {
+                // Release batch locks and route each head through single-key CAS + overflow Split.
+                drop(guards);
+                for (hid, payload) in keys.into_iter().zip(values.into_iter()) {
+                    let append_num = payload.len() / vec_info_size;
+                    self.append(ws, hid, append_num, &payload, 0, disable_split)?;
+                }
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn reassign(
+        self: &Arc<Self>,
+        ws: &mut ExtraWorkSpace,
+        mut vector_info: Vec<u8>,
+        head_prev: SizeType,
+    ) -> SptagResult<()> {
+        let vec_data_size = self.vec_data_size();
+        let (vid, old_ver, _) = parse_entry(&vector_info, vec_data_size);
+        if vid < 0 {
+            return Ok(());
+        }
+        if self.version_map.deleted(vid) || self.version_map.get_version(vid) != old_ver {
+            return Ok(());
+        }
+
+        self.stats.reassign_num.fetch_add(1, Ordering::Relaxed);
+
+        let vec_bytes = vector_info[META_BYTES..META_BYTES + vec_data_size].to_vec();
+        let (is_need_reassign, selections) = self.rng_selection(ws, &vec_bytes, head_prev)?;
+
+        if is_need_reassign && self.version_map.get_version(vid) == old_ver {
+            let Some(new_ver) = self.version_map.inc_version(vid, old_ver) else {
+                return Ok(());
+            };
+            vector_info[VID_BYTES] = new_ver;
+
+            for sel in &selections {
+                if self.version_map.get_version(vid) != new_ver {
+                    break;
+                }
+                self.append(ws, sel.vid, 1, &vector_info, 0, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn try_batch_reassign_entry(
+        self: &Arc<Self>,
+        ws: &mut ExtraWorkSpace,
+        entry: &[u8],
+        head_prev: SizeType,
+        batch_reassign: &mut HashMap<SizeType, Vec<u8>>,
+        batch_reassign_count: &mut usize,
+    ) -> SptagResult<()> {
+        let vec_data_size = self.vec_data_size();
+        let (vid, old_ver, vec_slice) = parse_entry(entry, vec_data_size);
+        if vid < 0 {
+            return Ok(());
+        }
+        if self.version_map.deleted(vid) || self.version_map.get_version(vid) != old_ver {
+            return Ok(());
+        }
+
+        self.stats.reassign_num.fetch_add(1, Ordering::Relaxed);
+        let (need_reassign, selections) = self.rng_selection(ws, vec_slice, head_prev)?;
+        if need_reassign && self.version_map.get_version(vid) == old_ver {
+            let Some(new_ver) = self.version_map.inc_version(vid, old_ver) else {
+                return Ok(());
+            };
+            let mut updated_entry = entry.to_vec();
+            updated_entry[VID_BYTES] = new_ver;
+            for sel in &selections {
+                if self.version_map.get_version(vid) != new_ver {
+                    break;
+                }
+                batch_reassign
+                    .entry(sel.vid)
+                    .or_default()
+                    .extend_from_slice(&updated_entry);
+                *batch_reassign_count += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_reassign(
+        self: &Arc<Self>,
+        ws: &mut ExtraWorkSpace,
+        head_entry: &[u8],
+        posting_lists: &[Vec<u8>; 2],
+        new_heads_id: &[SizeType; 2],
+        new_heads_vec: &[Option<Vec<u8>>; 2],
+    ) -> SptagResult<()> {
+        let vec_data_size = self.vec_data_size();
+        let vec_info_size = self.vec_info_size();
+        let head_vector = &head_entry[META_BYTES..META_BYTES + vec_data_size];
+        let opts = self.parent.get_options_snapshot();
+
+        let mut batch_reassign: HashMap<SizeType, Vec<u8>> = HashMap::new();
+        let mut batch_reassign_count = 0usize;
+        let mut scanned_top_k: HashSet<SizeType> = HashSet::new();
+
+        for i in 0..2 {
+            let Some(ref cur_new_head_vec) = new_heads_vec[i] else {
+                continue;
+            };
+            for entry in posting_lists[i].chunks_exact(vec_info_size) {
+                let (vid, ver, vec_slice) = parse_entry(entry, vec_data_size);
+                if vid < 0 {
+                    continue;
+                }
+                if !scanned_top_k.contains(&vid)
+                    && !self.version_map.deleted(vid)
+                    && self.version_map.get_version(vid) == ver
+                {
+                    self.stats.reassign_scan_num.fetch_add(1, Ordering::Relaxed);
+                    if self.check_is_need_reassign(
+                        new_heads_vec,
+                        vec_slice,
+                        head_vector,
+                        cur_new_head_vec,
+                        true,
+                    ) {
+                        self.try_batch_reassign_entry(
+                            ws,
+                            entry,
+                            new_heads_id[i],
+                            &mut batch_reassign,
+                            &mut batch_reassign_count,
+                        )?;
+                        scanned_top_k.insert(vid);
+                    }
+                }
+            }
+        }
+
+        if opts.reassign_k > 0 {
+            let rk = opts.reassign_k as usize;
+            let mut nearby_qr = if let Some(q) = self.parent.quantizer() {
+                let mut rec = vec![0u8; q.reconstruct_size()];
+                q.reconstruct_vector(head_vector, &mut rec);
+                let mut query = QueryResult::new(&rec, rk, false);
+                prepare_query_quantized_target(&mut query, &q);
+                query
+            } else {
+                QueryResult::new(head_vector, rk, false)
+            };
+
+            self.parent
+                .search_head_index(&mut nearby_qr, self.layer + 1, Some(ws))?;
+
+            let mut head_prev_top_k = Vec::new();
+            let mut head_prev_top_k_vec = Vec::new();
+            let mut seen_heads: HashSet<SizeType> = new_heads_id.iter().copied().collect();
+
+            for res in nearby_qr.results.iter().take(rk) {
+                if res.vid == -1 {
+                    break;
+                }
+                if seen_heads.insert(res.vid) {
+                    if let Some(hvec) = self.get_head_stored_vector(res.vid) {
+                        head_prev_top_k.push(res.vid);
+                        head_prev_top_k_vec.push(hvec);
+                    }
+                }
+            }
+
+            if !head_prev_top_k.is_empty() {
+                let db_ks = self.db_keys(&head_prev_top_k);
+                let nearby_postings = self.db.multi_get(&db_ks, self.io_timeout())?;
+                for (idx, opt_posting) in nearby_postings.into_iter().enumerate() {
+                    let Some(posting) = opt_posting else {
+                        continue;
+                    };
+                    let cur_head_id = head_prev_top_k[idx];
+                    let cur_head_vec = &head_prev_top_k_vec[idx];
+                    for entry in posting.chunks_exact(vec_info_size) {
+                        let (vid, ver, vec_slice) = parse_entry(entry, vec_data_size);
+                        if vid < 0 {
+                            continue;
+                        }
+                        if !scanned_top_k.contains(&vid)
+                            && !self.version_map.deleted(vid)
+                            && self.version_map.get_version(vid) == ver
+                        {
+                            self.stats.reassign_scan_num.fetch_add(1, Ordering::Relaxed);
+                            if self.check_is_need_reassign(
+                                new_heads_vec,
+                                vec_slice,
+                                head_vector,
+                                cur_head_vec,
+                                false,
+                            ) {
+                                self.try_batch_reassign_entry(
+                                    ws,
+                                    entry,
+                                    cur_head_id,
+                                    &mut batch_reassign,
+                                    &mut batch_reassign_count,
+                                )?;
+                                scanned_top_k.insert(vid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !batch_reassign.is_empty() {
+            if opts.storage == Storage::TIKVIO {
+                self.batch_append(ws, &batch_reassign, false)?;
+            } else {
+                for (target_head, payload) in batch_reassign {
+                    self.append_async(target_head, payload, true);
+                }
+            }
+        }
+
+        if batch_reassign_count > 0 {
+            self.total_reassign_submitted
+                .fetch_add(batch_reassign_count, Ordering::Relaxed);
+            self.total_reassign_completed
+                .fetch_add(batch_reassign_count, Ordering::Relaxed);
+            self.stats
+                .reassign_submitted_from_split_batch
+                .fetch_add(batch_reassign_count as u64, Ordering::Relaxed);
+        }
+
+        Ok(())
+    }
+
+    fn run_two_means_on_live(&self, live_entries: &[Vec<u8>]) -> (usize, [usize; 2], [usize; 2], [Vec<u8>; 2], Vec<SizeType>) {
+        let n_live = live_entries.len();
+        let vec_data_size = self.vec_data_size();
+        let mut local_indices: Vec<SizeType> = (0..n_live as SizeType).collect();
+        let mut rng = ChaCha8Rng::from_entropy();
+        local_indices.shuffle(&mut rng);
+
+        let dist_method = self.parent.dist_calc_method();
+        let block_sz = self.parent.data_block_size();
+        let cap = self.parent.data_capacity().max(n_live as SizeType + 1);
+
+        if let Some(q) = self.parent.quantizer() {
+            let sub_dim = q.num_subvectors();
+            let sub_u = sub_dim.max(1) as usize;
+            let mut flat = vec![0u8; n_live * sub_u];
+            for (i, entry) in live_entries.iter().enumerate() {
+                flat[i * sub_u..(i + 1) * sub_u]
+                    .copy_from_slice(&entry[META_BYTES..META_BYTES + sub_u]);
+            }
+            let ds = Dataset::<u8>::with_shape(n_live as SizeType, sub_dim, block_sz, cap, Some(&flat));
+            let mut args =
+                KmeansArgs::<u8>::new(2, sub_dim, n_live as SizeType, 1, dist_method, Some(q));
+            let num_clusters = kmeans_clustering(
+                &ds,
+                &mut local_indices,
+                0,
+                n_live as SizeType,
+                &mut args,
+                1000,
+                100.0,
+                false,
+                None,
+            );
+            let counts = [args.counts[0].max(0) as usize, args.counts[1].max(0) as usize];
+            let medoids = [
+                args.cluster_idx[0].max(0) as usize,
+                args.cluster_idx[1].max(0) as usize,
+            ];
+            let centers = [args.center(0).to_vec(), args.center(1).to_vec()];
+            (num_clusters, counts, medoids, centers, local_indices)
+        } else {
+            let dim = self.parent.feature_dim().max(1);
+            let dim_u = dim as usize;
+            let mut flat = vec![T::zeroed(); n_live * dim_u];
+            let flat_bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut flat);
+            for (i, entry) in live_entries.iter().enumerate() {
+                flat_bytes[i * vec_data_size..(i + 1) * vec_data_size]
+                    .copy_from_slice(&entry[META_BYTES..META_BYTES + vec_data_size]);
+            }
+            let ds = Dataset::<T>::with_shape(n_live as SizeType, dim, block_sz, cap, Some(&flat));
+            let mut args =
+                KmeansArgs::<T>::new(2, dim, n_live as SizeType, 1, dist_method, None);
+            let num_clusters = kmeans_clustering(
+                &ds,
+                &mut local_indices,
+                0,
+                n_live as SizeType,
+                &mut args,
+                1000,
+                100.0,
+                false,
+                None,
+            );
+            let counts = [args.counts[0].max(0) as usize, args.counts[1].max(0) as usize];
+            let medoids = [
+                args.cluster_idx[0].max(0) as usize,
+                args.cluster_idx[1].max(0) as usize,
+            ];
+            let centers = [
+                bytemuck::cast_slice(args.center(0)).to_vec(),
+                bytemuck::cast_slice(args.center(1)).to_vec(),
+            ];
+            (num_clusters, counts, medoids, centers, local_indices)
+        }
+    }
+
+    /// Exact port of `ExtraDynamicSearcher::Split` (`ExtraDynamicSearcher.h`):
+    /// GC live entries -> return early if `< posting_size_limit` -> 2-means split ->
+    /// handle same-head / existing-head merge / new-head promotion -> delete old head -> `CollectReAssign`.
+    fn split(
+        self: &Arc<Self>,
+        ws: &mut ExtraWorkSpace,
+        head_id: SizeType,
+        require_lock: bool,
+    ) -> SptagResult<()> {
+        self.split_internal(ws, head_id, require_lock, None, false)
+    }
+
+    fn split_internal<'a>(
+        self: &Arc<Self>,
+        ws: &mut ExtraWorkSpace,
+        head_id: SizeType,
+        require_lock: bool,
+        caller_guard: Option<RwLockWriteGuard<'a, ()>>,
+        force_on_overflow: bool,
+    ) -> SptagResult<()> {
+        let vec_data_size = self.vec_data_size();
+        let vec_info_size = self.vec_info_size();
+        let posting_limit = self.posting_limit();
+        let buffer_limit = self.buffer_limit();
+        let timeout = self.io_timeout();
+        let opts = self.parent.get_options_snapshot();
+
+        let mut new_heads_id: [SizeType; 2] = [-1, -1];
+        let mut new_heads_vec: [Option<Vec<u8>>; 2] = [None, None];
+        let mut new_posting_lists: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+        let head_entry: Vec<u8>;
+
+        {
+            let _caller_guard = caller_guard;
+            let lock_arc = self.rw_locks.get(head_id);
+            let _head_guard = if require_lock {
+                let wait_start = Instant::now();
+                let g = lock_arc.write();
+                let wait_us = wait_start.elapsed().as_micros() as u64;
+                IndexStats::hist_add(&self.stats.split_lock_wait_us, wait_us);
+                self.stats
+                    .split_lock_wait_total_us
+                    .fetch_add(wait_us, Ordering::Relaxed);
+                self.stats
+                    .split_lock_sample_count
+                    .fetch_add(1, Ordering::Relaxed);
+                Some(g)
+            } else {
+                None
+            };
+
+            self.split_list.remove(&head_id);
+
+            let mut retry = 0usize;
+            let (live_entries, mut found_head_entry, has_live_head, raw_vec_count) = loop {
+                if !self.parent.contain_sample_in_layer(head_id, self.layer + 1) {
+                    return Ok(());
+                }
+                let Some(posting_bytes) = self.db.get(self.db_key(head_id), timeout)? else {
+                    return Ok(());
+                };
+                let post_vec_num = posting_bytes.len() / vec_info_size;
+                let mut live = Vec::with_capacity(post_vec_num);
+                let mut h_entry: Option<Vec<u8>> = None;
+                let mut live_head = false;
+                let mut corrupted = false;
+
+                for chunk in posting_bytes.chunks_exact(vec_info_size) {
+                    let (vid, ver, _) = parse_entry(chunk, vec_data_size);
+                    if vid < 0 {
+                        corrupted = true;
+                        break;
+                    }
+                    if vid == head_id {
+                        h_entry = Some(chunk.to_vec());
+                    }
+                    if self.version_map.deleted(vid) || self.version_map.get_version(vid) != ver {
+                        continue;
+                    }
+                    if vid == head_id {
+                        live_head = true;
+                    }
+                    live.push(chunk.to_vec());
+                }
+
+                if corrupted {
+                    if retry < 3 {
+                        retry += 1;
+                        continue;
+                    }
+                    return Err(ErrorCode::DiskIOFail);
+                }
+                break (live, h_entry, live_head, post_vec_num);
+            };
+
+            // Fallback if centroid wasn't inside raw posting (should not happen, defensive safety).
+            if found_head_entry.is_none() {
+                if let Some(hvec) = self.get_head_stored_vector(head_id) {
+                    let mut buf = vec![0u8; vec_info_size];
+                    serialize_entry(&mut buf, head_id, self.version_map.get_version(head_id), &hvec);
+                    found_head_entry = Some(buf);
+                }
+            }
+            let Some(mut resolved_head_entry) = found_head_entry else {
+                return Err(ErrorCode::Fail);
+            };
+            resolved_head_entry[VID_BYTES] = self.version_map.get_version(head_id);
+            head_entry = resolved_head_entry;
+
+            // Garbage collection fast path: live count shrunk below limit without splitting!
+            // When invoked synchronously from a hard backend `PostingOverFlow` where zero dead
+            // entries were reclaimed (`live_entries.len() >= raw_vec_count`), proceed with split
+            // so a backend byte cap tighter than `posting_limit` never spins in futile GC.
+            if live_entries.len() < posting_limit
+                && (!force_on_overflow || live_entries.len() < raw_vec_count || live_entries.len() < 2)
+            {
+                let extra = usize::from(!has_live_head);
+                let mut compacted = Vec::with_capacity((live_entries.len() + extra) * vec_info_size);
+                for entry in &live_entries {
+                    compacted.extend_from_slice(entry);
+                }
+                if !has_live_head {
+                    compacted.extend_from_slice(&head_entry);
+                }
+                self.db.put(self.db_key(head_id), &compacted, timeout)?;
+                self.stats.garbage_num.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+
+            let (num_clusters, counts, medoids, centers, local_indices) =
+                self.run_two_means_on_live(&live_entries);
+
+            if num_clusters <= 1 {
+                let cut = if opts.one_cluster_cut_max {
+                    posting_limit.min(live_entries.len())
+                } else {
+                    1
+                };
+                let mut trimmed = Vec::with_capacity(cut * vec_info_size);
+                let mut kept_head = false;
+                for &lidx in local_indices.iter().take(cut) {
+                    let e = &live_entries[lidx as usize];
+                    let (vid, _, _) = parse_entry(e, vec_data_size);
+                    if vid == head_id {
+                        kept_head = true;
+                    }
+                    trimmed.extend_from_slice(e);
+                }
+                if !kept_head && trimmed.len() >= vec_info_size {
+                    trimmed[..vec_info_size].copy_from_slice(&head_entry);
+                }
+                self.db.put(self.db_key(head_id), &trimmed, timeout)?;
+                return Ok(());
+            }
+
+            let head_vec_slice = &head_entry[META_BYTES..META_BYTES + vec_data_size];
+            let dist_c0 = self
+                .parent
+                .compute_stored_distance(head_vec_slice, &centers[0]);
+            let dist_c1 = self
+                .parent
+                .compute_stored_distance(head_vec_slice, &centers[1]);
+            let ks: [usize; 2] = if dist_c0 < dist_c1 { [1, 0] } else { [0, 1] };
+
+            // Pre-identify whether either cluster reuses `head_id` (`the_same_head`) and pre-acquire
+            // secondary posting write locks BEFORE mutating `db`, preventing partial split writes on contention!
+            let mut same_head_cluster: Option<usize> = None;
+            let mut candidate_head_vids: [SizeType; 2] = [-1, -1];
+            let mut candidate_head_vers: [u8; 2] = [0, 0];
+
+            for &k in &ks {
+                if counts[k] == 0 {
+                    continue;
+                }
+                let dist_to_orig = self
+                    .parent
+                    .compute_stored_distance(head_vec_slice, &centers[k]);
+                if same_head_cluster.is_none() && dist_to_orig < EPSILON {
+                    same_head_cluster = Some(k);
+                    candidate_head_vids[k] = head_id;
+                    candidate_head_vers[k] = head_entry[VID_BYTES];
+                } else {
+                    let medoid_entry = &live_entries[medoids[k]];
+                    let (m_vid, m_ver, _) = parse_entry(medoid_entry, vec_data_size);
+                    candidate_head_vids[k] = m_vid;
+                    candidate_head_vers[k] = m_ver;
+                }
+            }
+
+            // Acquire secondary write locks for any `new_head_vid != head_id` in sorted order to avoid deadlock.
+            let mut other_vids: Vec<SizeType> = candidate_head_vids
+                .iter()
+                .copied()
+                .filter(|&v| v >= 0 && v != head_id)
+                .collect();
+            other_vids.sort_unstable();
+            other_vids.dedup();
+
+            let other_lock_arcs: Vec<(SizeType, Arc<RwLock<()>>)> = other_vids
+                .iter()
+                .map(|&v| (v, self.rw_locks.get(v)))
+                .collect();
+            let mut other_guards: Vec<RwLockWriteGuard<'_, ()>> =
+                Vec::with_capacity(other_lock_arcs.len());
+
+            for (_vid, arc_l) in &other_lock_arcs {
+                let mut acquired = None;
+                for attempt in 0..20 {
+                    if let Some(g) = arc_l.try_write() {
+                        acquired = Some(g);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2 * (attempt + 1)));
+                }
+                if let Some(g) = acquired {
+                    other_guards.push(g);
+                } else {
+                    drop(other_guards);
+                    self.split_async(head_id, raw_vec_count as i32);
+                    return Ok(());
+                }
+            }
+
+            let mut the_same_head = false;
+            for &k in &ks {
+                if counts[k] == 0 {
+                    continue;
+                }
+                let first = if k == 0 { 0 } else { counts[0] };
+                let mut plist = Vec::with_capacity((counts[k] + 1) * vec_info_size);
+                let mut cluster_has_orig_head = false;
+                for j in 0..counts[k] {
+                    let entry = &live_entries[local_indices[first + j] as usize];
+                    let (vid, _, _) = parse_entry(entry, vec_data_size);
+                    if vid == head_id {
+                        cluster_has_orig_head = true;
+                    }
+                    plist.extend_from_slice(entry);
+                }
+
+                if same_head_cluster == Some(k) {
+                    the_same_head = true;
+                    new_heads_id[k] = head_id;
+                    new_heads_vec[k] = Some(head_vec_slice.to_vec());
+                    if !cluster_has_orig_head {
+                        plist.extend_from_slice(&head_entry);
+                    }
+                    self.db.put(self.db_key(head_id), &plist, timeout)?;
+                    self.head_vectors.insert(head_id, head_vec_slice.to_vec());
+                    self.stats.the_same_head_num.fetch_add(1, Ordering::Relaxed);
+                    new_posting_lists[k] = plist;
+                } else {
+                    let new_head_vid = candidate_head_vids[k];
+                    let new_head_ver = candidate_head_vers[k];
+                    new_heads_id[k] = new_head_vid;
+                    new_heads_vec[k] = Some(centers[k].clone());
+
+                    if self
+                        .parent
+                        .contain_sample_in_layer(new_head_vid, self.layer + 1)
+                    {
+                        // Existing head merge path
+                        let current_posting = self
+                            .db
+                            .get(self.db_key(new_head_vid), timeout)?
+                            .unwrap_or_default();
+                        let mut vid_set: HashSet<SizeType> = HashSet::new();
+                        let mut merged = Vec::new();
+                        let mut current_len = 0usize;
+                        let mut has_new_head = false;
+
+                        for entry in plist.chunks_exact(vec_info_size) {
+                            let (vid, _, _) = parse_entry(entry, vec_data_size);
+                            if vid_set.insert(vid) {
+                                merged.extend_from_slice(entry);
+                                current_len += 1;
+                                if vid == new_head_vid {
+                                    has_new_head = true;
+                                }
+                            }
+                        }
+
+                        if !has_new_head {
+                            let medoid_entry = &live_entries[medoids[k]];
+                            let mut prefixed =
+                                Vec::with_capacity(vec_info_size + merged.len());
+                            prefixed.extend_from_slice(medoid_entry);
+                            prefixed.extend_from_slice(&merged);
+                            merged = prefixed;
+                            vid_set.insert(new_head_vid);
+                            current_len += 1;
+                        }
+
+                        for entry in current_posting.chunks_exact(vec_info_size) {
+                            let (vid, ver, _) = parse_entry(entry, vec_data_size);
+                            if self.version_map.deleted(vid)
+                                || self.version_map.get_version(vid) != ver
+                            {
+                                continue;
+                            }
+                            if vid_set.insert(vid) {
+                                merged.extend_from_slice(entry);
+                                current_len += 1;
+                            }
+                        }
+
+                        let max_allowed = posting_limit + buffer_limit;
+                        if current_len > max_allowed && opts.storage == Storage::FILEIO {
+                            merged.truncate(max_allowed * vec_info_size);
+                            current_len = max_allowed;
+                        }
+
+                        self.db.put(self.db_key(new_head_vid), &merged, timeout)?;
+                        self.head_vectors.insert(new_head_vid, centers[k].clone());
+                        if current_len > posting_limit {
+                            self.split_async(new_head_vid, current_len as i32);
+                        }
+                        new_posting_lists[k] = plist;
+                    } else {
+                        // Ensure centroid is inside new posting
+                        if !posting_contains_head(&plist, new_head_vid, vec_info_size) {
+                            plist.extend_from_slice(&live_entries[medoids[k]]);
+                        }
+                        self.db.put(self.db_key(new_head_vid), &plist, timeout)?;
+                        self.head_vectors.insert(new_head_vid, centers[k].clone());
+
+                        let dim = self.parent.feature_dim();
+                        if let Err(err) = self.parent.add_head_index(
+                            &centers[k],
+                            new_head_vid,
+                            new_head_ver,
+                            dim,
+                            self.layer + 1,
+                            ws,
+                        ) {
+                            self.head_vectors.remove(&new_head_vid);
+                            let _ = self.delete_posting_ignore_missing(new_head_vid);
+                            return Err(err);
+                        }
+                        new_posting_lists[k] = plist;
+                    }
+                }
+            }
+
+            if !the_same_head {
+                let _ = self.parent.delete_in_layer(head_id, self.layer + 1);
+                self.head_vectors.remove(&head_id);
+                self.delete_posting_ignore_missing(head_id)?;
+            }
+
+            drop(other_guards);
+
+            for k in 0..2 {
+                if counts[k] > posting_limit && new_heads_id[k] >= 0 {
+                    self.split_async(new_heads_id[k], counts[k] as i32);
+                }
+            }
+        }
+
+        self.stats.split_num.fetch_add(1, Ordering::Relaxed);
+
+        if !opts.disable_reassign {
+            self.collect_reassign(
+                ws,
+                &head_entry,
+                &new_posting_lists,
+                &new_heads_id,
+                &new_heads_vec,
+            )?;
+        }
+
+        Ok(())
+    }
+
+    /// Exact port of `ExtraDynamicSearcher::MergePostings` (`ExtraDynamicSearcher.h`).
+    fn merge_postings(
+        self: &Arc<Self>,
+        ws: &mut ExtraWorkSpace,
+        head_id: SizeType,
+    ) -> SptagResult<()> {
+        let vec_data_size = self.vec_data_size();
+        let vec_info_size = self.vec_info_size();
+        let posting_limit = self.posting_limit();
+        let merge_thresh = self.merge_threshold.load(Ordering::Acquire).max(0) as usize;
+        let timeout = self.io_timeout();
+        let opts = self.parent.get_options_snapshot();
+
+        let lock_arc = self.rw_locks.get(head_id);
+        let head_guard = lock_arc.write();
+
+        if !self.parent.contain_sample_in_layer(head_id, self.layer + 1) {
+            self.merge_list.remove(&head_id);
+            return Ok(());
+        }
+        if !self.merge_list.contains_key(&head_id) {
+            return Ok(());
+        }
+
+        let Some(current_posting) = self.db.get(self.db_key(head_id), timeout)? else {
+            self.merge_list.remove(&head_id);
+            return Ok(());
+        };
+
+        let mut vid_set: HashSet<SizeType> = HashSet::new();
+        let mut merged_posting = Vec::with_capacity(current_posting.len());
+        let mut current_len = 0usize;
+        let mut head_entry_opt: Option<Vec<u8>> = None;
+
+        for entry in current_posting.chunks_exact(vec_info_size) {
+            let (vid, ver, _) = parse_entry(entry, vec_data_size);
+            if vid == head_id {
+                head_entry_opt = Some(entry.to_vec());
+            }
+            if self.version_map.deleted(vid) || self.version_map.get_version(vid) != ver {
+                continue;
+            }
+            if vid_set.insert(vid) {
+                merged_posting.extend_from_slice(entry);
+                current_len += 1;
+            }
+        }
+
+        if head_entry_opt.is_none() {
+            if let Some(hvec) = self.get_head_stored_vector(head_id) {
+                let mut buf = vec![0u8; vec_info_size];
+                serialize_entry(&mut buf, head_id, self.version_map.get_version(head_id), &hvec);
+                head_entry_opt = Some(buf);
+            }
+        }
+        let Some(mut head_entry) = head_entry_opt else {
+            self.merge_list.remove(&head_id);
+            return Err(ErrorCode::Fail);
+        };
+        head_entry[VID_BYTES] = self.version_map.get_version(head_id);
+
+        if current_len > merge_thresh {
+            if !vid_set.contains(&head_id) {
+                merged_posting.extend_from_slice(&head_entry);
+            }
+            self.db
+                .put(self.db_key(head_id), &merged_posting, timeout)?;
+            self.merge_list.remove(&head_id);
+            return Ok(());
+        }
+
+        let head_vec_slice = &head_entry[META_BYTES..META_BYTES + vec_data_size];
+        let cand_num = opts.internal_result_num.max(2) as usize;
+        let mut qr = if let Some(q) = self.parent.quantizer() {
+            let mut rec = vec![0u8; q.reconstruct_size()];
+            q.reconstruct_vector(head_vec_slice, &mut rec);
+            let mut query = QueryResult::new(&rec, cand_num, false);
+            prepare_query_quantized_target(&mut query, &q);
+            query
+        } else {
+            QueryResult::new(head_vec_slice, cand_num, false)
+        };
+        self.parent
+            .search_head_index(&mut qr, self.layer + 1, Some(ws))?;
+
+        let base_merged_bytes = merged_posting.len();
+
+        for cand in qr.results.iter().take(cand_num) {
+            let cand_vid = cand.vid;
+            if cand_vid < 0 || cand_vid == head_id {
+                continue;
+            }
+
+            let another_arc = self.rw_locks.get(cand_vid);
+            let Some(another_guard) = another_arc.try_write() else {
+                // Contended neighbor head: release lock and re-queue merge job cleanly.
+                drop(head_guard);
+                self.enqueue_merge_job(head_id);
+                return Ok(());
+            };
+
+            if !self.parent.contain_sample_in_layer(cand_vid, self.layer + 1) {
+                continue;
+            }
+            let Some(next_posting) = self.db.get(self.db_key(cand_vid), timeout)? else {
+                continue;
+            };
+
+            merged_posting.truncate(base_merged_bytes);
+            let mut next_vid_set: HashSet<SizeType> = HashSet::new();
+            let mut dedup_len = 0usize;
+            let mut next_len = 0usize;
+            let mut cand_head_entry_opt: Option<Vec<u8>> = None;
+            let mut next_live_entries: Vec<Vec<u8>> = Vec::new();
+
+            for entry in next_posting.chunks_exact(vec_info_size) {
+                let (vid, ver, _) = parse_entry(entry, vec_data_size);
+                if vid == cand_vid {
+                    cand_head_entry_opt = Some(entry.to_vec());
+                }
+                if self.version_map.deleted(vid) || self.version_map.get_version(vid) != ver {
+                    continue;
+                }
+                next_live_entries.push(entry.to_vec());
+                if !vid_set.contains(&vid) && next_vid_set.insert(vid) {
+                    merged_posting.extend_from_slice(entry);
+                    dedup_len += 1;
+                }
+                next_len += 1;
+            }
+
+            if cand_head_entry_opt.is_none() {
+                if let Some(cvec) = self.get_head_stored_vector(cand_vid) {
+                    let mut buf = vec![0u8; vec_info_size];
+                    serialize_entry(
+                        &mut buf,
+                        cand_vid,
+                        self.version_map.get_version(cand_vid),
+                        &cvec,
+                    );
+                    cand_head_entry_opt = Some(buf);
+                }
+            }
+            let Some(mut cand_head_entry) = cand_head_entry_opt else {
+                continue;
+            };
+            cand_head_entry[VID_BYTES] = self.version_map.get_version(cand_vid);
+
+            if current_len + dedup_len >= posting_limit {
+                merged_posting.truncate(base_merged_bytes);
+                continue;
+            }
+
+            let (surviving_head_id, surviving_head_entry, deleted_head_entry, deleted_live_entries) =
+                if current_len >= next_len {
+                    if !vid_set.contains(&head_id) && !next_vid_set.contains(&head_id) {
+                        merged_posting.extend_from_slice(&head_entry);
+                    }
+                    self.db
+                        .put(self.db_key(head_id), &merged_posting, timeout)?;
+                    let _ = self.parent.delete_in_layer(cand_vid, self.layer + 1);
+                    self.head_vectors.remove(&cand_vid);
+                    self.delete_posting_ignore_missing(cand_vid)?;
+                    (head_id, head_entry, cand_head_entry, next_live_entries)
+                } else {
+                    if !vid_set.contains(&cand_vid) && !next_vid_set.contains(&cand_vid) {
+                        merged_posting.extend_from_slice(&cand_head_entry);
+                    }
+                    self.db
+                        .put(self.db_key(cand_vid), &merged_posting, timeout)?;
+                    let _ = self.parent.delete_in_layer(head_id, self.layer + 1);
+                    self.head_vectors.remove(&head_id);
+                    self.delete_posting_ignore_missing(head_id)?;
+                    let cur_live: Vec<Vec<u8>> = merged_posting[..base_merged_bytes]
+                        .chunks_exact(vec_info_size)
+                        .map(|c| c.to_vec())
+                        .collect();
+                    (cand_vid, cand_head_entry, head_entry, cur_live)
+                };
+
+            drop(another_guard);
+            drop(head_guard);
+
+            if !opts.disable_reassign {
+                let deleted_head_vec = &deleted_head_entry[META_BYTES..META_BYTES + vec_data_size];
+                let surviving_head_vec =
+                    &surviving_head_entry[META_BYTES..META_BYTES + vec_data_size];
+                for entry in deleted_live_entries {
+                    let (vid, ver, vec_slice) = parse_entry(&entry, vec_data_size);
+                    if self.version_map.deleted(vid) || self.version_map.get_version(vid) != ver {
+                        continue;
+                    }
+                    let origin_dist = self
+                        .parent
+                        .compute_stored_distance(deleted_head_vec, vec_slice);
+                    let current_dist = self
+                        .parent
+                        .compute_stored_distance(surviving_head_vec, vec_slice);
+                    if current_dist > origin_dist {
+                        self.stats
+                            .reassign_submitted_from_merge
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.reassign_async(entry, surviving_head_id, false);
+                    }
+                }
+            }
+
+            self.merge_list.remove(&head_id);
+            self.merge_list.remove(&cand_vid);
+            if current_len + dedup_len <= merge_thresh {
+                self.merge_async(surviving_head_id);
+            }
+            self.stats.merge_num.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        // No merge partner fit under `posting_limit`: write back GC'd posting and finish.
+        merged_posting.truncate(base_merged_bytes);
+        if !vid_set.contains(&head_id) {
+            merged_posting.extend_from_slice(&head_entry);
+        }
+        self.db
+            .put(self.db_key(head_id), &merged_posting, timeout)?;
+        self.merge_list.remove(&head_id);
+        Ok(())
+    }
+
+    fn init_wal_if_enabled(&self, opts: &Options) -> SptagResult<()> {
+        if !opts.enable_wal || opts.persistent_buffer_path.is_empty() {
+            return Ok(());
+        }
+        if self.wal.read().is_some() {
+            return Ok(());
+        }
+        if opts.persistent_buffer_path == ":memory:" {
+            let wal_db: Arc<dyn KeyValueIO> = Arc::new(MemoryKV::new());
+            *self.wal.write() = Some(Arc::new(PersistentBuffer::new(wal_db)));
+            return Ok(());
+        }
+
+        let wal_dir = Path::new(&opts.persistent_buffer_path).join(format!("WAL_{}", self.layer));
+        fs::create_dir_all(&wal_dir).map_err(|_| ErrorCode::FailedCreateFile)?;
+        let mut fio_opts = FileIOOptions::new(&wal_dir)
+            .with_mapping_file("wal")
+            .with_layer(self.layer)
+            .with_page_limits(4, 2)
+            .with_block_pool(64, 256, 1 << 20)
+            .with_disable_checkpoint(true);
+        fio_opts.recovery = false;
+        let wal_db: Arc<dyn KeyValueIO> = Arc::new(FileIO::open(fio_opts)?);
+        *self.wal.write() = Some(Arc::new(PersistentBuffer::new(wal_db)));
+        Ok(())
+    }
+}
+
+impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
+    fn available(&self) -> bool {
+        self.inner.db.available()
+    }
+
+    fn load_index(&self, opts: &mut Options) -> bool {
+        self.inner.refresh_limits_from_options(opts);
+        let base_dir = if opts.recovery && !opts.persistent_buffer_path.is_empty() {
+            Path::new(&opts.persistent_buffer_path)
+        } else {
+            Path::new(&opts.index_directory)
+        };
+        let vm_path = base_dir.join(format!("{}_{}", opts.delete_id_file, self.inner.layer));
+
+        if opts.storage == Storage::ROCKSDBIO || opts.storage == Storage::TIKVIO || opts.recovery {
+            if self
+                .inner
+                .version_map
+                .load_from_file(&vm_path, opts.dataset_rows_in_block, opts.dataset_capacity)
+                .is_err()
+                && !self.inner.is_distributed_vm
+                && vm_path.exists()
+            {
+                return false;
+            }
+        } else if opts.storage == Storage::FILEIO || opts.storage == Storage::SPDKIO {
+            let static_file =
+                Path::new(&opts.index_directory).join(format!("{}_{}", opts.ssd_index, self.inner.layer));
+            if static_file.exists() {
+                // Static-to-dynamic posting migration path
+                self.inner.version_map.delete_all();
+                let static_searcher =
+                    ExtraStaticSearcher::<T>::new(self.inner.layer, Arc::clone(&self.inner.parent));
+                if !static_searcher.load_index(opts) {
+                    return false;
+                }
+                let Ok(all_posting_ids) =
+                    self.inner.parent.get_head_index_mapping(self.inner.layer + 1)
+                else {
+                    return false;
+                };
+                let vec_info_size = self.inner.vec_info_size();
+                let static_entry_size = vec_info_size - 1;
+                let posting_limit = self.inner.posting_limit();
+                let def_ver = self.inner.version_map.default_version();
+                let mut ws = ExtraWorkSpace::default();
+                self.inner.parent.init_workspace(&mut ws, false);
+
+                for &pid in &all_posting_ids {
+                    let mut temp_posting = Vec::new();
+                    if static_searcher
+                        .get_write_posting(Some(&mut ws), pid, &mut temp_posting, false)
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    let vec_num = (temp_posting.len() / static_entry_size).min(posting_limit);
+                    let mut new_posting = vec![0u8; vec_num * vec_info_size];
+                    for j in 0..vec_num {
+                        let src = &temp_posting[j * static_entry_size..(j + 1) * static_entry_size];
+                        let mut id_buf = [0u8; VID_BYTES];
+                        id_buf.copy_from_slice(&src[..VID_BYTES]);
+                        let vid = SizeType::from_le_bytes(id_buf);
+                        self.inner.version_map.set_version(vid, def_ver);
+                        serialize_entry(
+                            &mut new_posting[j * vec_info_size..(j + 1) * vec_info_size],
+                            vid,
+                            def_ver,
+                            &src[VID_BYTES..],
+                        );
+                    }
+                    if self
+                        .get_write_posting(Some(&mut ws), pid, &mut new_posting, true)
+                        .is_err()
+                    {
+                        return false;
+                    }
+                }
+            } else if vm_path.exists()
+                && self
+                    .inner
+                    .version_map
+                    .load_from_file(&vm_path, opts.dataset_rows_in_block, opts.dataset_capacity)
+                    .is_err()
+            {
+                return false;
+            }
+        }
+
+        if opts.update {
+            self.inner
+                .ensure_workers(opts.append_thread_num, opts.reassign_thread_num);
+            if self.inner.init_wal_if_enabled(opts).is_err() {
+                return false;
+            }
+        }
+
+        if opts.recovery && opts.enable_wal {
+            // Temporarily detach `self.inner.wal` during replay so replayed `add_index` / `delete`
+            // mutations do NOT re-append to and overwrite unread WAL records!
+            let wal_opt = self.inner.wal.write().take();
+            if let Some(wal) = wal_opt {
+                let Ok(mut cur_rec) = wal.start_to_scan() else {
+                    *self.inner.wal.write() = Some(wal);
+                    return false;
+                };
+                if cur_rec.is_some() {
+                    let mut ws = ExtraWorkSpace::default();
+                    self.inner.parent.init_workspace(&mut ws, false);
+                    let vec_info_size = self.inner.vec_info_size();
+                    let vec_data_size = self.inner.vec_data_size();
+                    let (vt, vdim) = if let Some(q) = self.inner.parent.quantizer() {
+                        (VectorValueType::UInt8, q.num_subvectors())
+                    } else {
+                        (T::VALUE_TYPE, opts.dim)
+                    };
+
+                    while let Some(assignment) = cur_rec {
+                        if assignment.len() >= VID_BYTES {
+                            let mut id_buf = [0u8; VID_BYTES];
+                            id_buf.copy_from_slice(&assignment[..VID_BYTES]);
+                            let vid = SizeType::from_le_bytes(id_buf);
+                            if assignment.len() == vec_info_size {
+                                let vec_bytes =
+                                    assignment[META_BYTES..META_BYTES + vec_data_size].to_vec();
+                                if let Ok(vs) = BasicVectorSet::from_bytes(vec_bytes, vt, vdim, 1) {
+                                    let _ = self.add_index(&mut ws, &vs, vid, false);
+                                    self.inner
+                                        .max_replayed_vid
+                                        .fetch_max(vid as i32, Ordering::AcqRel);
+                                }
+                            } else {
+                                self.inner.version_map.delete(vid);
+                            }
+                        }
+                        match wal.next_to_scan() {
+                            Ok(next) => cur_rec = next,
+                            Err(_) => {
+                                *self.inner.wal.write() = Some(wal);
+                                return false;
+                            }
+                        }
+                    }
+
+                    while !self.all_finished() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                *self.inner.wal.write() = Some(wal);
+            }
+        }
+
+        true
+    }
+
+    fn search_index(
+        &self,
+        ws: &mut ExtraWorkSpace,
+        query_results: &mut QueryResult,
+        mut stats: Option<&mut SearchStats>,
+        truth: Option<&BTreeSet<SizeType>>,
+        mut found: Option<&mut BTreeMap<SizeType, BTreeSet<SizeType>>>,
+        check_version_map: bool,
+    ) -> SptagResult<()> {
+        if let Some(st) = stats.as_deref_mut() {
+            st.ex_set_up_latency = 0.0;
+        }
+        if ws.posting_ids.is_empty() {
+            return Ok(());
+        }
+
+        let layer_start = Instant::now();
+        let opts = self.inner.parent.get_options_snapshot();
+        let is_tikv = opts.storage == Storage::TIKVIO;
+        let check_vm = self.inner.should_check_version_map_in_search(check_version_map);
+        let vec_info_size = self.inner.vec_info_size();
+        let vec_data_size = self.inner.vec_data_size();
+        let merge_thresh = self.inner.merge_threshold.load(Ordering::Acquire);
+
+        let read_start = Instant::now();
+        let db_ks = self.inner.db_keys(&ws.posting_ids);
+        let postings = self
+            .inner
+            .db
+            .multi_get(&db_ks, self.inner.io_timeout())
+            .map_err(|_| ErrorCode::DiskIOFail)?;
+        let read_us = read_start.elapsed().as_secs_f64() * 1_000_000.0;
+
+        let eval_target_buf: Vec<u8> = query_results
+            .quantized_target
+            .clone()
+            .unwrap_or_else(|| query_results.target.clone());
+        let eval_target: &[u8] = &eval_target_buf;
+
+        let posting_list_count = ws.posting_ids.len();
+        let mut disk_read: i32 = 0;
+        let mut disk_io: i32 = 0;
+        let mut list_elements: i32 = 0;
+        let mut comp_us: f64 = 0.0;
+        let mut vm_us: f64 = 0.0;
+        let mut vm_check_count: i32 = 0;
+
+        let mut tikv_overflow_candidates: Vec<(SizeType, f32)> = Vec::new();
+
+        for pi in 0..posting_list_count {
+            let cur_posting_id = ws.posting_ids[pi];
+            let posting_slice: &[u8] = postings
+                .get(pi)
+                .and_then(|o| o.as_deref())
+                .unwrap_or(&[]);
+            let vector_num = posting_slice.len() / vec_info_size;
+
+            disk_io += posting_slice.len().div_ceil(PAGE_SIZE) as i32;
+            disk_read += posting_slice.len() as i32;
+
+            let mut real_num = vector_num as i32;
+            list_elements += vector_num as i32;
+
+            let comp_start = Instant::now();
+            for chunk in posting_slice.chunks_exact(vec_info_size) {
+                let (vid, entry_ver, vec_bytes) = parse_entry(chunk, vec_data_size);
+                if vid < 0 {
+                    real_num -= 1;
+                    list_elements -= 1;
+                    continue;
+                }
+
+                if !is_tikv {
+                    let cur_ver = self
+                        .inner
+                        .version_map
+                        .get_version_with_policy(vid, ws.version_read_policy);
+                    if cur_ver == VERSION_DELETED {
+                        real_num -= 1;
+                        list_elements -= 1;
+                        continue;
+                    }
+                    if cur_ver != entry_ver {
+                        real_num -= 1;
+                    }
+                }
+
+                if ws.check_and_set(vid) {
+                    list_elements -= 1;
+                    continue;
+                }
+
+                let dist = self.inner.parent.compute_distance(eval_target, vec_bytes);
+                if is_tikv && check_vm {
+                    if !query_add_point(query_results, vid, dist) {
+                        tikv_overflow_candidates.push((vid, dist));
+                    } else {
+                        // Also keep in backup pool in case top-K slots are invalidated by deleted VIDs.
+                        tikv_overflow_candidates.push((vid, dist));
+                    }
+                } else {
+                    query_add_point(query_results, vid, dist);
+                }
+            }
+            comp_us += comp_start.elapsed().as_secs_f64() * 1_000_000.0;
+
+            if opts.async_merge_in_search && !opts.in_place && real_num <= merge_thresh {
+                self.inner.merge_async(cur_posting_id);
+            }
+
+            if let (Some(truth_set), Some(found_map)) = (truth, found.as_deref_mut()) {
+                for chunk in posting_slice.chunks_exact(vec_info_size) {
+                    let (vid, _, _) = parse_entry(chunk, vec_data_size);
+                    if truth_set.contains(&vid) {
+                        found_map.entry(cur_posting_id).or_default().insert(vid);
+                    }
+                }
+            }
+        }
+
+        // TiKV post-heap batch version validation
+        if is_tikv && check_vm {
+            let fetch_count = query_results.result_num.min(query_results.results.len());
+            let mut candidate_vids = Vec::with_capacity(fetch_count);
+            for res in &query_results.results[..fetch_count] {
+                if res.vid >= 0 {
+                    candidate_vids.push(res.vid);
+                }
+            }
+
+            if !candidate_vids.is_empty() {
+                let vm_start = Instant::now();
+                let contains = self.contain_samples(&candidate_vids, ws.version_read_policy);
+                vm_us += vm_start.elapsed().as_secs_f64() * 1_000_000.0;
+                vm_check_count += candidate_vids.len() as i32;
+
+                let mut had_deleted = false;
+                let mut survived_pairs: Vec<(SizeType, f32)> = Vec::with_capacity(fetch_count);
+                let mut vid_idx = 0usize;
+                for res in &mut query_results.results[..fetch_count] {
+                    if res.vid >= 0 {
+                        let keep = contains.get(vid_idx).copied().unwrap_or(0) != 0;
+                        vid_idx += 1;
+                        if keep {
+                            survived_pairs.push((res.vid, res.dist));
+                        } else {
+                            res.vid = -1;
+                            res.dist = MAX_DIST;
+                            had_deleted = true;
+                        }
+                    }
+                }
+
+                // Backfill if deleted candidates evicted live candidates out of the top-K heap.
+                if had_deleted && tikv_overflow_candidates.len() > candidate_vids.len() {
+                    let checked_set: HashSet<SizeType> = candidate_vids.into_iter().collect();
+                    let mut remaining: Vec<(SizeType, f32)> = tikv_overflow_candidates
+                        .into_iter()
+                        .filter(|&(v, _)| !checked_set.contains(&v))
+                        .collect();
+                    remaining.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+                    let mut cursor = 0usize;
+                    let batch_sz = fetch_count.max(16);
+                    while survived_pairs.len() < fetch_count && cursor < remaining.len() {
+                        let end = (cursor + batch_sz).min(remaining.len());
+                        let next_ids: Vec<SizeType> =
+                            remaining[cursor..end].iter().map(|&(v, _)| v).collect();
+                        let vm_b_start = Instant::now();
+                        let next_ok = self.contain_samples(&next_ids, ws.version_read_policy);
+                        vm_us += vm_b_start.elapsed().as_secs_f64() * 1_000_000.0;
+                        vm_check_count += next_ids.len() as i32;
+                        for (&(v, d), &ok) in
+                            remaining[cursor..end].iter().zip(next_ok.iter())
+                        {
+                            if ok != 0 {
+                                survived_pairs.push((v, d));
+                                if survived_pairs.len() >= fetch_count {
+                                    break;
+                                }
+                            }
+                        }
+                        cursor = end;
+                    }
+
+                    query_results.reset();
+                    for (v, d) in survived_pairs {
+                        query_add_point(query_results, v, d);
+                    }
+                }
+                query_sort_result(query_results);
+            }
+        }
+
+        let layer_total_ms = layer_start.elapsed().as_secs_f64() * 1000.0;
+        if let Some(st) = stats {
+            let comp_ms = comp_us / 1000.0;
+            let read_ms = read_us / 1000.0;
+            let vm_ms = vm_us / 1000.0;
+            let disk_kb = disk_read / 1024;
+            st.comp_latency += comp_ms;
+            st.disk_read_latency += read_ms;
+            st.version_map_latency += vm_ms;
+            st.total_list_elements_count += list_elements;
+            st.disk_io_count += disk_io;
+            st.disk_access_count += disk_kb;
+            if SearchStats::is_valid_breakdown_layer(self.inner.layer) {
+                let l = self.inner.layer;
+                st.layer_posting_read_latency[l] += read_ms;
+                st.layer_comp_latency[l] += comp_ms;
+                st.layer_version_map_latency[l] += vm_ms;
+                st.layer_total_latency[l] += layer_total_ms;
+                st.layer_posting_count[l] += posting_list_count as i32;
+                st.layer_list_elements_count[l] += list_elements;
+                st.layer_version_check_count[l] += vm_check_count;
+                st.layer_disk_access_count[l] += disk_kb;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn search_index_iterative_scan(
+        &self,
+        ws: &mut ExtraWorkSpace,
+        query_results: &QueryResult,
+        out_results: &mut Vec<BasicResult>,
+        check_version_map: bool,
+    ) -> SptagResult<()> {
+        if ws.posting_ids.is_empty() {
+            return Ok(());
+        }
+
+        let opts = self.inner.parent.get_options_snapshot();
+        let is_tikv = opts.storage == Storage::TIKVIO;
+        let check_vm = self.inner.should_check_version_map_in_search(check_version_map);
+        let vec_info_size = self.inner.vec_info_size();
+        let vec_data_size = self.inner.vec_data_size();
+        let max_id = opts.max_id.max(1);
+
+        let db_ks = self.inner.db_keys(&ws.posting_ids);
+        let postings = self
+            .inner
+            .db
+            .multi_get(&db_ks, self.inner.io_timeout())
+            .map_err(|_| ErrorCode::DiskIOFail)?;
+
+        let eval_target = query_results
+            .quantized_target
+            .as_deref()
+            .unwrap_or(&query_results.target);
+
+        let result_start = out_results.len();
+        let mut candidate_vids = Vec::new();
+
+        for posting_opt in postings {
+            let Some(posting_bytes) = posting_opt else {
+                continue;
+            };
+            for chunk in posting_bytes.chunks_exact(vec_info_size) {
+                let (vid, _, vec_bytes) = parse_entry(chunk, vec_data_size);
+                if vid < 0 || vid >= max_id {
+                    return Err(ErrorCode::KeyOverFlow);
+                }
+                if !is_tikv && self.inner.version_map.deleted_with_policy(vid, ws.version_read_policy) {
+                    continue;
+                }
+                if ws.check_and_set(vid) {
+                    continue;
+                }
+
+                let dist = self.inner.parent.compute_distance(eval_target, vec_bytes);
+                out_results.push(BasicResult::new(vid, dist));
+                if is_tikv && check_vm {
+                    candidate_vids.push(vid);
+                }
+            }
+        }
+
+        if is_tikv && check_vm && !candidate_vids.is_empty() {
+            let contains = self.contain_samples(&candidate_vids, ws.version_read_policy);
+            let mut write_idx = result_start;
+            for read_idx in result_start..out_results.len() {
+                let ver_idx = read_idx - result_start;
+                if contains.get(ver_idx).copied().unwrap_or(0) != 0 {
+                    if write_idx != read_idx {
+                        out_results[write_idx] = out_results[read_idx].clone();
+                    }
+                    write_idx += 1;
+                }
+            }
+            out_results.truncate(write_idx);
+        }
+
+        Ok(())
+    }
+
+    fn search_iterative_next(
+        &self,
+        ws: &mut ExtraWorkSpace,
+        head_results: &QueryResult,
+        query_results: &mut QueryResult,
+    ) -> SptagResult<()> {
+        if ws.pi == 0 && ws.offset == 0 && ws.ri == 0 {
+            self.search_index_without_parsing(ws)?;
+        }
+        self.search_next_in_posting(ws, head_results, query_results)
+    }
+
+    fn search_index_without_parsing(&self, ws: &mut ExtraWorkSpace) -> SptagResult<()> {
+        if ws.posting_ids.is_empty() {
+            return Ok(());
+        }
+        let db_ks = self.inner.db_keys(&ws.posting_ids);
+        let mut last_err = ErrorCode::Undefined;
+        for _ in 0..2 {
+            match self.inner.db.multi_get(&db_ks, self.inner.io_timeout()) {
+                Ok(postings) => {
+                    if ws.page_buffers.len() < postings.len() {
+                        ws.page_buffers.resize_with(postings.len(), Vec::new);
+                    }
+                    for (i, p_opt) in postings.into_iter().enumerate() {
+                        ws.page_buffers[i] = p_opt.unwrap_or_default();
+                    }
+                    return Ok(());
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    fn search_next_in_posting(
+        &self,
+        ws: &mut ExtraWorkSpace,
+        head_results: &QueryResult,
+        query_results: &mut QueryResult,
+    ) -> SptagResult<()> {
+        let vec_info_size = self.inner.vec_info_size();
+        let vec_data_size = self.inner.vec_data_size();
+        let eval_target_buf: Vec<u8> = query_results
+            .quantized_target
+            .clone()
+            .unwrap_or_else(|| query_results.target.clone());
+        let eval_target: &[u8] = &eval_target_buf;
+
+        let mut found_result = false;
+
+        while !found_result && ws.pi < ws.posting_ids.len() {
+            if let Some(head) = head_results.results.get(ws.ri) {
+                if head.vid != -1 && ws.ri <= ws.pi {
+                    ws.ri += 1;
+                    if !self.inner.version_map.deleted(head.vid) && !ws.check_and_set(head.vid) {
+                        let passes = match &ws.filter_func {
+                            Some(f) => {
+                                let m = self
+                                    .inner
+                                    .parent
+                                    .get_metadata_bytes(head.vid)
+                                    .unwrap_or_default();
+                                f(&m)
+                            }
+                            None => true,
+                        };
+                        if passes {
+                            query_add_point(query_results, head.vid, head.dist);
+                            found_result = true;
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            let vec_num = ws
+                .page_buffers
+                .get(ws.pi)
+                .map_or(0, |b| b.len() / vec_info_size);
+            while ws.offset < vec_num {
+                let idx = ws.offset;
+                ws.offset += 1;
+                let (vid, _, dist) = {
+                    let buf = &ws.page_buffers[ws.pi];
+                    let chunk = &buf[idx * vec_info_size..(idx + 1) * vec_info_size];
+                    let (vid, ver, vec_bytes) = parse_entry(chunk, vec_data_size);
+                    if vid < 0 {
+                        return Err(ErrorCode::KeyOverFlow);
+                    }
+                    let d = self.inner.parent.compute_distance(eval_target, vec_bytes);
+                    (vid, ver, d)
+                };
+                if self.inner.version_map.deleted(vid) {
+                    continue;
+                }
+                if ws.check_and_set(vid) {
+                    continue;
+                }
+                if let Some(ref f) = ws.filter_func {
+                    let m = self
+                        .inner
+                        .parent
+                        .get_metadata_bytes(vid)
+                        .unwrap_or_default();
+                    if !f(&m) {
+                        continue;
+                    }
+                }
+                query_add_point(query_results, vid, dist);
+                found_result = true;
+                break;
+            }
+            if ws.offset >= vec_num {
+                ws.pi += 1;
+                ws.offset = 0;
+            }
+        }
+
+        while !found_result {
+            let Some(head) = head_results.results.get(ws.ri) else {
+                break;
+            };
+            if head.vid == -1 {
+                break;
+            }
+            ws.ri += 1;
+            if !self.inner.version_map.deleted(head.vid) && !ws.check_and_set(head.vid) {
+                let passes = match &ws.filter_func {
+                    Some(f) => {
+                        let m = self
+                            .inner
+                            .parent
+                            .get_metadata_bytes(head.vid)
+                            .unwrap_or_default();
+                        f(&m)
+                    }
+                    None => true,
+                };
+                if passes {
+                    query_add_point(query_results, head.vid, head.dist);
+                    found_result = true;
+                }
+            }
+        }
+
+        if found_result {
+            query_sort_result(query_results);
+            Ok(())
+        } else {
+            Err(ErrorCode::VectorNotFound)
+        }
+    }
+
+    fn build_index(
+        &self,
+        reader: &dyn VectorSetReader,
+        head_index: Arc<dyn VectorIndex>,
+        opts: &mut Options,
+        head_local_to_global: &[SizeType],
+        head_global_to_local: &DashMap<SizeType, SizeType>,
+        local_to_global: &[SizeType],
+        upper_bound: SizeType,
+    ) -> bool {
+        if opts.head_id_file.is_empty() {
+            return false;
+        }
+        if self.inner.layer > 0 && local_to_global.is_empty() {
+            return false;
+        }
+
+        let Ok(mut all_vectors) = reader.get_all_vectors() else {
+            return false;
+        };
+        let mut full_count = all_vectors.count();
+        if upper_bound > 0 && upper_bound < full_count {
+            full_count = upper_bound;
+        }
+        if full_count <= 0 {
+            return false;
+        }
+
+        let per_vec_bytes = all_vectors.per_vector_data_size();
+        self.inner
+            .vector_data_size
+            .store(per_vec_bytes, Ordering::Release);
+        self.inner
+            .vector_info_size
+            .store(META_BYTES + per_vec_bytes, Ordering::Release);
+        self.inner.refresh_limits_from_options(opts);
+
+        if opts.dist_calc_method == crate::Core::DistCalcMethod::Cosine
+            && !reader.is_normalized()
+            && head_index.get_quantizer().is_none()
+        {
+            all_vectors.normalize(opts.ssd_number_of_threads.max(1) as usize);
+        }
+
+        let replica_cap = opts.replica_count.max(1) as usize;
+        let candidate_num = opts.internal_result_num.max(1) as usize;
+        let num_threads = opts.ssd_number_of_threads.max(1) as usize;
+        let head_count = head_index.get_num_samples().max(0) as usize;
+        if head_count == 0 || head_local_to_global.len() < head_count {
+            return false;
+        }
+
+        let total_edges = (full_count as usize) * replica_cap;
+        let mut selections = vec![Edge::default(); total_edges];
+        let batches = opts.batches.max(1) as SizeType;
+        let batch_size = (full_count + batches - 1) / batches;
+        let empty_except: HashSet<SizeType> = HashSet::new();
+
+        let mut replica_counts = vec![0i32; full_count as usize];
+        let mut posting_list_sizes = vec![0usize; head_count];
+
+        for b in 0..batches {
+            let start = b * batch_size;
+            let end = (start + batch_size).min(full_count);
+            if end <= start {
+                break;
+            }
+            let b_count = end - start;
+            let byte_start = (start as usize) * per_vec_bytes;
+            let byte_end = (end as usize) * per_vec_bytes;
+            let edge_start = (start as usize) * replica_cap;
+            let edge_end = (end as usize) * replica_cap;
+
+            approximate_rng(
+                head_index.as_ref(),
+                &all_vectors.data()[byte_start..byte_end],
+                b_count,
+                per_vec_bytes,
+                &empty_except,
+                candidate_num,
+                &mut selections[edge_start..edge_end],
+                replica_cap,
+                num_threads,
+                opts.rng_factor,
+            );
+
+            for local_j in start..end {
+                let ju = local_j as usize;
+                let base_off = ju * replica_cap;
+                for r in 0..replica_cap {
+                    let node = selections[base_off + r].node;
+                    if node == MAX_SIZE || node < 0 || (node as usize) >= head_count {
+                        break;
+                    }
+                    posting_list_sizes[node as usize] += 1;
+                    selections[base_off + r].tonode = local_j;
+                    replica_counts[ju] += 1;
+                }
+            }
+        }
+
+        sort_selections(&mut selections);
+
+        let posting_limit = self.inner.posting_limit();
+        let buffer_limit = self.inner.buffer_limit();
+        let relax_limit = posting_limit + buffer_limit;
+
+        let mut zero_replica_set: BTreeSet<SizeType> = BTreeSet::new();
+        for local_j in 0..(full_count as usize) {
+            if replica_counts[local_j] == 0 {
+                zero_replica_set.insert(local_j as SizeType);
+            }
+        }
+
+        for i in 0..head_count {
+            if posting_list_sizes[i] <= relax_limit {
+                continue;
+            }
+            let head_node = i as SizeType;
+            let select_idx = selections.partition_point(|e| e.node < head_node);
+            for drop_off in relax_limit..posting_list_sizes[i] {
+                if let Some(edge) = selections.get(select_idx + drop_off) {
+                    if edge.node == head_node
+                        && edge.tonode >= 0
+                        && (edge.tonode as usize) < replica_counts.len()
+                    {
+                        let t = edge.tonode as usize;
+                        replica_counts[t] -= 1;
+                        if replica_counts[t] <= 0 {
+                            zero_replica_set.insert(edge.tonode);
+                        }
+                    }
+                }
+            }
+            posting_list_sizes[i] = relax_limit;
+        }
+
+        // Initialize VersionMap (`bbb454c` semantics: 0xff alive on layer 0, 0xfe default deleted on layer > 0)
+        if self.inner.is_distributed_vm {
+            let max_gid = if !local_to_global.is_empty() {
+                local_to_global
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(0)
+                    .max(opts.vector_size - 1)
+                    + 1
+            } else {
+                opts.vector_size.max(full_count)
+            };
+            let gids_opt = if self.inner.layer > 0 {
+                Some(local_to_global)
+            } else {
+                None
+            };
+            if self
+                .inner
+                .version_map
+                .initialize(
+                    max_gid,
+                    opts.dataset_rows_in_block,
+                    opts.dataset_capacity,
+                    gids_opt,
+                )
+                .is_err()
+            {
+                return false;
+            }
+        } else {
+            let def_ver = self.inner.version_map.default_version();
+            if !local_to_global.is_empty() {
+                for &gid in local_to_global {
+                    if self.inner.version_map.deleted(gid) {
+                        self.inner.version_map.set_version(gid, def_ver);
+                    }
+                }
+            } else {
+                let target_n = opts.vector_size.max(full_count);
+                for vid in 0..target_n {
+                    if self.inner.version_map.deleted(vid) {
+                        self.inner.version_map.set_version(vid, def_ver);
+                    }
+                }
+            }
+        }
+
+        // Map `head_local_to_global` through `local_to_global` when `layer > 0`
+        let mut head_to_global: Vec<SizeType> = Vec::with_capacity(head_count);
+        if !local_to_global.is_empty() {
+            head_global_to_local.clear();
+            for (i, &local_hid) in head_local_to_global.iter().take(head_count).enumerate() {
+                if local_hid < 0 || (local_hid as usize) >= local_to_global.len() {
+                    return false;
+                }
+                let gid = local_to_global[local_hid as usize];
+                head_to_global.push(gid);
+                head_global_to_local.entry(gid).or_insert(i as SizeType);
+            }
+        } else {
+            head_to_global.extend_from_slice(&head_local_to_global[..head_count]);
+        }
+
+        self.inner.posting_sizes.initialize(
+            head_count as SizeType,
+            opts.dataset_rows_in_block,
+            opts.dataset_capacity,
+        );
+        self.inner.head_vectors.clear();
+
+        // Write down all postings in parallel across `num_threads` workers
+        let vec_info_size = self.inner.vec_info_size();
+        let next_head = AtomicUsize::new(0);
+        let write_failed = AtomicBool::new(false);
+        let evicted_zero: Mutex<Vec<SizeType>> = Mutex::new(Vec::new());
+        let timeout = self.inner.io_timeout();
+        let use_cas_init = opts.storage == Storage::TIKVIO && !opts.use_multi_chunk_posting;
+
+        let workers = num_threads.min(head_count).max(1);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let next_ref = &next_head;
+                let failed_ref = &write_failed;
+                let selections_ref = &selections;
+                let p_sizes_ref = &posting_list_sizes;
+                let h2g_ref = &head_to_global;
+                let all_vecs_ref = &all_vectors;
+                let head_idx_ref = &head_index;
+                let evicted_ref = &evicted_zero;
+                s.spawn(move || loop {
+                    if failed_ref.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let index = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if index >= head_count {
+                        break;
+                    }
+                    let head_node = index as SizeType;
+                    let posting_id = h2g_ref[index];
+                    let count = p_sizes_ref[index];
+                    let select_idx = selections_ref.partition_point(|e| e.node < head_node);
+
+                    let mut posting_bytes = vec![0u8; count * vec_info_size];
+                    let mut has_head = false;
+                    let mut last_local_id: SizeType = -1;
+
+                    for j in 0..count {
+                        let edge = &selections_ref[select_idx + j];
+                        if edge.node != head_node {
+                            failed_ref.store(true, Ordering::Release);
+                            return;
+                        }
+                        let local_id = edge.tonode;
+                        if !local_to_global.is_empty()
+                            && (local_id < 0 || (local_id as usize) >= local_to_global.len())
+                        {
+                            failed_ref.store(true, Ordering::Release);
+                            return;
+                        }
+                        let full_id = if !local_to_global.is_empty() {
+                            local_to_global[local_id as usize]
+                        } else {
+                            local_id
+                        };
+                        if full_id == posting_id {
+                            has_head = true;
+                        }
+                        last_local_id = local_id;
+                        let ver = self.inner.version_map.get_version(full_id);
+                        let Some(vec_slice) = all_vecs_ref.get_vector(local_id) else {
+                            failed_ref.store(true, Ordering::Release);
+                            return;
+                        };
+                        serialize_entry(
+                            &mut posting_bytes[j * vec_info_size..(j + 1) * vec_info_size],
+                            full_id,
+                            ver,
+                            vec_slice,
+                        );
+                    }
+
+                    let Some(head_sample) = head_idx_ref.get_sample_bytes(head_node) else {
+                        failed_ref.store(true, Ordering::Release);
+                        return;
+                    };
+                    self.inner
+                        .head_vectors
+                        .insert(posting_id, head_sample.clone());
+
+                    let mut final_count = count;
+                    if !has_head {
+                        let head_ver = self.inner.version_map.get_version(posting_id);
+                        if final_count < relax_limit {
+                            posting_bytes.resize((final_count + 1) * vec_info_size, 0);
+                            serialize_entry(
+                                &mut posting_bytes
+                                    [final_count * vec_info_size..(final_count + 1) * vec_info_size],
+                                posting_id,
+                                head_ver,
+                                &head_sample,
+                            );
+                            final_count += 1;
+                        } else if final_count > 0 {
+                            if last_local_id >= 0 {
+                                evicted_ref.lock().push(last_local_id);
+                            }
+                            serialize_entry(
+                                &mut posting_bytes[(final_count - 1) * vec_info_size
+                                    ..final_count * vec_info_size],
+                                posting_id,
+                                head_ver,
+                                &head_sample,
+                            );
+                        }
+                    }
+
+                    self.inner
+                        .posting_sizes
+                        .update_size(head_node, final_count as i32);
+
+                    let db_k = self.inner.db_key(posting_id);
+                    let write_res = if use_cas_init {
+                        self.inner
+                            .db
+                            .merge_with_cas(db_k, &posting_bytes, timeout)
+                            .map(|_| ())
+                    } else {
+                        self.inner.db.put(db_k, &posting_bytes, timeout)
+                    };
+                    if write_res.is_err() {
+                        failed_ref.store(true, Ordering::Release);
+                        return;
+                    }
+                });
+            }
+        });
+
+        if write_failed.load(Ordering::Acquire) {
+            return false;
+        }
+
+        for evicted_local in evicted_zero.into_inner() {
+            let idx = evicted_local as usize;
+            if idx < replica_counts.len() {
+                replica_counts[idx] -= 1;
+                if replica_counts[idx] <= 0 {
+                    zero_replica_set.insert(evicted_local);
+                }
+            }
+        }
+
+        // Persist `head_to_global` to `head_id_file` (especially critical for multi-layer mapping!)
+        let index_dir = Path::new(&opts.index_directory);
+        if !opts.index_directory.is_empty() && opts.index_directory != ":memory:" {
+            let _ = fs::create_dir_all(index_dir);
+            let head_id_ds = Dataset::<SizeType>::with_shape(
+                head_to_global.len() as SizeType,
+                1,
+                opts.dataset_rows_in_block,
+                opts.dataset_capacity,
+                Some(&head_to_global),
+            );
+            if head_id_ds
+                .save_to_file(&index_dir.join(&opts.head_id_file))
+                .is_err()
+            {
+                return false;
+            }
+        }
+
+        // Refill zero-replica vectors when `opts.update && !opts.allow_zero_replica`
+        if opts.update && !opts.allow_zero_replica && !zero_replica_set.is_empty() {
+            self.inner
+                .ensure_workers(opts.append_thread_num, opts.reassign_thread_num);
+            let disable_split =
+                opts.storage == Storage::TIKVIO && !opts.global_id_path.is_empty();
+            let mut ws = ExtraWorkSpace::default();
+            self.inner.parent.init_workspace(&mut ws, false);
+            let vt = all_vectors.value_type();
+            let vdim = all_vectors.dimension();
+
+            for local_id in zero_replica_set {
+                let global_id = if !local_to_global.is_empty() {
+                    local_to_global[local_id as usize]
+                } else {
+                    local_id
+                };
+                let Some(vec_slice) = all_vectors.get_vector(local_id) else {
+                    return false;
+                };
+                let Ok(single_vs) = BasicVectorSet::from_bytes(vec_slice.to_vec(), vt, vdim, 1)
+                else {
+                    return false;
+                };
+                if self
+                    .add_index(&mut ws, &single_vs, global_id, disable_split)
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+
+            while !self.all_finished() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            if opts.storage == Storage::FILEIO && !opts.global_id_path.is_empty() {
+                let _ = self.refine_index();
+            }
+
+            if !opts.index_directory.is_empty() && opts.index_directory != ":memory:" {
+                let head_folder = index_dir.join(&opts.head_index_folder);
+                if head_index.save_index_to_folder(&head_folder).is_err() {
+                    return false;
+                }
+                if let Ok(cur_mapping) =
+                    self.inner.parent.get_head_index_mapping(self.inner.layer + 1)
+                {
+                    let ds = Dataset::<SizeType>::with_shape(
+                        cur_mapping.len() as SizeType,
+                        1,
+                        opts.dataset_rows_in_block,
+                        opts.dataset_capacity,
+                        Some(&cur_mapping),
+                    );
+                    let _ = ds.save_to_file(&index_dir.join(&opts.head_id_file));
+                }
+            }
+        }
+
+        if !opts.index_directory.is_empty() && opts.index_directory != ":memory:" {
+            let vm_file = index_dir.join(format!("{}_{}", opts.delete_id_file, self.inner.layer));
+            if self.inner.version_map.save_to_file(&vm_file).is_err() {
+                return false;
+            }
+            let ssd_info = index_dir.join(format!("{}_{}", opts.ssd_info_file, self.inner.layer));
+            let _ = self.inner.posting_sizes.save_to_file(&ssd_info);
+            if opts.storage == Storage::FILEIO {
+                let _ = self.inner.db.checkpoint(&opts.index_directory);
+            }
+        } else if self.inner.is_distributed_vm {
+            let _ = self.inner.version_map.save_to_file(Path::new(""));
+        }
+
+        true
+    }
+
+    fn refine_index(&self) -> SptagResult<()> {
+        let vec_info_size = self.inner.vec_info_size();
+        let vec_data_size = self.inner.vec_data_size();
+        let merge_thresh = self.inner.merge_threshold.load(Ordering::Acquire).max(0) as usize;
+        let timeout = self.inner.io_timeout();
+        let def_ver = self.inner.version_map.default_version();
+
+        for iteration in 0..2 {
+            while !self.all_finished() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            let global_ids = self
+                .inner
+                .parent
+                .get_head_index_mapping(self.inner.layer + 1)?;
+            let mut to_merge: Vec<SizeType> = Vec::new();
+
+            for &gid in &global_ids {
+                let lock_arc = self.inner.rw_locks.get(gid);
+                let _wg = lock_arc.write();
+                let Some(posting) = self.inner.db.get(self.inner.db_key(gid), timeout)? else {
+                    continue;
+                };
+
+                let mut compacted = Vec::with_capacity(posting.len());
+                let mut vec_count = 0usize;
+                let mut head_vec_opt: Option<Vec<u8>> = None;
+                let mut has_head = false;
+
+                for chunk in posting.chunks_exact(vec_info_size) {
+                    let (vid, ver, vec_slice) = parse_entry(chunk, vec_data_size);
+                    if vid == gid {
+                        head_vec_opt = Some(vec_slice.to_vec());
+                    }
+                    if self.inner.version_map.deleted(vid)
+                        || self.inner.version_map.get_version(vid) != ver
+                    {
+                        continue;
+                    }
+                    if vid == gid {
+                        has_head = true;
+                    }
+                    let mut entry = chunk.to_vec();
+                    entry[VID_BYTES] = def_ver;
+                    compacted.extend_from_slice(&entry);
+                    vec_count += 1;
+                }
+
+                if head_vec_opt.is_none() {
+                    head_vec_opt = self.inner.get_head_stored_vector(gid);
+                }
+                if !has_head {
+                    if let Some(ref hvec) = head_vec_opt {
+                        let mut h_entry = vec![0u8; vec_info_size];
+                        serialize_entry(&mut h_entry, gid, def_ver, hvec);
+                        compacted.extend_from_slice(&h_entry);
+                        vec_count += 1;
+                    }
+                }
+
+                if vec_count <= merge_thresh {
+                    to_merge.push(gid);
+                }
+                self.inner
+                    .db
+                    .put(self.inner.db_key(gid), &compacted, timeout)?;
+            }
+
+            let contained = self.inner.version_map.get_contained_ids()?;
+            for id in contained {
+                if !self.inner.version_map.deleted(id) {
+                    self.inner.version_map.set_version(id, def_ver);
+                }
+            }
+
+            if !to_merge.is_empty() && iteration == 0 {
+                for gid in to_merge {
+                    self.inner.merge_async(gid);
+                }
+            }
+        }
+
+        let opts = self.inner.parent.get_options_snapshot();
+        if !opts.index_directory.is_empty() && opts.index_directory != ":memory:" {
+            self.checkpoint(&opts.index_directory)?;
+        }
+        Ok(())
+    }
+
+    fn add_index(
+        &self,
+        ws: &mut ExtraWorkSpace,
+        vector_set: &BasicVectorSet,
+        begin: SizeType,
+        disable_split: bool,
+    ) -> SptagResult<()> {
+        let count = vector_set.count();
+        if count <= 0 {
+            return Ok(());
+        }
+
+        let opts = self.inner.parent.get_options_snapshot();
+        let vec_info_size = self.inner.vec_info_size();
+        let def_ver = self.inner.version_map.default_version();
+
+        // Advance `TikvVersionMap` layer-0 count in a single metadata write (`bbb454c` `0xff` default alive!).
+        if self.inner.is_distributed_vm && self.inner.layer == 0 {
+            let cur_cnt = self.inner.version_map.count();
+            let needed_end = begin + count;
+            if needed_end > cur_cnt {
+                self.inner
+                    .version_map
+                    .add_batch(needed_end - cur_cnt, false)?;
+            }
+        }
+
+        let wal_opt = if opts.enable_wal {
+            self.inner.wal.read().clone()
+        } else {
+            None
+        };
+
+        let mut head_appends: HashMap<SizeType, Vec<u8>> = HashMap::new();
+
+        for v in 0..count {
+            let vid = begin + v;
+            if self.inner.version_map.deleted(vid) {
+                self.inner.version_map.set_version(vid, def_ver);
+            }
+            let ver = self.inner.version_map.get_version(vid);
+            let raw_vec = vector_set
+                .get_vector(v)
+                .ok_or(ErrorCode::DimensionSizeMismatch)?;
+
+            let encoded_buf;
+            let stored_vec: &[u8] = if let Some(q) = self.inner.parent.quantizer() {
+                let sub_u = q.num_subvectors().max(1) as usize;
+                if raw_vec.len() == sub_u {
+                    raw_vec
+                } else {
+                    let mut tmp = vec![0u8; sub_u];
+                    q.quantize_vector(raw_vec, &mut tmp, false);
+                    encoded_buf = tmp;
+                    &encoded_buf
+                }
+            } else {
+                raw_vec
+            };
+
+            let (_, selections) = self.inner.rng_selection(ws, stored_vec, -1)?;
+
+            let mut entry = vec![0u8; vec_info_size];
+            serialize_entry(&mut entry, vid, ver, stored_vec);
+
+            if let Some(ref wal) = wal_opt {
+                wal.put_assignment(&entry)?;
+            }
+
+            for sel in &selections {
+                head_appends
+                    .entry(sel.vid)
+                    .or_default()
+                    .extend_from_slice(&entry);
+            }
+        }
+
+        if let Some(ref wal) = wal_opt {
+            wal.db().force_compaction();
+        }
+
+        if opts.storage == Storage::TIKVIO {
+            return self.inner.batch_append(ws, &head_appends, disable_split);
+        }
+
+        for (head_id, posting_bytes) in head_appends {
+            let append_num = posting_bytes.len() / vec_info_size;
+            self.inner.append(
+                ws,
+                head_id,
+                append_num,
+                &posting_bytes,
+                0,
+                disable_split,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn delete_index(&self, id: SizeType) -> SptagResult<()> {
+        let opts = self.inner.parent.get_options_snapshot();
+        if opts.enable_wal {
+            if let Some(wal) = self.inner.wal.read().clone() {
+                wal.put_assignment(&id.to_le_bytes())?;
+                wal.db().force_compaction();
+            }
+        }
+        if self.inner.version_map.delete(id) {
+            Ok(())
+        } else {
+            Err(ErrorCode::VectorNotFound)
+        }
+    }
+
+    fn reset_index(&self, id: SizeType) -> SptagResult<()> {
+        let def_ver = self.inner.version_map.default_version();
+        self.inner.version_map.set_version(id, def_ver);
+        Ok(())
+    }
+
+    fn get_num_samples(&self) -> SizeType {
+        self.inner.version_map.count()
+    }
+
+    fn contain_sample(&self, idx: SizeType) -> bool {
+        self.contain_sample_with_policy(idx, VersionReadPolicy::UseCache)
+    }
+
+    fn contain_sample_with_policy(&self, idx: SizeType, policy: VersionReadPolicy) -> bool {
+        if idx < 0 {
+            return false;
+        }
+        !self.inner.version_map.deleted_with_policy(idx, policy)
+    }
+
+    fn contain_samples(&self, ids: &[SizeType], policy: VersionReadPolicy) -> Vec<u8> {
+        let mut contains = vec![0u8; ids.len()];
+        if ids.is_empty() {
+            return contains;
+        }
+        let mut valid_ids = Vec::with_capacity(ids.len());
+        let mut valid_indices = Vec::with_capacity(ids.len());
+        for (i, &id) in ids.iter().enumerate() {
+            if id >= 0 {
+                valid_ids.push(id);
+                valid_indices.push(i);
+            }
+        }
+        if valid_ids.is_empty() {
+            return contains;
+        }
+        let versions = self.inner.version_map.batch_get_versions(&valid_ids, policy);
+        for (idx_pos, ver) in valid_indices.into_iter().zip(versions.into_iter()) {
+            contains[idx_pos] = u8::from(ver != VERSION_DELETED);
+        }
+        contains
+    }
+
+    fn get_num_deleted(&self) -> SizeType {
+        self.inner.version_map.get_delete_count()
+    }
+
+    fn get_contained_ids(&self) -> SptagResult<Vec<SizeType>> {
+        self.inner.version_map.get_contained_ids()
+    }
+
+    fn all_finished(&self) -> bool {
+        if !*self.inner.pool_initialized.lock() {
+            return true;
+        }
+        let split_clear = self.inner.split_pool.all_clear();
+        let reassign_clear = if self.inner.use_separate_reassign_pool.load(Ordering::Acquire) {
+            self.inner.reassign_pool.all_clear()
+        } else {
+            true
+        };
+        split_clear
+            && reassign_clear
+            && self.inner.split_jobs_in_flight.load(Ordering::SeqCst) == 0
+            && self.inner.merge_jobs_in_flight.load(Ordering::SeqCst) == 0
+            && self.inner.append_jobs_in_flight.load(Ordering::SeqCst) == 0
+            && self.inner.reassign_jobs_in_flight.load(Ordering::SeqCst) == 0
+    }
+
+    fn force_compaction(&self) {
+        self.inner.db.force_compaction();
+    }
+
+    fn get_num_blocks(&self) -> i64 {
+        self.inner.db.get_num_blocks()
+    }
+
+    fn get_index_stats(&self, _finished_insert: i32, _cost: bool, reset: bool) {
+        if reset {
+            self.inner.stats.reset_counters();
+        }
+    }
+
+    fn check_posting(
+        &self,
+        posting_id: SizeType,
+        _visited: Option<&mut Vec<u8>>,
+        _ws: Option<&mut ExtraWorkSpace>,
+    ) -> SptagResult<()> {
+        if posting_id < 0 {
+            return Err(ErrorCode::KeyOverFlow);
+        }
+        let Some(posting) = self
+            .inner
+            .db
+            .get(self.inner.db_key(posting_id), self.inner.io_timeout())?
+        else {
+            return Err(ErrorCode::KeyNotFound);
+        };
+        let vec_info_size = self.inner.vec_info_size();
+        if posting.is_empty() || posting.len() % vec_info_size != 0 {
+            return Err(ErrorCode::PostingSizeError);
+        }
+        if !posting_contains_head(&posting, posting_id, vec_info_size) {
+            return Err(ErrorCode::Fail);
+        }
+        Ok(())
+    }
+
+    fn get_write_posting(
+        &self,
+        _ws: Option<&mut ExtraWorkSpace>,
+        pid: SizeType,
+        posting: &mut Vec<u8>,
+        write: bool,
+    ) -> SptagResult<()> {
+        let db_k = self.inner.db_key(pid);
+        let timeout = self.inner.io_timeout();
+        if write {
+            self.inner.db.put(db_k, posting, timeout)?;
+            Ok(())
+        } else {
+            let data = self.inner.db.get(db_k, timeout)?.unwrap_or_default();
+            *posting = data;
+            Ok(())
+        }
+    }
+
+    fn checkpoint(&self, prefix: &str) -> SptagResult<()> {
+        while !self.all_finished() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.inner.async_status.store(0, Ordering::Relaxed);
+
+        let opts = self.inner.parent.get_options_snapshot();
+        if !prefix.is_empty() && prefix != ":memory:" {
+            let dir = Path::new(prefix);
+            fs::create_dir_all(dir).map_err(|_| ErrorCode::FailedCreateFile)?;
+            let vm_file = dir.join(format!("{}_{}", opts.delete_id_file, self.inner.layer));
+            self.inner.version_map.save_to_file(&vm_file)?;
+        } else if self.inner.is_distributed_vm {
+            self.inner.version_map.save_to_file(Path::new(""))?;
+        }
+
+        self.inner.db.checkpoint(prefix)?;
+
+        if opts.enable_wal {
+            if let Some(wal) = self.inner.wal.read().clone() {
+                wal.clear_previous_record()?;
+                wal.db().force_compaction();
+            }
+        }
+        Ok(())
+    }
+}
+
