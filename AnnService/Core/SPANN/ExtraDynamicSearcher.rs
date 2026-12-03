@@ -2800,9 +2800,27 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         let write_failed = AtomicBool::new(false);
         let evicted_zero: Mutex<Vec<SizeType>> = Mutex::new(Vec::new());
         let timeout = self.inner.io_timeout();
-        let use_cas_init = opts.storage == Storage::TIKVIO && !opts.use_multi_chunk_posting;
-
         let workers = num_threads.min(head_count).max(1);
+        let all_unique_heads = {
+            let mut tmp = head_to_global.clone();
+            tmp.sort_unstable();
+            tmp.dedup();
+            tmp.len() == head_count
+        };
+        let use_cas_init =
+            opts.storage == Storage::TIKVIO && !opts.use_multi_chunk_posting && !all_unique_heads;
+        let is_dist_vm = self.inner.is_distributed_vm;
+        let init_dist_ver = if self.inner.layer == 0 {
+            self.inner.version_map.default_version()
+        } else {
+            0u8
+        };
+        let batch_stride: usize = if !use_cas_init && opts.storage == Storage::TIKVIO {
+            64
+        } else {
+            1
+        };
+
         std::thread::scope(|s| {
             for _ in 0..workers {
                 let next_ref = &next_head;
@@ -2813,109 +2831,145 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                 let all_vecs_ref = &all_vectors;
                 let head_idx_ref = &head_index;
                 let evicted_ref = &evicted_zero;
-                s.spawn(move || loop {
-                    if failed_ref.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let index = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if index >= head_count {
-                        break;
-                    }
-                    let head_node = index as SizeType;
-                    let posting_id = h2g_ref[index];
-                    let count = p_sizes_ref[index];
-                    let select_idx = selections_ref.partition_point(|e| e.node < head_node);
+                s.spawn(move || {
+                    let mut batch_keys = Vec::with_capacity(batch_stride);
+                    let mut batch_vals: Vec<Vec<u8>> = Vec::with_capacity(batch_stride);
 
-                    let mut posting_bytes = vec![0u8; count * vec_info_size];
-                    let mut has_head = false;
-                    let mut last_local_id: SizeType = -1;
-
-                    for j in 0..count {
-                        let edge = &selections_ref[select_idx + j];
-                        if edge.node != head_node {
-                            failed_ref.store(true, Ordering::Release);
-                            return;
+                    loop {
+                        if failed_ref.load(Ordering::Acquire) {
+                            break;
                         }
-                        let local_id = edge.tonode;
-                        if !local_to_global.is_empty()
-                            && (local_id < 0 || (local_id as usize) >= local_to_global.len())
-                        {
-                            failed_ref.store(true, Ordering::Release);
-                            return;
+                        let base_idx = next_ref.fetch_add(batch_stride, Ordering::Relaxed);
+                        if base_idx >= head_count {
+                            break;
                         }
-                        let full_id = if !local_to_global.is_empty() {
-                            local_to_global[local_id as usize]
-                        } else {
-                            local_id
-                        };
-                        if full_id == posting_id {
-                            has_head = true;
-                        }
-                        last_local_id = local_id;
-                        let ver = self.inner.version_map.get_version(full_id);
-                        let Some(vec_slice) = all_vecs_ref.get_vector(local_id) else {
-                            failed_ref.store(true, Ordering::Release);
-                            return;
-                        };
-                        serialize_entry(
-                            &mut posting_bytes[j * vec_info_size..(j + 1) * vec_info_size],
-                            full_id,
-                            ver,
-                            vec_slice,
-                        );
-                    }
+                        let end_idx = (base_idx + batch_stride).min(head_count);
+                        batch_keys.clear();
+                        batch_vals.clear();
 
-                    let Some(head_sample) = head_idx_ref.get_sample_bytes(head_node) else {
-                        failed_ref.store(true, Ordering::Release);
-                        return;
-                    };
-                    self.inner
-                        .head_vectors
-                        .insert(posting_id, head_sample.clone());
+                        for index in base_idx..end_idx {
+                            let head_node = index as SizeType;
+                            let posting_id = h2g_ref[index];
+                            let count = p_sizes_ref[index];
+                            let select_idx = selections_ref.partition_point(|e| e.node < head_node);
 
-                    let mut final_count = count;
-                    if !has_head {
-                        let head_ver = self.inner.version_map.get_version(posting_id);
-                        if final_count < relax_limit {
-                            posting_bytes.resize((final_count + 1) * vec_info_size, 0);
-                            serialize_entry(
-                                &mut posting_bytes
-                                    [final_count * vec_info_size..(final_count + 1) * vec_info_size],
-                                posting_id,
-                                head_ver,
-                                &head_sample,
-                            );
-                            final_count += 1;
-                        } else if final_count > 0 {
-                            if last_local_id >= 0 {
-                                evicted_ref.lock().push(last_local_id);
+                            let mut posting_bytes = vec![0u8; count * vec_info_size];
+                            let mut has_head = false;
+                            let mut last_local_id: SizeType = -1;
+
+                            for j in 0..count {
+                                let edge = &selections_ref[select_idx + j];
+                                if edge.node != head_node {
+                                    failed_ref.store(true, Ordering::Release);
+                                    return;
+                                }
+                                let local_id = edge.tonode;
+                                if !local_to_global.is_empty()
+                                    && (local_id < 0 || (local_id as usize) >= local_to_global.len())
+                                {
+                                    failed_ref.store(true, Ordering::Release);
+                                    return;
+                                }
+                                let full_id = if !local_to_global.is_empty() {
+                                    local_to_global[local_id as usize]
+                                } else {
+                                    local_id
+                                };
+                                if full_id == posting_id {
+                                    has_head = true;
+                                }
+                                last_local_id = local_id;
+                                let ver = if is_dist_vm {
+                                    init_dist_ver
+                                } else {
+                                    self.inner.version_map.get_version(full_id)
+                                };
+                                let Some(vec_slice) = all_vecs_ref.get_vector(local_id) else {
+                                    failed_ref.store(true, Ordering::Release);
+                                    return;
+                                };
+                                serialize_entry(
+                                    &mut posting_bytes[j * vec_info_size..(j + 1) * vec_info_size],
+                                    full_id,
+                                    ver,
+                                    vec_slice,
+                                );
                             }
-                            serialize_entry(
-                                &mut posting_bytes[(final_count - 1) * vec_info_size
-                                    ..final_count * vec_info_size],
-                                posting_id,
-                                head_ver,
-                                &head_sample,
-                            );
+
+                            let Some(head_sample) = head_idx_ref.get_sample_bytes(head_node) else {
+                                failed_ref.store(true, Ordering::Release);
+                                return;
+                            };
+                            self.inner
+                                .head_vectors
+                                .insert(posting_id, head_sample.clone());
+
+                            let mut final_count = count;
+                            if !has_head {
+                                let head_ver = if is_dist_vm {
+                                    init_dist_ver
+                                } else {
+                                    self.inner.version_map.get_version(posting_id)
+                                };
+                                if final_count < relax_limit {
+                                    posting_bytes.resize((final_count + 1) * vec_info_size, 0);
+                                    serialize_entry(
+                                        &mut posting_bytes[final_count * vec_info_size
+                                            ..(final_count + 1) * vec_info_size],
+                                        posting_id,
+                                        head_ver,
+                                        &head_sample,
+                                    );
+                                    final_count += 1;
+                                } else if final_count > 0 {
+                                    if last_local_id >= 0 {
+                                        evicted_ref.lock().push(last_local_id);
+                                    }
+                                    serialize_entry(
+                                        &mut posting_bytes[(final_count - 1) * vec_info_size
+                                            ..final_count * vec_info_size],
+                                        posting_id,
+                                        head_ver,
+                                        &head_sample,
+                                    );
+                                }
+                            }
+
+                            self.inner
+                                .posting_sizes
+                                .update_size(head_node, final_count as i32);
+
+                            let db_k = self.inner.db_key(posting_id);
+                            if batch_stride > 1 {
+                                batch_keys.push(db_k);
+                                batch_vals.push(posting_bytes);
+                            } else {
+                                let write_res = if use_cas_init {
+                                    self.inner
+                                        .db
+                                        .merge_with_cas(db_k, &posting_bytes, timeout)
+                                        .map(|_| ())
+                                } else {
+                                    self.inner.db.put(db_k, &posting_bytes, timeout)
+                                };
+                                if write_res.is_err() {
+                                    failed_ref.store(true, Ordering::Release);
+                                    return;
+                                }
+                            }
                         }
-                    }
 
-                    self.inner
-                        .posting_sizes
-                        .update_size(head_node, final_count as i32);
-
-                    let db_k = self.inner.db_key(posting_id);
-                    let write_res = if use_cas_init {
-                        self.inner
-                            .db
-                            .merge_with_cas(db_k, &posting_bytes, timeout)
-                            .map(|_| ())
-                    } else {
-                        self.inner.db.put(db_k, &posting_bytes, timeout)
-                    };
-                    if write_res.is_err() {
-                        failed_ref.store(true, Ordering::Release);
-                        return;
+                        if batch_stride > 1 && !batch_keys.is_empty() {
+                            if self
+                                .inner
+                                .db
+                                .multi_put(&batch_keys, &batch_vals, timeout)
+                                .is_err()
+                            {
+                                failed_ref.store(true, Ordering::Release);
+                                return;
+                            }
+                        }
                     }
                 });
             }

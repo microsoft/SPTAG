@@ -2448,6 +2448,15 @@ impl KeyValueIO for TikvIo {
         self.block_on(self.core.raw_put_prefixed(&prefixed, value, timeout))
     }
 
+    fn multi_put(
+        &self,
+        keys: &[SizeType],
+        values: &[Vec<u8>],
+        timeout: Duration,
+    ) -> SptagResult<()> {
+        TikvIo::multi_put(self, keys, values, timeout)
+    }
+
     fn multi_put_str(
         &self,
         keys: &[String],

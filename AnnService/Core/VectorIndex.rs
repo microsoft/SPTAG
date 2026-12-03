@@ -126,6 +126,16 @@ pub trait KeyValueIO: Send + Sync {
     }
     fn put(&self, key: SizeType, value: &[u8], timeout: Duration) -> SptagResult<()>;
 
+    fn multi_put(&self, keys: &[SizeType], values: &[Vec<u8>], timeout: Duration) -> SptagResult<()> {
+        if keys.len() != values.len() {
+            return Err(crate::Core::definition_list::ErrorCode::Undefined);
+        }
+        for (&k, v) in keys.iter().zip(values.iter()) {
+            self.put(k, v, timeout)?;
+        }
+        Ok(())
+    }
+
     fn multi_put_str(&self, keys: &[String], values: &[Vec<u8>], timeout: Duration) -> SptagResult<Vec<bool>> {
         if keys.len() != values.len() {
             return Err(crate::Core::definition_list::ErrorCode::Undefined);
