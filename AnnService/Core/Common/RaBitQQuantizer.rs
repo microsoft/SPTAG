@@ -322,24 +322,7 @@ fn faster_config_t_const(dim: usize, total_bits: usize) -> f64 {
 #[inline]
 fn euclidean_sqr_f32(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
-    let mut lanes = [0.0_f32; 8];
-    let chunks = n / 8;
-    for c in 0..chunks {
-        let base = c * 8;
-        for l in 0..8 {
-            let d = a[base + l] - b[base + l];
-            lanes[l] += d * d;
-        }
-    }
-    let mut acc = (lanes[0] + lanes[1])
-        + (lanes[2] + lanes[3])
-        + (lanes[4] + lanes[5])
-        + (lanes[6] + lanes[7]);
-    for i in (chunks * 8)..n {
-        let d = a[i] - b[i];
-        acc += d * d;
-    }
-    acc
+    crate::Core::Common::compute_l2_distance(&a[..n], &b[..n])
 }
 
 #[inline]
@@ -646,44 +629,12 @@ pub fn unpack_rabitqplus_code(packed: &[u8], output: &mut [u8], dim: usize, bits
 }
 
 /// Computes `<query, unpacked(compact_code)>` matching `rabitqlib::select_excode_ipfunc(bits)`
-/// with 8-lane SIMD-friendly accumulation and zero heap allocations.
+/// via runtime-dispatched AVX-512 / AVX2+FMA / scalar kernels.
 #[inline]
 pub fn excode_ip(query: &[f32], compact_code: &[u8], dim: usize, bits: usize) -> f32 {
     debug_assert_eq!(dim % 64, 0);
-    let mut lanes = [0.0_f32; 8];
-
-    if bits == 8 {
-        for (c, q8) in query[..dim].as_chunks::<8>().0.iter().enumerate() {
-            let c8 = &compact_code[c * 8..c * 8 + 8];
-            for l in 0..8 {
-                lanes[l] += q8[l] * (c8[l] as f32);
-            }
-        }
-    } else if bits == 1 {
-        for (b_idx, q8) in query[..dim].as_chunks::<8>().0.iter().enumerate() {
-            let byte = compact_code[b_idx];
-            for l in 0..8 {
-                let mask = ((byte >> l) & 1) as f32;
-                lanes[l] += q8[l] * mask;
-            }
-        }
-    } else {
-        let bytes_per_block = 8 * bits;
-        let mut blk = [0u8; 64];
-        for (block_idx, q64) in query[..dim].as_chunks::<64>().0.iter().enumerate() {
-            let p_slice =
-                &compact_code[block_idx * bytes_per_block..(block_idx + 1) * bytes_per_block];
-            unpack_block_64(p_slice, bits, &mut blk);
-            for g in 0..8 {
-                let base = g * 8;
-                for l in 0..8 {
-                    lanes[l] += q64[base + l] * (blk[base + l] as f32);
-                }
-            }
-        }
-    }
-
-    (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]) + (lanes[4] + lanes[5]) + (lanes[6] + lanes[7])
+    let ip_fn = crate::Core::Common::select_excode_ip_fn(bits);
+    ip_fn(query, compact_code, dim)
 }
 
 /// Global and Local-Residual RaBitQ Quantizer matching `SPTAG::COMMON::RaBitQQuantizer` (v2–v6).
@@ -1177,17 +1128,15 @@ impl RaBitQQuantizer {
         }
 
         if !self.rotation.is_empty() {
-            // rotated (1 x p) = input (1 x d) * rotation (d x p, row-major)
-            let mut rotated = vec![0.0_f32; p];
-            for (r, &x_r) in output.iter().take(d).enumerate() {
-                if x_r != 0.0 {
-                    let rot_row = &self.rotation[r * p..(r + 1) * p];
-                    for c in 0..p {
-                        rotated[c] += x_r * rot_row[c];
-                    }
-                }
+            let mut rotated = [0.0_f32; 1024];
+            if p <= rotated.len() {
+                crate::Core::Common::rotate_vec(&output[..d], &self.rotation, d, p, &mut rotated[..p]);
+                output[..p].copy_from_slice(&rotated[..p]);
+            } else {
+                let mut rot_heap = vec![0.0_f32; p];
+                crate::Core::Common::rotate_vec(&output[..d], &self.rotation, d, p, &mut rot_heap);
+                output[..p].copy_from_slice(&rot_heap);
             }
-            output[..p].copy_from_slice(&rotated);
         }
     }
 
@@ -1235,21 +1184,31 @@ impl RaBitQQuantizer {
         (f_add, f_rescale)
     }
 
-    /// Reconstructs `p_code` in the internal (rotated if v3/v4, identity-padded if v2) `padded_dim` space.
-    fn decode_padded(&self, code: &[u8], out: &mut [f32]) {
+    /// Reconstructs `p_code` in the internal (rotated if v3/v4/v5/v6, identity-padded if v2) `padded_dim` space.
+    fn decode_padded_with_scratch(&self, code: &[u8], unpacked: &mut [u8], out: &mut [f32]) {
         let d = self.dimension as usize;
         let p = self.padded_dimension as usize;
         let (_, _, _, delta, lower_value) = self.read_code_factors(code);
         let center = self.centroid_for_id(self.centroid_id(code));
 
-        let mut unpacked = vec![0u8; p];
-        unpack_rabitqplus_code(code, &mut unpacked, p, self.bits as usize);
+        unpack_rabitqplus_code(code, &mut unpacked[..p], p, self.bits as usize);
 
         for i in 0..p {
             out[i] = (unpacked[i] as f32) * delta + lower_value + center[i];
         }
         if self.rotation.is_empty() && d < p {
             out[d..p].fill(0.0);
+        }
+    }
+
+    fn decode_padded(&self, code: &[u8], out: &mut [f32]) {
+        let p = self.padded_dimension as usize;
+        if p <= 1024 {
+            let mut unpacked = [0u8; 1024];
+            self.decode_padded_with_scratch(code, &mut unpacked[..p], out);
+        } else {
+            let mut unpacked = vec![0u8; p];
+            self.decode_padded_with_scratch(code, &mut unpacked, out);
         }
     }
 
@@ -1266,13 +1225,26 @@ impl RaBitQQuantizer {
 
         if !adc {
             assert!(p_x.len() >= code_len, "RaBitQ SDC query code too short");
-            let mut reconstructed_query = vec![0.0_f32; p];
-            self.decode_padded(p_x, &mut reconstructed_query);
-            let g_add = euclidean_sqr_f32(&reconstructed_query, self.centroid_for_id(y_centroid_id));
-            let sum_q: f32 = reconstructed_query.iter().sum();
-            let k1xsumq = -0.5_f32 * sum_q;
-            let ip = excode_ip(&reconstructed_query, packed_y, p, bits);
-            f_add + g_add + f_rescale * (ip + k1xsumq * bit_scale)
+            if p <= 1024 {
+                let mut unpacked = [0u8; 1024];
+                let mut reconstructed_query = [0.0_f32; 1024];
+                let rq = &mut reconstructed_query[..p];
+                self.decode_padded_with_scratch(p_x, &mut unpacked[..p], rq);
+                let g_add = euclidean_sqr_f32(rq, self.centroid_for_id(y_centroid_id));
+                let sum_q: f32 = rq.iter().sum();
+                let k1xsumq = -0.5_f32 * sum_q;
+                let ip = excode_ip(rq, packed_y, p, bits);
+                f_add + g_add + f_rescale * (ip + k1xsumq * bit_scale)
+            } else {
+                let mut reconstructed_query = vec![0.0_f32; p];
+                self.decode_padded(p_x, &mut reconstructed_query);
+                let g_add =
+                    euclidean_sqr_f32(&reconstructed_query, self.centroid_for_id(y_centroid_id));
+                let sum_q: f32 = reconstructed_query.iter().sum();
+                let k1xsumq = -0.5_f32 * sum_q;
+                let ip = excode_ip(&reconstructed_query, packed_y, p, bits);
+                f_add + g_add + f_rescale * (ip + k1xsumq * bit_scale)
+            }
         } else {
             let expected_adc_bytes =
                 (p + QUERY_FACTOR_COUNT + self.local_centroid_count()) * std::mem::size_of::<f32>();
@@ -1328,13 +1300,26 @@ impl RaBitQQuantizer {
 
         if !adc {
             assert!(p_x.len() >= code_len, "RaBitQ SDC query code too short");
-            let mut reconstructed_query = vec![0.0_f32; p];
-            self.decode_padded(p_x, &mut reconstructed_query);
-            let centroid_dot = dot_f32(&reconstructed_query, self.centroid_for_id(y_centroid_id));
-            let sum_q: f32 = reconstructed_query.iter().sum();
-            let k1xsumq = -0.5_f32 * sum_q;
-            let ip = excode_ip(&reconstructed_query, packed_y, p, bits);
-            ip_add + (-centroid_dot) + (0.5_f32 * f_rescale) * (ip + k1xsumq * bit_scale)
+            if p <= 1024 {
+                let mut unpacked = [0u8; 1024];
+                let mut reconstructed_query = [0.0_f32; 1024];
+                let rq = &mut reconstructed_query[..p];
+                self.decode_padded_with_scratch(p_x, &mut unpacked[..p], rq);
+                let centroid_dot = dot_f32(rq, self.centroid_for_id(y_centroid_id));
+                let sum_q: f32 = rq.iter().sum();
+                let k1xsumq = -0.5_f32 * sum_q;
+                let ip = excode_ip(rq, packed_y, p, bits);
+                ip_add + (-centroid_dot) + (0.5_f32 * f_rescale) * (ip + k1xsumq * bit_scale)
+            } else {
+                let mut reconstructed_query = vec![0.0_f32; p];
+                self.decode_padded(p_x, &mut reconstructed_query);
+                let centroid_dot =
+                    dot_f32(&reconstructed_query, self.centroid_for_id(y_centroid_id));
+                let sum_q: f32 = reconstructed_query.iter().sum();
+                let k1xsumq = -0.5_f32 * sum_q;
+                let ip = excode_ip(&reconstructed_query, packed_y, p, bits);
+                ip_add + (-centroid_dot) + (0.5_f32 * f_rescale) * (ip + k1xsumq * bit_scale)
+            }
         } else {
             let local_count = self.local_centroid_count();
             let expected_adc_bytes = (p

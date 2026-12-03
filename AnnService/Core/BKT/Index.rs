@@ -93,6 +93,8 @@ pub(crate) struct BktInner<T: VectorElement> {
     params: RwLock<BktParams>,
     dist_method_atomic: std::sync::atomic::AtomicU8,
     has_quantizer: AtomicBool,
+    quantizer_fast: std::sync::atomic::AtomicPtr<Arc<dyn IQuantizer>>,
+    quantizer_retired: Mutex<Vec<Box<Arc<dyn IQuantizer>>>>,
     quantizer: RwLock<Option<Arc<dyn IQuantizer>>>,
     metadata: RwLock<Option<Arc<dyn MetadataSet>>>,
     meta_to_vec: RwLock<Option<HashMap<Vec<u8>, SizeType>>>,
@@ -122,6 +124,8 @@ impl<T: VectorElement> BktInner<T> {
             params: RwLock::new(BktParams::default()),
             dist_method_atomic: std::sync::atomic::AtomicU8::new(DistCalcMethod::Cosine as u8),
             has_quantizer: AtomicBool::new(false),
+            quantizer_fast: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            quantizer_retired: Mutex::new(Vec::new()),
             quantizer: RwLock::new(None),
             metadata: RwLock::new(None),
             meta_to_vec: RwLock::new(None),
@@ -151,16 +155,40 @@ impl<T: VectorElement> BktInner<T> {
     }
 
     #[inline]
+    fn fast_quantizer(&self) -> Option<&Arc<dyn IQuantizer>> {
+        let p = self.quantizer_fast.load(Ordering::Acquire);
+        if p.is_null() {
+            None
+        } else {
+            Some(unsafe { &*p })
+        }
+    }
+
+    fn set_quantizer_internal(&self, quantizer: Option<Arc<dyn IQuantizer>>) {
+        let new_ptr = match &quantizer {
+            Some(q) => Box::into_raw(Box::new(q.clone())),
+            None => std::ptr::null_mut(),
+        };
+        let old_ptr = self.quantizer_fast.swap(new_ptr, Ordering::AcqRel);
+        if !old_ptr.is_null() {
+            unsafe {
+                self.quantizer_retired.lock().push(Box::from_raw(old_ptr));
+            }
+        }
+        self.has_quantizer
+            .store(quantizer.is_some(), Ordering::Release);
+        *self.quantizer.write() = quantizer;
+    }
+
+    #[inline]
     fn compute_dist_slices(&self, query_or_x: &[u8], stored_y: &[T]) -> f32 {
         let method = self.fast_dist_method();
-        if self.has_quantizer.load(Ordering::Relaxed) {
-            if let Some(q) = self.quantizer.read().as_ref() {
-                let yb = bytemuck::cast_slice(stored_y);
-                return match method {
-                    DistCalcMethod::L2 => q.l2_distance(query_or_x, yb),
-                    _ => q.cosine_distance(query_or_x, yb),
-                };
-            }
+        if let Some(q) = self.fast_quantizer() {
+            let yb = bytemuck::cast_slice(stored_y);
+            return match method {
+                DistCalcMethod::L2 => q.l2_distance(query_or_x, yb),
+                _ => q.cosine_distance(query_or_x, yb),
+            };
         }
         let xs: &[T] = bytemuck::cast_slice(query_or_x);
         compute_distance(xs, stored_y, method)
@@ -435,15 +463,10 @@ impl<T: VectorElement> BktInner<T> {
         search_duplicated: bool,
         filter_fn: Option<&dyn Fn(&[u8]) -> bool>,
     ) {
-        let q_opt = if self.has_quantizer.load(Ordering::Acquire) {
-            let q = self.quantizer.read().clone();
-            if let Some(ref qr) = q {
-                prepare_query_quantized_target(query, qr);
-            }
-            q
-        } else {
-            None
-        };
+        let q_ref = self.fast_quantizer();
+        if let Some(qr) = q_ref {
+            prepare_query_quantized_target(query, qr);
+        }
 
         let eval_bytes: Vec<u8> = query
             .quantized_target
@@ -490,7 +513,7 @@ impl<T: VectorElement> BktInner<T> {
 
         let fast_fn = crate::Core::Common::select_distance_fn::<T>(method);
         let dist_fn = |stored_row: &[T]| -> f32 {
-            if let Some(ref q) = q_opt {
+            if let Some(q) = q_ref {
                 let yb = bytemuck::cast_slice(stored_row);
                 match method {
                     DistCalcMethod::L2 => q.l2_distance(&eval_bytes, yb),
@@ -1117,6 +1140,14 @@ impl<T: VectorElement> BktInner<T> {
 impl<T: VectorElement> Drop for BktInner<T> {
     fn drop(&mut self) {
         self.join_pending_rebuild();
+        let p = self
+            .quantizer_fast
+            .swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if !p.is_null() {
+            unsafe {
+                drop(Box::from_raw(p));
+            }
+        }
     }
 }
 
@@ -1144,15 +1175,13 @@ impl<T: VectorElement> GraphIndexContext<T> for BktInner<T> {
     #[inline]
     fn dist_between_stored(&self, x: &[T], y: &[T]) -> f32 {
         let method = self.fast_dist_method();
-        if self.has_quantizer.load(Ordering::Relaxed) {
-            if let Some(q) = self.quantizer.read().as_ref() {
-                let xb = bytemuck::cast_slice(x);
-                let yb = bytemuck::cast_slice(y);
-                return match method {
-                    DistCalcMethod::L2 => q.l2_distance_sdc(xb, yb),
-                    _ => q.cosine_distance_sdc(xb, yb),
-                };
-            }
+        if let Some(q) = self.fast_quantizer() {
+            let xb = bytemuck::cast_slice(x);
+            let yb = bytemuck::cast_slice(y);
+            return match method {
+                DistCalcMethod::L2 => q.l2_distance_sdc(xb, yb),
+                _ => q.cosine_distance_sdc(xb, yb),
+            };
         }
         compute_distance(x, y, method)
     }
@@ -1438,11 +1467,7 @@ impl<T: VectorElement> BktIndex<T> {
             .store(src_params.dist_calc_method as u8, Ordering::Release);
         *refined.inner.params.write() = src_params;
         let src_q = self.inner.quantizer.read().clone();
-        refined
-            .inner
-            .has_quantizer
-            .store(src_q.is_some(), Ordering::Release);
-        *refined.inner.quantizer.write() = src_q;
+        refined.inner.set_quantizer_internal(src_q);
         *refined.inner.trees.write() = self.inner.trees.read().clone_config();
         *refined.inner.graph.config.write() = self.inner.graph.config.read().clone();
         refined
@@ -2121,10 +2146,7 @@ impl<T: VectorElement> VectorIndex for BktIndex<T> {
 
     fn set_quantizer(&self, quantizer: Option<Arc<dyn IQuantizer>>) {
         self.inner.trees.write().quantizer = quantizer.clone();
-        self.inner
-            .has_quantizer
-            .store(quantizer.is_some(), Ordering::Release);
-        *self.inner.quantizer.write() = quantizer;
+        self.inner.set_quantizer_internal(quantizer);
     }
 
     fn get_quantizer(&self) -> Option<Arc<dyn IQuantizer>> {
