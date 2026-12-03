@@ -2115,6 +2115,25 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             .clone()
             .unwrap_or_else(|| query_results.target.clone());
         let eval_target: &[u8] = &eval_target_buf;
+        let q_opt = self.inner.parent.quantizer();
+        let dist_method = opts.dist_calc_method;
+        let feat_dim = opts.dim.max(0) as usize;
+        let eval_dist = |px: &[u8], py: &[u8]| -> f32 {
+            if let Some(ref q) = q_opt {
+                match dist_method {
+                    crate::Core::DistCalcMethod::L2 => q.l2_distance(px, py),
+                    _ => q.cosine_distance(px, py),
+                }
+            } else {
+                crate::Core::Common::compute_distance_bytes(
+                    T::VALUE_TYPE,
+                    dist_method,
+                    px,
+                    py,
+                    feat_dim,
+                )
+            }
+        };
 
         let posting_list_count = ws.posting_ids.len();
         let mut disk_read: i32 = 0;
@@ -2169,7 +2188,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                     continue;
                 }
 
-                let dist = self.inner.parent.compute_distance(eval_target, vec_bytes);
+                let dist = eval_dist(eval_target, vec_bytes);
                 if is_tikv && check_vm {
                     if !query_add_point(query_results, vid, dist) {
                         tikv_overflow_candidates.push((vid, dist));
@@ -2328,6 +2347,25 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             .quantized_target
             .as_deref()
             .unwrap_or(&query_results.target);
+        let q_opt = self.inner.parent.quantizer();
+        let dist_method = opts.dist_calc_method;
+        let feat_dim = opts.dim.max(0) as usize;
+        let eval_dist = |px: &[u8], py: &[u8]| -> f32 {
+            if let Some(ref q) = q_opt {
+                match dist_method {
+                    crate::Core::DistCalcMethod::L2 => q.l2_distance(px, py),
+                    _ => q.cosine_distance(px, py),
+                }
+            } else {
+                crate::Core::Common::compute_distance_bytes(
+                    T::VALUE_TYPE,
+                    dist_method,
+                    px,
+                    py,
+                    feat_dim,
+                )
+            }
+        };
 
         let result_start = out_results.len();
         let mut candidate_vids = Vec::new();
@@ -2348,7 +2386,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                     continue;
                 }
 
-                let dist = self.inner.parent.compute_distance(eval_target, vec_bytes);
+                let dist = eval_dist(eval_target, vec_bytes);
                 out_results.push(BasicResult::new(vid, dist));
                 if is_tikv && check_vm {
                     candidate_vids.push(vid);
@@ -2422,6 +2460,25 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             .clone()
             .unwrap_or_else(|| query_results.target.clone());
         let eval_target: &[u8] = &eval_target_buf;
+        let q_opt = self.inner.parent.quantizer();
+        let dist_method = self.inner.parent.dist_calc_method();
+        let feat_dim = self.inner.parent.feature_dim().max(0) as usize;
+        let eval_dist = |px: &[u8], py: &[u8]| -> f32 {
+            if let Some(ref q) = q_opt {
+                match dist_method {
+                    crate::Core::DistCalcMethod::L2 => q.l2_distance(px, py),
+                    _ => q.cosine_distance(px, py),
+                }
+            } else {
+                crate::Core::Common::compute_distance_bytes(
+                    T::VALUE_TYPE,
+                    dist_method,
+                    px,
+                    py,
+                    feat_dim,
+                )
+            }
+        };
 
         let mut found_result = false;
 
@@ -2464,7 +2521,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                     if vid < 0 {
                         return Err(ErrorCode::KeyOverFlow);
                     }
-                    let d = self.inner.parent.compute_distance(eval_target, vec_bytes);
+                    let d = eval_dist(eval_target, vec_bytes);
                     (vid, ver, d)
                 };
                 if self.inner.version_map.deleted(vid) {

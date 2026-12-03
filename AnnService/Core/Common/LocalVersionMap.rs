@@ -332,7 +332,8 @@ impl IVersionMap for VersionLabel {
             return true;
         }
         self.data
-            .with_row(key, |row| row[0] == VERSION_DELETED)
+            .get_elem(key, 0)
+            .map(|v| v == VERSION_DELETED)
             .unwrap_or(true)
     }
 
@@ -370,9 +371,7 @@ impl IVersionMap for VersionLabel {
         if key < 0 {
             return VERSION_DELETED;
         }
-        self.data
-            .with_row(key, |row| row[0])
-            .unwrap_or(VERSION_DELETED)
+        self.data.get_elem(key, 0).unwrap_or(VERSION_DELETED)
     }
 
     fn default_version(&self) -> u8 {

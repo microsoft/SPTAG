@@ -91,6 +91,8 @@ pub(crate) struct BktInner<T: VectorElement> {
     m_data_delete_lock: RwLock<()>,
 
     params: RwLock<BktParams>,
+    dist_method_atomic: std::sync::atomic::AtomicU8,
+    has_quantizer: AtomicBool,
     quantizer: RwLock<Option<Arc<dyn IQuantizer>>>,
     metadata: RwLock<Option<Arc<dyn MetadataSet>>>,
     meta_to_vec: RwLock<Option<HashMap<Vec<u8>, SizeType>>>,
@@ -118,6 +120,8 @@ impl<T: VectorElement> BktInner<T> {
             m_data_add_lock: Mutex::new(()),
             m_data_delete_lock: RwLock::new(()),
             params: RwLock::new(BktParams::default()),
+            dist_method_atomic: std::sync::atomic::AtomicU8::new(DistCalcMethod::Cosine as u8),
+            has_quantizer: AtomicBool::new(false),
             quantizer: RwLock::new(None),
             metadata: RwLock::new(None),
             meta_to_vec: RwLock::new(None),
@@ -138,18 +142,28 @@ impl<T: VectorElement> BktInner<T> {
     }
 
     #[inline]
-    fn compute_dist_slices(&self, query_or_x: &[u8], stored_y: &[T]) -> f32 {
-        let method = self.params.read().dist_calc_method;
-        if let Some(q) = self.quantizer.read().as_ref() {
-            let yb = bytemuck::cast_slice(stored_y);
-            match method {
-                DistCalcMethod::L2 => q.l2_distance(query_or_x, yb),
-                _ => q.cosine_distance(query_or_x, yb),
-            }
-        } else {
-            let xs: &[T] = bytemuck::cast_slice(query_or_x);
-            compute_distance(xs, stored_y, method)
+    fn fast_dist_method(&self) -> DistCalcMethod {
+        match self.dist_method_atomic.load(Ordering::Relaxed) {
+            x if x == DistCalcMethod::L2 as u8 => DistCalcMethod::L2,
+            x if x == DistCalcMethod::InnerProduct as u8 => DistCalcMethod::InnerProduct,
+            _ => DistCalcMethod::Cosine,
         }
+    }
+
+    #[inline]
+    fn compute_dist_slices(&self, query_or_x: &[u8], stored_y: &[T]) -> f32 {
+        let method = self.fast_dist_method();
+        if self.has_quantizer.load(Ordering::Relaxed) {
+            if let Some(q) = self.quantizer.read().as_ref() {
+                let yb = bytemuck::cast_slice(stored_y);
+                return match method {
+                    DistCalcMethod::L2 => q.l2_distance(query_or_x, yb),
+                    _ => q.cosine_distance(query_or_x, yb),
+                };
+            }
+        }
+        let xs: &[T] = bytemuck::cast_slice(query_or_x);
+        compute_distance(xs, stored_y, method)
     }
 
     fn encode_input_vectors(
@@ -421,9 +435,15 @@ impl<T: VectorElement> BktInner<T> {
         search_duplicated: bool,
         filter_fn: Option<&dyn Fn(&[u8]) -> bool>,
     ) {
-        if let Some(q) = self.quantizer.read().as_ref() {
-            prepare_query_quantized_target(query, q);
-        }
+        let q_opt = if self.has_quantizer.load(Ordering::Acquire) {
+            let q = self.quantizer.read().clone();
+            if let Some(ref qr) = q {
+                prepare_query_quantized_target(query, qr);
+            }
+            q
+        } else {
+            None
+        };
 
         let eval_bytes: Vec<u8> = query
             .quantized_target
@@ -431,12 +451,13 @@ impl<T: VectorElement> BktInner<T> {
             .cloned()
             .unwrap_or_else(|| query.target.clone());
 
-        let (num_init_pivots, num_other_pivots, max_dist_ratio) = {
+        let (num_init_pivots, num_other_pivots, max_dist_ratio, method) = {
             let p = self.params.read();
             (
                 p.num_initial_dynamic_pivots,
                 p.num_other_dynamic_pivots,
                 p.max_dist_ratio,
+                p.dist_calc_method,
             )
         };
 
@@ -467,7 +488,19 @@ impl<T: VectorElement> BktInner<T> {
             }
         };
 
-        let dist_fn = |stored_row: &[T]| -> f32 { self.compute_dist_slices(&eval_bytes, stored_row) };
+        let fast_fn = crate::Core::Common::select_distance_fn::<T>(method);
+        let dist_fn = |stored_row: &[T]| -> f32 {
+            if let Some(ref q) = q_opt {
+                let yb = bytemuck::cast_slice(stored_row);
+                match method {
+                    DistCalcMethod::L2 => q.l2_distance(&eval_bytes, yb),
+                    _ => q.cosine_distance(&eval_bytes, yb),
+                }
+            } else {
+                let xs: &[T] = bytemuck::cast_slice(&eval_bytes);
+                fast_fn(xs, stored_row)
+            }
+        };
 
         let tree_guard = self.trees.read();
         tree_guard.init_search_trees(&self.samples, &dist_fn, space);
@@ -1017,6 +1050,7 @@ impl<T: VectorElement> BktInner<T> {
             "distcalcmethod" => {
                 if let Ok(m) = DistCalcMethod::from_str(v) {
                     self.params.write().dist_calc_method = m;
+                    self.dist_method_atomic.store(m as u8, Ordering::Release);
                 }
             }
             "deletepercentageforrefine" => {
@@ -1109,17 +1143,18 @@ impl<T: VectorElement> GraphIndexContext<T> for BktInner<T> {
 
     #[inline]
     fn dist_between_stored(&self, x: &[T], y: &[T]) -> f32 {
-        let method = self.params.read().dist_calc_method;
-        if let Some(q) = self.quantizer.read().as_ref() {
-            let xb = bytemuck::cast_slice(x);
-            let yb = bytemuck::cast_slice(y);
-            match method {
-                DistCalcMethod::L2 => q.l2_distance_sdc(xb, yb),
-                _ => q.cosine_distance_sdc(xb, yb),
+        let method = self.fast_dist_method();
+        if self.has_quantizer.load(Ordering::Relaxed) {
+            if let Some(q) = self.quantizer.read().as_ref() {
+                let xb = bytemuck::cast_slice(x);
+                let yb = bytemuck::cast_slice(y);
+                return match method {
+                    DistCalcMethod::L2 => q.l2_distance_sdc(xb, yb),
+                    _ => q.cosine_distance_sdc(xb, yb),
+                };
             }
-        } else {
-            compute_distance(x, y, method)
         }
+        compute_distance(x, y, method)
     }
 
     fn refine_search(&self, query: &mut QueryResult, search_deleted: bool) {
@@ -1396,8 +1431,18 @@ impl<T: VectorElement> BktIndex<T> {
         }
 
         let refined = Self::new();
-        *refined.inner.params.write() = self.inner.params.read().clone();
-        *refined.inner.quantizer.write() = self.inner.quantizer.read().clone();
+        let src_params = self.inner.params.read().clone();
+        refined
+            .inner
+            .dist_method_atomic
+            .store(src_params.dist_calc_method as u8, Ordering::Release);
+        *refined.inner.params.write() = src_params;
+        let src_q = self.inner.quantizer.read().clone();
+        refined
+            .inner
+            .has_quantizer
+            .store(src_q.is_some(), Ordering::Release);
+        *refined.inner.quantizer.write() = src_q;
         *refined.inner.trees.write() = self.inner.trees.read().clone_config();
         *refined.inner.graph.config.write() = self.inner.graph.config.read().clone();
         refined
@@ -2076,6 +2121,9 @@ impl<T: VectorElement> VectorIndex for BktIndex<T> {
 
     fn set_quantizer(&self, quantizer: Option<Arc<dyn IQuantizer>>) {
         self.inner.trees.write().quantizer = quantizer.clone();
+        self.inner
+            .has_quantizer
+            .store(quantizer.is_some(), Ordering::Release);
         *self.inner.quantizer.write() = quantizer;
     }
 

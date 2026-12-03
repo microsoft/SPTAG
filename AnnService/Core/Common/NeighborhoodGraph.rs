@@ -221,12 +221,7 @@ impl NeighborhoodGraph {
 
     #[inline]
     pub fn read_neighbors(&self, node: SizeType, dst: &mut [SizeType]) -> bool {
-        self.graph_data
-            .with_row(node, |row| {
-                let n = dst.len().min(row.len());
-                dst[..n].copy_from_slice(&row[..n]);
-            })
-            .is_some()
+        self.graph_data.read_row_into(node, dst)
     }
 
     pub fn update(&self, row: SizeType, col: DimensionType, val: SizeType) {
@@ -254,10 +249,7 @@ impl NeighborhoodGraph {
         let mut row_buf = vec![-1 as SizeType; c_usize];
         for i in 0..r {
             row_buf.fill(-1);
-            self.graph_data.with_row(i, |row| {
-                let copy_n = c_usize.min(row.len());
-                row_buf[..copy_n].copy_from_slice(&row[..copy_n]);
-            });
+            let _ = self.graph_data.read_row_into(i, &mut row_buf);
             writer.write_all(bytemuck::cast_slice(&row_buf))?;
         }
         Ok(())
@@ -1038,10 +1030,9 @@ impl NeighborhoodGraph {
             let mut flat = vec![-1 as SizeType; (graph_size as usize) * fn_usize];
             for i in 0..graph_size {
                 let start = (i as usize) * fn_usize;
-                self.graph_data.with_row(i, |row| {
-                    let n = fn_usize.min(row.len());
-                    flat[start..start + n].copy_from_slice(&row[..n]);
-                });
+                let _ = self
+                    .graph_data
+                    .read_row_into(i, &mut flat[start..start + fn_usize]);
             }
             self.graph_data.initialize(
                 graph_size,
@@ -1128,14 +1119,15 @@ impl NeighborhoodGraph {
         let nb_size = self.neighborhood_size().max(1) as usize;
         let mut indegree = vec![0i32; graph_size as usize];
 
+        let mut row_buf = vec![-1 as SizeType; nb_size];
         for i in 0..graph_size {
-            self.graph_data.with_row(i, |outnodes| {
-                for &node in outnodes.iter().take(nb_size) {
+            if self.graph_data.read_row_into(i, &mut row_buf) {
+                for &node in &row_buf {
                     if node >= 0 && (node as usize) < indegree.len() {
                         indegree[node as usize] += 1;
                     }
                 }
-            });
+            }
         }
 
         let rebuild_threshold = (nb_size / 2) as i32;

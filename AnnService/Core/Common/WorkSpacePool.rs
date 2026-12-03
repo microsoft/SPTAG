@@ -1019,7 +1019,8 @@ impl LabelSet {
             return self.out_of_range_result();
         }
         self.data
-            .with_row(key, |r| r[0] == 1)
+            .get_elem(key, 0)
+            .map(|v| v == 1)
             .unwrap_or_else(|| self.out_of_range_result())
     }
 
@@ -1130,7 +1131,7 @@ impl PostingSizeRecord {
 
     #[inline]
     pub fn get_size(&self, head_id: SizeType) -> Option<i32> {
-        self.data.with_row(head_id, |r| r[0])
+        self.data.get_elem(head_id, 0)
     }
 
     pub fn update_size(&self, head_id: SizeType, new_size: i32) -> bool {

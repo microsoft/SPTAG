@@ -1108,6 +1108,26 @@ impl<T: VectorElement> IExtraSearcher for ExtraStaticSearcher<T> {
             Vec::new()
         };
 
+        let q_opt = self.parent.quantizer();
+        let dist_method = self.parent.dist_calc_method();
+        let feat_dim = self.parent.feature_dim().max(0) as usize;
+        let eval_dist = |px: &[u8], py: &[u8]| -> f32 {
+            if let Some(ref q) = q_opt {
+                match dist_method {
+                    DistCalcMethod::L2 => q.l2_distance(px, py),
+                    _ => q.cosine_distance(px, py),
+                }
+            } else {
+                crate::Core::Common::compute_distance_bytes(
+                    T::VALUE_TYPE,
+                    dist_method,
+                    px,
+                    py,
+                    feat_dim,
+                )
+            }
+        };
+
         let mut disk_read_pages: i32 = 0;
         let mut disk_io: i32 = 0;
         let mut list_elements: i32 = 0;
@@ -1238,7 +1258,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraStaticSearcher<T> {
                 };
 
                 let q_target = self.resolve_query_target(query_results, &mut local_qt);
-                let dist = self.parent.compute_distance(q_target, vec_for_dist);
+                let dist = eval_dist(q_target, vec_for_dist);
                 add_point_to_query_result(query_results, vid, dist);
             }
 
@@ -1306,6 +1326,26 @@ impl<T: VectorElement> IExtraSearcher for ExtraStaticSearcher<T> {
             vec![0u8; state.stored_vector_bytes]
         } else {
             Vec::new()
+        };
+
+        let q_opt = self.parent.quantizer();
+        let dist_method = self.parent.dist_calc_method();
+        let feat_dim = self.parent.feature_dim().max(0) as usize;
+        let eval_dist = |px: &[u8], py: &[u8]| -> f32 {
+            if let Some(ref q) = q_opt {
+                match dist_method {
+                    DistCalcMethod::L2 => q.l2_distance(px, py),
+                    _ => q.cosine_distance(px, py),
+                }
+            } else {
+                crate::Core::Common::compute_distance_bytes(
+                    T::VALUE_TYPE,
+                    dist_method,
+                    px,
+                    py,
+                    feat_dim,
+                )
+            }
         };
 
         for pi in 0..posting_list_count {
@@ -1414,7 +1454,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraStaticSearcher<T> {
                     raw_vec_slice
                 };
 
-                let dist = self.parent.compute_distance(q_target, vec_for_dist);
+                let dist = eval_dist(q_target, vec_for_dist);
                 let mut res = BasicResult::new(vid, dist);
                 if query_results.with_meta {
                     if let Some(m) = self.parent.get_metadata_bytes(vid) {

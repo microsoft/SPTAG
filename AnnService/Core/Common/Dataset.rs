@@ -1,30 +1,134 @@
-use crate::Core::definition_list::{ErrorCode, SptagResult};
+use crate::Core::Common::fine_grained_lock::FineGrainedLock;
 use crate::Core::common_data_structure::{DimensionType, SizeType, MAX_SIZE};
+use crate::Core::definition_list::{ErrorCode, SptagResult};
 use bytemuck::Pod;
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
-use parking_lot::RwLock;
+use parking_lot::Mutex;
+use std::cell::UnsafeCell;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::ptr;
+use std::sync::atomic::{
+    AtomicI64, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering,
+};
 
-/// Block-segmented 2D dataset matching `SPTAG::COMMON::Dataset<T>`.
-/// Phase 1: uses `RwLock` around structural metadata + fixed/growable block list so concurrent
-/// readers and `add_batch` callers are 100% memory-safe in Safe Rust while preserving exact C++ binary layout.
-pub struct Dataset<T: Pod> {
-    inner: RwLock<DatasetInner<T>>,
-}
-
-struct DatasetInner<T: Pod> {
-    name: String,
+struct DatasetStorage<T: Pod> {
     rows: SizeType,
     cols: DimensionType,
-    base_data: Vec<T>,
-    inc_rows: SizeType,
     max_rows: SizeType,
     rows_in_block_ex: usize,
     rows_in_block_mask: usize,
-    inc_blocks: Vec<Box<[T]>>,
+    base_data: Box<[UnsafeCell<T>]>,
+    inc_rows: AtomicI64,
+    inc_blocks: Box<[AtomicPtr<UnsafeCell<T>>]>,
+    block_elems: usize,
+}
+
+unsafe impl<T: Pod + Send> Send for DatasetStorage<T> {}
+unsafe impl<T: Pod + Send + Sync> Sync for DatasetStorage<T> {}
+
+impl<T: Pod> Drop for DatasetStorage<T> {
+    fn drop(&mut self) {
+        for blk_ptr in self.inc_blocks.iter() {
+            let p = blk_ptr.load(Ordering::Acquire);
+            if !p.is_null() {
+                unsafe {
+                    let slice_ptr = ptr::slice_from_raw_parts_mut(p, self.block_elems);
+                    drop(Box::from_raw(slice_ptr));
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+unsafe fn atomic_copy_load<T: Pod>(src: *const T, dst: &mut [T]) {
+    let n_elems = dst.len();
+    if n_elems == 0 {
+        return;
+    }
+    let byte_len = n_elems * std::mem::size_of::<T>();
+    let dst_ptr = dst.as_mut_ptr();
+    if std::mem::align_of::<T>() >= 8 && byte_len.is_multiple_of(8) {
+        let words = byte_len / 8;
+        let s = src as *const u64;
+        let d = dst_ptr as *mut u64;
+        for i in 0..words {
+            *d.add(i) = AtomicU64::from_ptr(s.add(i) as *mut u64).load(Ordering::Relaxed);
+        }
+    } else if std::mem::align_of::<T>() >= 4 && byte_len.is_multiple_of(4) {
+        let words = byte_len / 4;
+        let s = src as *const u32;
+        let d = dst_ptr as *mut u32;
+        for i in 0..words {
+            *d.add(i) = AtomicU32::from_ptr(s.add(i) as *mut u32).load(Ordering::Relaxed);
+        }
+    } else if std::mem::align_of::<T>() >= 2 && byte_len.is_multiple_of(2) {
+        let words = byte_len / 2;
+        let s = src as *const u16;
+        let d = dst_ptr as *mut u16;
+        for i in 0..words {
+            *d.add(i) = AtomicU16::from_ptr(s.add(i) as *mut u16).load(Ordering::Relaxed);
+        }
+    } else {
+        let s = src as *const u8;
+        let d = dst_ptr as *mut u8;
+        for i in 0..byte_len {
+            *d.add(i) = AtomicU8::from_ptr(s.add(i) as *mut u8).load(Ordering::Relaxed);
+        }
+    }
+}
+
+#[inline]
+unsafe fn atomic_copy_store<T: Pod>(src: &[T], dst: *mut T) {
+    let n_elems = src.len();
+    if n_elems == 0 {
+        return;
+    }
+    let byte_len = n_elems * std::mem::size_of::<T>();
+    let src_ptr = src.as_ptr();
+    if std::mem::align_of::<T>() >= 8 && byte_len.is_multiple_of(8) {
+        let words = byte_len / 8;
+        let s = src_ptr as *const u64;
+        let d = dst as *mut u64;
+        for i in 0..words {
+            AtomicU64::from_ptr(d.add(i)).store(*s.add(i), Ordering::Relaxed);
+        }
+    } else if std::mem::align_of::<T>() >= 4 && byte_len.is_multiple_of(4) {
+        let words = byte_len / 4;
+        let s = src_ptr as *const u32;
+        let d = dst as *mut u32;
+        for i in 0..words {
+            AtomicU32::from_ptr(d.add(i)).store(*s.add(i), Ordering::Relaxed);
+        }
+    } else if std::mem::align_of::<T>() >= 2 && byte_len.is_multiple_of(2) {
+        let words = byte_len / 2;
+        let s = src_ptr as *const u16;
+        let d = dst as *mut u16;
+        for i in 0..words {
+            AtomicU16::from_ptr(d.add(i)).store(*s.add(i), Ordering::Relaxed);
+        }
+    } else {
+        let s = src_ptr as *const u8;
+        let d = dst as *mut u8;
+        for i in 0..byte_len {
+            AtomicU8::from_ptr(d.add(i)).store(*s.add(i), Ordering::Relaxed);
+        }
+    }
+}
+
+/// Lock-free block-segmented 2D dataset matching `SPTAG::COMMON::Dataset<T>`.
+pub struct Dataset<T: Pod> {
+    storage: AtomicPtr<DatasetStorage<T>>,
+    meta_lock: Mutex<DatasetMeta<T>>,
+    row_locks: FineGrainedLock,
+}
+
+struct DatasetMeta<T: Pod> {
+    name: String,
     default_byte: u8,
+    retired: Vec<Box<DatasetStorage<T>>>,
 }
 
 impl<T: Pod> Default for Dataset<T> {
@@ -33,21 +137,86 @@ impl<T: Pod> Default for Dataset<T> {
     }
 }
 
+impl<T: Pod> Drop for Dataset<T> {
+    fn drop(&mut self) {
+        let p = self.storage.swap(ptr::null_mut(), Ordering::AcqRel);
+        if !p.is_null() {
+            unsafe {
+                drop(Box::from_raw(p));
+            }
+        }
+    }
+}
+
 impl<T: Pod> Dataset<T> {
+    fn alloc_cells(len: usize, fill_byte: u8) -> Box<[UnsafeCell<T>]> {
+        let mut v = vec![T::zeroed(); len];
+        bytemuck::cast_slice_mut::<T, u8>(&mut v).fill(fill_byte);
+        let boxed: Box<[T]> = v.into_boxed_slice();
+        let raw = Box::into_raw(boxed) as *mut [UnsafeCell<T>];
+        unsafe { Box::from_raw(raw) }
+    }
+
+    fn build_storage(
+        rows: SizeType,
+        cols: DimensionType,
+        rows_in_block: SizeType,
+        capacity: SizeType,
+        default_byte: u8,
+        init_data: Option<&[T]>,
+    ) -> Box<DatasetStorage<T>> {
+        let eff_rows = rows.max(0);
+        let eff_cols = cols.max(0);
+        let max_rows = capacity.max(eff_rows);
+        let block_rows_f = rows_in_block.max(1) as f64;
+        let ex = block_rows_f.log2().ceil().max(0.0) as usize;
+        let block_rows = 1usize << ex;
+        let mask = block_rows - 1;
+
+        let total_base = (eff_rows as usize) * (eff_cols as usize);
+        let mut v = vec![T::zeroed(); total_base];
+        bytemuck::cast_slice_mut::<T, u8>(&mut v).fill(default_byte);
+        if let Some(src) = init_data {
+            let copy_len = total_base.min(src.len());
+            v[..copy_len].copy_from_slice(&src[..copy_len]);
+        }
+        let boxed_base: Box<[T]> = v.into_boxed_slice();
+        let base_data = unsafe { Box::from_raw(Box::into_raw(boxed_base) as *mut [UnsafeCell<T>]) };
+
+        let max_inc_rows = (max_rows - eff_rows).max(0) as usize;
+        let max_blocks = if max_inc_rows == 0 {
+            0
+        } else {
+            (max_inc_rows + block_rows - 1) >> ex
+        };
+        let mut inc_blocks_vec = Vec::with_capacity(max_blocks);
+        for _ in 0..max_blocks {
+            inc_blocks_vec.push(AtomicPtr::new(ptr::null_mut()));
+        }
+
+        Box::new(DatasetStorage {
+            rows: eff_rows,
+            cols: eff_cols,
+            max_rows,
+            rows_in_block_ex: ex,
+            rows_in_block_mask: mask,
+            base_data,
+            inc_rows: AtomicI64::new(0),
+            inc_blocks: inc_blocks_vec.into_boxed_slice(),
+            block_elems: block_rows * (eff_cols as usize),
+        })
+    }
+
     pub fn new() -> Self {
+        let init = Self::build_storage(0, 1, 1024, MAX_SIZE, 0xff, None);
         Self {
-            inner: RwLock::new(DatasetInner {
+            storage: AtomicPtr::new(Box::into_raw(init)),
+            meta_lock: Mutex::new(DatasetMeta {
                 name: "Data".to_string(),
-                rows: 0,
-                cols: 1,
-                base_data: Vec::new(),
-                inc_rows: 0,
-                max_rows: MAX_SIZE,
-                rows_in_block_ex: 10,
-                rows_in_block_mask: 1023,
-                inc_blocks: Vec::new(),
                 default_byte: 0xff,
+                retired: Vec::new(),
             }),
+            row_locks: FineGrainedLock::new(),
         }
     }
 
@@ -63,22 +232,56 @@ impl<T: Pod> Dataset<T> {
         ds
     }
 
+    #[inline]
+    fn storage_ref(&self) -> &DatasetStorage<T> {
+        let p = self.storage.load(Ordering::Acquire);
+        debug_assert!(!p.is_null());
+        unsafe { &*p }
+    }
+
+    #[inline]
+    fn row_ptr(st: &DatasetStorage<T>, index: SizeType) -> Option<(*mut T, usize)> {
+        if index < 0 {
+            return None;
+        }
+        let inc = st.inc_rows.load(Ordering::Acquire) as SizeType;
+        if index >= st.rows + inc {
+            return None;
+        }
+        let cols = st.cols as usize;
+        if index < st.rows {
+            if cols == 0 {
+                return Some((ptr::NonNull::<T>::dangling().as_ptr(), 0));
+            }
+            let start = (index as usize) * cols;
+            let p = st.base_data[start].get();
+            Some((p, cols))
+        } else {
+            let inc_idx = (index - st.rows) as usize;
+            let blk = inc_idx >> st.rows_in_block_ex;
+            let blk_ptr = st.inc_blocks.get(blk)?.load(Ordering::Acquire);
+            if blk_ptr.is_null() {
+                return None;
+            }
+            if cols == 0 {
+                return Some((ptr::NonNull::<T>::dangling().as_ptr(), 0));
+            }
+            let pos = (inc_idx & st.rows_in_block_mask) * cols;
+            let p = unsafe { (*blk_ptr.add(pos)).get() };
+            Some((p, cols))
+        }
+    }
+
     pub fn set_name(&self, name: impl Into<String>) {
-        self.inner.write().name = name.into();
+        self.meta_lock.lock().name = name.into();
     }
 
     pub fn name(&self) -> String {
-        self.inner.read().name.clone()
+        self.meta_lock.lock().name.clone()
     }
 
     pub fn set_default_byte(&self, b: u8) {
-        self.inner.write().default_byte = b;
-    }
-
-    fn alloc_filled(len: usize, fill_byte: u8) -> Vec<T> {
-        let mut v = vec![T::zeroed(); len];
-        bytemuck::cast_slice_mut::<T, u8>(&mut v).fill(fill_byte);
-        v
+        self.meta_lock.lock().default_byte = b;
     }
 
     pub fn initialize(
@@ -89,166 +292,201 @@ impl<T: Pod> Dataset<T> {
         capacity: SizeType,
         init_data: Option<&[T]>,
     ) {
-        let mut g = self.inner.write();
-        g.rows = rows;
-        g.cols = cols;
-        g.inc_rows = 0;
-        g.inc_blocks.clear();
-        g.max_rows = capacity.max(rows);
-
-        let block_rows = rows_in_block.max(1) as f64;
-        let ex = block_rows.log2().ceil().max(0.0) as usize;
-        g.rows_in_block_ex = ex;
-        g.rows_in_block_mask = (1usize << ex) - 1;
-
-        let total = (rows.max(0) as usize) * (cols.max(0) as usize);
-        if let Some(src) = init_data {
-            let mut buf = Self::alloc_filled(total, g.default_byte);
-            let copy_len = total.min(src.len());
-            buf[..copy_len].copy_from_slice(&src[..copy_len]);
-            g.base_data = buf;
-        } else {
-            g.base_data = Self::alloc_filled(total, g.default_byte);
+        let mut meta = self.meta_lock.lock();
+        let new_box = Self::build_storage(
+            rows,
+            cols,
+            rows_in_block,
+            capacity,
+            meta.default_byte,
+            init_data,
+        );
+        let old_ptr = self.storage.swap(Box::into_raw(new_box), Ordering::AcqRel);
+        if !old_ptr.is_null() {
+            unsafe {
+                meta.retired.push(Box::from_raw(old_ptr));
+            }
         }
     }
 
     #[inline]
     pub fn rows(&self) -> SizeType {
-        let g = self.inner.read();
-        g.rows + g.inc_rows
+        let st = self.storage_ref();
+        st.rows + (st.inc_rows.load(Ordering::Acquire) as SizeType)
     }
 
     #[inline]
     pub fn cols(&self) -> DimensionType {
-        self.inner.read().cols
+        self.storage_ref().cols
     }
 
     #[inline]
     pub fn buffer_size(&self) -> u64 {
-        let g = self.inner.read();
-        let r = (g.rows + g.inc_rows).max(0) as u64;
-        let c = g.cols.max(0) as u64;
+        let st = self.storage_ref();
+        let r = (st.rows + (st.inc_rows.load(Ordering::Acquire) as SizeType)).max(0) as u64;
+        let c = st.cols.max(0) as u64;
         (std::mem::size_of::<SizeType>() + std::mem::size_of::<DimensionType>()) as u64
             + r * c * (std::mem::size_of::<T>() as u64)
     }
 
+    #[inline]
+    pub fn read_row_into(&self, index: SizeType, dst: &mut [T]) -> bool {
+        let st = self.storage_ref();
+        let Some((ptr, cols)) = Self::row_ptr(st, index) else {
+            return false;
+        };
+        let n = dst.len().min(cols);
+        unsafe {
+            atomic_copy_load(ptr, &mut dst[..n]);
+        }
+        true
+    }
+
+    #[inline]
+    pub fn get_elem(&self, index: SizeType, col: usize) -> Option<T> {
+        let st = self.storage_ref();
+        let (ptr, cols) = Self::row_ptr(st, index)?;
+        if col >= cols {
+            return None;
+        }
+        let mut val = [T::zeroed(); 1];
+        unsafe {
+            atomic_copy_load(ptr.add(col), &mut val);
+        }
+        Some(val[0])
+    }
+
+    #[inline]
     pub fn get_row(&self, index: SizeType) -> Option<Vec<T>> {
-        let g = self.inner.read();
-        if index < 0 || index >= g.rows + g.inc_rows {
-            return None;
+        let st = self.storage_ref();
+        let (ptr, cols) = Self::row_ptr(st, index)?;
+        let mut out = vec![T::zeroed(); cols];
+        unsafe {
+            atomic_copy_load(ptr, &mut out);
         }
-        let cols = g.cols as usize;
-        if index < g.rows {
-            let start = (index as usize) * cols;
-            Some(g.base_data[start..start + cols].to_vec())
-        } else {
-            let inc_idx = (index - g.rows) as usize;
-            let blk = inc_idx >> g.rows_in_block_ex;
-            let pos = (inc_idx & g.rows_in_block_mask) * cols;
-            Some(g.inc_blocks[blk][pos..pos + cols].to_vec())
-        }
+        Some(out)
     }
 
+    /// Zero-copy slice borrow for immutable / write-once vector datasets (`samples`, `HeadVectors`).
+    #[inline]
     pub fn with_row<R>(&self, index: SizeType, f: impl FnOnce(&[T]) -> R) -> Option<R> {
-        let g = self.inner.read();
-        if index < 0 || index >= g.rows + g.inc_rows {
-            return None;
-        }
-        let cols = g.cols as usize;
-        if index < g.rows {
-            let start = (index as usize) * cols;
-            Some(f(&g.base_data[start..start + cols]))
-        } else {
-            let inc_idx = (index - g.rows) as usize;
-            let blk = inc_idx >> g.rows_in_block_ex;
-            let pos = (inc_idx & g.rows_in_block_mask) * cols;
-            Some(f(&g.inc_blocks[blk][pos..pos + cols]))
-        }
+        let st = self.storage_ref();
+        let (ptr, cols) = Self::row_ptr(st, index)?;
+        let slice = unsafe { std::slice::from_raw_parts(ptr as *const T, cols) };
+        Some(f(slice))
     }
 
+    /// Sharded per-row atomic read-modify-write (never blocks other rows or readers).
+    #[inline]
     pub fn with_row_mut<R>(&self, index: SizeType, f: impl FnOnce(&mut [T]) -> R) -> Option<R> {
-        let mut g = self.inner.write();
-        if index < 0 || index >= g.rows + g.inc_rows {
-            return None;
-        }
-        let cols = g.cols as usize;
-        if index < g.rows {
-            let start = (index as usize) * cols;
-            Some(f(&mut g.base_data[start..start + cols]))
+        let _row_guard = self.row_locks.get(index).lock();
+        let st = self.storage_ref();
+        let (ptr, cols) = Self::row_ptr(st, index)?;
+        if cols <= 4 {
+            let mut inline_buf = [T::zeroed(); 4];
+            unsafe {
+                atomic_copy_load(ptr, &mut inline_buf[..cols]);
+            }
+            let res = f(&mut inline_buf[..cols]);
+            unsafe {
+                atomic_copy_store(&inline_buf[..cols], ptr);
+            }
+            Some(res)
         } else {
-            let inc_idx = (index - g.rows) as usize;
-            let blk = inc_idx >> g.rows_in_block_ex;
-            let pos = (inc_idx & g.rows_in_block_mask) * cols;
-            Some(f(&mut g.inc_blocks[blk][pos..pos + cols]))
+            let mut buf = vec![T::zeroed(); cols];
+            unsafe {
+                atomic_copy_load(ptr, &mut buf);
+            }
+            let res = f(&mut buf);
+            unsafe {
+                atomic_copy_store(&buf, ptr);
+            }
+            Some(res)
         }
     }
 
+    /// Lock-free atomic row store (caller holds any logical per-node lock such as `FineGrainedLock`).
+    #[inline]
     pub fn set_row(&self, index: SizeType, values: &[T]) -> SptagResult<()> {
-        self.with_row_mut(index, |dst| {
-            let n = dst.len().min(values.len());
-            dst[..n].copy_from_slice(&values[..n]);
-        })
-        .ok_or(ErrorCode::VectorNotFound)
+        let st = self.storage_ref();
+        let Some((ptr, cols)) = Self::row_ptr(st, index) else {
+            return Err(ErrorCode::VectorNotFound);
+        };
+        let n = cols.min(values.len());
+        unsafe {
+            atomic_copy_store(&values[..n], ptr);
+        }
+        Ok(())
     }
 
     pub fn add_batch(&self, num: SizeType, data: Option<&[T]>) -> SptagResult<SizeType> {
         if num < 0 {
             return Err(ErrorCode::Fail);
         }
-        let mut g = self.inner.write();
-        let cur_total = g.rows + g.inc_rows;
-        if cur_total > g.max_rows - num {
+        let meta = self.meta_lock.lock();
+        let default_byte = meta.default_byte;
+        let st = self.storage_ref();
+        let cur_inc = st.inc_rows.load(Ordering::Acquire) as SizeType;
+        let cur_total = st.rows + cur_inc;
+        if cur_total > st.max_rows - num {
             return Err(ErrorCode::MemoryOverFlow);
         }
-        let cols = g.cols as usize;
-        let block_rows = g.rows_in_block_mask + 1;
+        let cols = st.cols as usize;
+        let block_rows = st.rows_in_block_mask + 1;
         let mut written: SizeType = 0;
 
         while written < num {
-            let inc_offset = (g.inc_rows + written) as usize;
-            let blk_idx = inc_offset >> g.rows_in_block_ex;
-            if blk_idx >= g.inc_blocks.len() {
-                let blk = Self::alloc_filled(block_rows * cols, g.default_byte).into_boxed_slice();
-                g.inc_blocks.push(blk);
+            let inc_offset = (cur_inc + written) as usize;
+            let blk_idx = inc_offset >> st.rows_in_block_ex;
+            if blk_idx >= st.inc_blocks.len() {
+                return Err(ErrorCode::MemoryOverFlow);
             }
-            let blk_pos = inc_offset & g.rows_in_block_mask;
+            let mut blk_ptr = st.inc_blocks[blk_idx].load(Ordering::Acquire);
+            if blk_ptr.is_null() {
+                let new_blk = Self::alloc_cells(st.block_elems, default_byte);
+                let raw_slice = Box::into_raw(new_blk);
+                blk_ptr = raw_slice as *mut UnsafeCell<T>;
+                st.inc_blocks[blk_idx].store(blk_ptr, Ordering::Release);
+            }
+            let blk_pos = inc_offset & st.rows_in_block_mask;
             let to_write = ((block_rows - blk_pos) as SizeType).min(num - written);
             if let Some(src) = data {
                 let dst_start = blk_pos * cols;
                 let src_start = (written as usize) * cols;
                 let count_elems = (to_write as usize) * cols;
-                g.inc_blocks[blk_idx][dst_start..dst_start + count_elems]
-                    .copy_from_slice(&src[src_start..src_start + count_elems]);
+                if count_elems > 0 {
+                    unsafe {
+                        let dst_ptr = (*blk_ptr.add(dst_start)).get();
+                        atomic_copy_store(&src[src_start..src_start + count_elems], dst_ptr);
+                    }
+                }
             }
             written += to_write;
         }
-        g.inc_rows += written;
+        st.inc_rows
+            .store((cur_inc + written) as i64, Ordering::Release);
         Ok(cur_total)
     }
 
     /// Exact C++ binary format: `[R: SizeType][C: DimensionType][R * C elements of T]`.
     pub fn save_to_writer(&self, writer: &mut dyn Write) -> SptagResult<()> {
-        let g = self.inner.read();
-        let total_rows = g.rows + g.inc_rows;
+        let _meta = self.meta_lock.lock();
+        let st = self.storage_ref();
+        let inc_rows_sz = st.inc_rows.load(Ordering::Acquire) as SizeType;
+        let total_rows = st.rows + inc_rows_sz;
         #[cfg(not(feature = "large-vid"))]
         writer.write_i32::<LittleEndian>(total_rows)?;
         #[cfg(feature = "large-vid")]
         writer.write_i64::<LittleEndian>(total_rows)?;
-        writer.write_i32::<LittleEndian>(g.cols)?;
+        writer.write_i32::<LittleEndian>(st.cols)?;
 
-        let cols = g.cols as usize;
-        let base_elems = (g.rows as usize) * cols;
-        writer.write_all(bytemuck::cast_slice(&g.base_data[..base_elems]))?;
-
-        let inc_rows = g.inc_rows as usize;
-        let full_blocks = inc_rows >> g.rows_in_block_ex;
-        let block_elems = (g.rows_in_block_mask + 1) * cols;
-        for b in 0..full_blocks {
-            writer.write_all(bytemuck::cast_slice(&g.inc_blocks[b][..block_elems]))?;
-        }
-        let remain_rows = inc_rows & g.rows_in_block_mask;
-        if remain_rows > 0 {
-            writer.write_all(bytemuck::cast_slice(&g.inc_blocks[full_blocks][..remain_rows * cols]))?;
+        let cols = st.cols as usize;
+        let mut row_buf = vec![T::zeroed(); cols.max(1)];
+        for r in 0..total_rows {
+            if cols > 0 {
+                let _ = self.read_row_into(r, &mut row_buf[..cols]);
+                writer.write_all(bytemuck::cast_slice(&row_buf[..cols]))?;
+            }
         }
         Ok(())
     }
@@ -273,14 +511,19 @@ impl<T: Pod> Dataset<T> {
         let rows = reader.read_i64::<LittleEndian>()?;
         let cols = reader.read_i32::<LittleEndian>()?;
 
-        self.initialize(rows, cols, block_size, capacity.max(rows), None);
-        let mut g = self.inner.write();
         let total_elems = (rows.max(0) as usize) * (cols.max(0) as usize);
-        reader.read_exact(bytemuck::cast_slice_mut(&mut g.base_data[..total_elems]))?;
+        let mut buf = vec![T::zeroed(); total_elems];
+        reader.read_exact(bytemuck::cast_slice_mut(&mut buf))?;
+        self.initialize(rows, cols, block_size, capacity.max(rows), Some(&buf));
         Ok(())
     }
 
-    pub fn load_from_file(&self, path: &Path, block_size: SizeType, capacity: SizeType) -> SptagResult<()> {
+    pub fn load_from_file(
+        &self,
+        path: &Path,
+        block_size: SizeType,
+        capacity: SizeType,
+    ) -> SptagResult<()> {
         let file = File::open(path).map_err(|_| ErrorCode::FailedOpenFile)?;
         let mut reader = BufReader::new(file);
         self.load_from_reader(&mut reader, block_size, capacity)
