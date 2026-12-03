@@ -8,6 +8,8 @@ members = [
     "crates/sptag-tikv",
     "crates/sptag-index",
     "crates/sptag-spann",
+    "crates/sptag-cli",
+    "crates/sptag-server",
 ]
 
 [workspace.package]
@@ -24,6 +26,7 @@ sptag-kv = { path = "crates/sptag-kv" }
 sptag-tikv = { path = "crates/sptag-tikv" }
 sptag-index = { path = "crates/sptag-index" }
 sptag-spann = { path = "crates/sptag-spann" }
+sptag-server = { path = "crates/sptag-server" }
 
 parking_lot = "0.12"
 dashmap = "6.1"

@@ -1,0 +1,36 @@
+[package]
+name = "sptag-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sptag-common.workspace = true
+sptag-index.workspace = true
+sptag-spann.workspace = true
+parking_lot.workspace = true
+dashmap.workspace = true
+tokio.workspace = true
+byteorder.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+bytemuck.workspace = true
+sptag-simd.workspace = true
+
+
+[[bin]]
+name = "sptag-server"
+path = "src/bin/sptag_server.rs"
+
+[[bin]]
+name = "sptag-client"
+path = "src/bin/sptag_client.rs"
+
+[[bin]]
+name = "sptag-aggregator"
+path = "src/bin/sptag_aggregator.rs"
+
