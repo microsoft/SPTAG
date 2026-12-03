@@ -1363,6 +1363,19 @@ impl Options {
         writeln!(out, "IndexAlgoType={}", algo_to_str(self.index_algo_type)).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "Dim={}", self.dim).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "VectorSize={}", self.vector_size).map_err(|_| ErrorCode::DiskIOFail)?;
+        if !self.vector_path.is_empty() {
+            writeln!(out, "VectorPath={}", self.vector_path).map_err(|_| ErrorCode::DiskIOFail)?;
+            writeln!(out, "VectorType={:?}", self.vector_type).map_err(|_| ErrorCode::DiskIOFail)?;
+        }
+        if !self.query_path.is_empty() {
+            writeln!(out, "QueryPath={}", self.query_path).map_err(|_| ErrorCode::DiskIOFail)?;
+            writeln!(out, "QueryType={:?}", self.query_type).map_err(|_| ErrorCode::DiskIOFail)?;
+            writeln!(out, "QuerySize={}", self.query_size).map_err(|_| ErrorCode::DiskIOFail)?;
+        }
+        if !self.truth_path.is_empty() {
+            writeln!(out, "TruthPath={}", self.truth_path).map_err(|_| ErrorCode::DiskIOFail)?;
+            writeln!(out, "TruthType={:?}", self.truth_type).map_err(|_| ErrorCode::DiskIOFail)?;
+        }
         writeln!(out, "IndexDirectory={}", self.index_directory).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "HeadVectorIDs={}", self.head_id_file).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "HeadVectors={}", self.head_vector_file).map_err(|_| ErrorCode::DiskIOFail)?;
@@ -1435,6 +1448,7 @@ impl Options {
         writeln!(out, "SearchPostingPageLimit={}", self.search_posting_page_limit).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "Rerank={}", self.rerank).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "EnableADC={}", self.enable_adc).map_err(|_| ErrorCode::DiskIOFail)?;
+        writeln!(out, "Update={}", self.update).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "InPlace={}", self.in_place).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "OutOfPlace={}", self.out_of_place).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "MergeThreshold={}", self.merge_threshold).map_err(|_| ErrorCode::DiskIOFail)?;
@@ -1442,6 +1456,28 @@ impl Options {
         writeln!(out, "ReassignK={}", self.reassign_k).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "AppendThreadNum={}", self.append_thread_num).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "ReassignThreadNum={}", self.reassign_thread_num).map_err(|_| ErrorCode::DiskIOFail)?;
+        writeln!(out, "InsertThreadNum={}", self.insert_thread_num).map_err(|_| ErrorCode::DiskIOFail)?;
+        writeln!(out, "SearchThreadNum={}", self.search_thread_num).map_err(|_| ErrorCode::DiskIOFail)?;
+        writeln!(out, "LatencyLimit={}", self.latency_limit).map_err(|_| ErrorCode::DiskIOFail)?;
+        if self.step > 0 {
+            writeln!(out, "Step={}", self.step).map_err(|_| ErrorCode::DiskIOFail)?;
+        }
+        if self.batches > 0 {
+            writeln!(out, "Batches={}", self.batches).map_err(|_| ErrorCode::DiskIOFail)?;
+        }
+        if self.end_vector_num > 0 {
+            writeln!(out, "EndVectorNum={}", self.end_vector_num).map_err(|_| ErrorCode::DiskIOFail)?;
+        }
+        if !self.full_vector_path.is_empty() {
+            writeln!(out, "FullVectorPath={}", self.full_vector_path).map_err(|_| ErrorCode::DiskIOFail)?;
+        }
+        if !self.update_file_prefix.is_empty() {
+            writeln!(out, "UpdateFilePrefix={}", self.update_file_prefix).map_err(|_| ErrorCode::DiskIOFail)?;
+        }
+        if !self.truth_file_prefix.is_empty() {
+            writeln!(out, "TruthFilePrefix={}", self.truth_file_prefix).map_err(|_| ErrorCode::DiskIOFail)?;
+        }
+        writeln!(out, "CalTruth={}", self.cal_truth).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "PersistentBufferPath={}", self.persistent_buffer_path).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "IterativeSearchHeadBatch={}", self.head_batch).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "Layers={}", self.layers).map_err(|_| ErrorCode::DiskIOFail)?;
