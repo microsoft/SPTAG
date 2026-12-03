@@ -1,0 +1,182 @@
+name: SIFT Performance & Lifecycle Gate (Self-Hosted)
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: 'SIFT evaluation suite to execute'
+        required: true
+        default: 'pr-standard-suite'
+        type: choice
+        options:
+          - pr-standard-suite
+          - sift32k-dynamic-lifecycle
+          - sift1m-fileio-layer1
+          - sift1m-fileio-layer2
+          - sift10m-fileio-layer1-matched
+          - sift10m-fileio-layer2
+          - sift10m-both
+      perf_mode:
+        description: 'How to treat throughput/latency regressions (correctness & recall always fail hard)'
+        required: true
+        default: 'hard'
+        type: choice
+        options:
+          - hard
+          - warn
+      sift_data_dir:
+        description: 'Optional override path containing SIFT .u8bin files on the runner'
+        required: false
+        default: ''
+        type: string
+  pull_request:
+    types: [labeled, synchronize]
+  push:
+    branches:
+      - main
+      - users/qiazh/pre-merge-tikv-bugfix
+
+permissions:
+  contents: read
+
+# Never run two heavy SIFT benchmarks simultaneously on the same physical host.
+concurrency:
+  group: sptag-self-hosted-sift-benchmark
+  cancel-in-progress: false
+
+jobs:
+  sift-evaluation:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'push' ||
+      (
+        github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        (
+          contains(github.event.pull_request.labels.*.name, 'run-sift-perf') ||
+          contains(github.event.pull_request.labels.*.name, 'run-sift-10m')
+        )
+      )
+    runs-on: [self-hosted, linux, x64, sptag-perf]
+    timeout-minutes: 360
+    steps:
+      - name: Checkout candidate revision
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Initialize zstd submodule
+        run: git submodule update --init ThirdParty/zstd
+
+      - name: Configure and build Release SPTAGTest + exact_truth
+        run: |
+          set -euo pipefail
+          PREFIX_ARG=""
+          if [ -d "$HOME/.local/sptag-deps/usr" ]; then
+            PREFIX_ARG="-DCMAKE_PREFIX_PATH=$HOME/.local/sptag-deps/usr"
+            export LD_LIBRARY_PATH="$HOME/.local/sptag-deps/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
+          fi
+          JOBS="$(nproc 2>/dev/null || echo 8)"
+          if [ "$JOBS" -gt 16 ]; then JOBS=16; fi
+          cmake -S . -B build-ci-perf $PREFIX_ARG \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DTIKV=OFF -DGPU=OFF -DRABITQ=OFF
+          cmake --build build-ci-perf --target SPTAGTest -j "$JOBS"
+          g++ -O3 -std=c++20 -mavx2 -fopenmp -IAnnService \
+            evaluation/2026-11-05-sift10m-tikv-pool16-cq8/exact_truth.cpp \
+            Release/libDistanceUtils.a \
+            -o Release/exact_truth
+
+      - name: Resolve suite and SIFT dataset location
+        id: config
+        run: |
+          set -euo pipefail
+          SUITE="${{ inputs.suite }}"
+          if [ -z "$SUITE" ]; then
+            if [ "${{ github.event_name }}" = "pull_request" ] && \
+               [[ "${{ join(github.event.pull_request.labels.*.name, ',') }}" == *"run-sift-10m"* ]]; then
+              SUITE="sift10m-both"
+            else
+              SUITE="pr-standard-suite"
+            fi
+          fi
+
+          DATA_DIR="${{ inputs.sift_data_dir }}"
+          if [ -z "$DATA_DIR" ]; then
+            DATA_DIR="${SPTAG_SIFT_DATA_DIR:-/home/qiazh/SPTAG/benchmark-output/sift11m-auto-lifecycle/input}"
+          fi
+          CACHE_DIR="${SPTAG_CI_CACHE_DIR:-$HOME/.cache/sptag-ci-sift}"
+
+          if [ ! -d "$DATA_DIR" ]; then
+            echo "::error::SIFT data directory not found on self-hosted runner: $DATA_DIR. Set SPTAG_SIFT_DATA_DIR or pass sift_data_dir."
+            exit 1
+          fi
+
+          # Link SIFT input into benchmark-output/sift11m-auto-lifecycle/input for dynamic lifecycle runs.
+          mkdir -p benchmark-output/sift11m-auto-lifecycle/input
+          for f in sift-first-11m.u8bin sift-first-10m.u8bin query.10k.u8bin query.10K.u8bin; do
+            if [ -f "$DATA_DIR/$f" ] && [ ! -e "benchmark-output/sift11m-auto-lifecycle/input/$f" ]; then
+              ln -s "$DATA_DIR/$f" "benchmark-output/sift11m-auto-lifecycle/input/$f"
+            fi
+          done
+          if [ ! -f "benchmark-output/sift11m-auto-lifecycle/data.json" ] && \
+             [ -f "/home/qiazh/SPTAG/benchmark-output/sift11m-auto-lifecycle/data.json" ]; then
+            cp "/home/qiazh/SPTAG/benchmark-output/sift11m-auto-lifecycle/data.json" \
+               "benchmark-output/sift11m-auto-lifecycle/data.json"
+          elif [ ! -f "benchmark-output/sift11m-auto-lifecycle/data.json" ]; then
+            printf '{"source":"local-self-hosted-cache","dimension":128}\n' \
+              > benchmark-output/sift11m-auto-lifecycle/data.json
+          fi
+
+          echo "suite=$SUITE" >> "$GITHUB_OUTPUT"
+          echo "data_dir=$DATA_DIR" >> "$GITHUB_OUTPUT"
+          echo "cache_dir=$CACHE_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Execute SIFT correctness & performance gate
+        run: |
+          set -euo pipefail
+          if [ -d "$HOME/.local/sptag-deps/usr" ]; then
+            export LD_LIBRARY_PATH="$HOME/.local/sptag-deps/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
+          fi
+          SUITE="${{ steps.config.outputs.suite }}"
+          DATA_DIR="${{ steps.config.outputs.data_dir }}"
+          CACHE_DIR="${{ steps.config.outputs.cache_dir }}"
+          PERF_MODE="${{ inputs.perf_mode || 'hard' }}"
+          OUT_ROOT="$PWD/ci-sift-artifacts"
+          mkdir -p "$OUT_ROOT"
+
+          case "$SUITE" in
+            pr-standard-suite)
+              PROFILES=("sift32k-dynamic-lifecycle" "sift1m-fileio-layer1" "sift1m-fileio-layer2")
+              ;;
+            sift10m-both)
+              PROFILES=("sift10m-fileio-layer1-matched" "sift10m-fileio-layer2")
+              ;;
+            *)
+              PROFILES=("$SUITE")
+              ;;
+          esac
+
+          for PROFILE in "${PROFILES[@]}"; do
+            echo "=== Running SIFT gate profile: $PROFILE ==="
+            python3 Tools/ci/sift_eval_gate.py sift-profile \
+              --profile "$PROFILE" \
+              --binary "$PWD/Release/SPTAGTest" \
+              --exact-truth-binary "$PWD/Release/exact_truth" \
+              --sift-data-dir "$DATA_DIR" \
+              --cache-dir "$CACHE_DIR" \
+              --work-dir "$OUT_ROOT/$PROFILE" \
+              --perf-mode "$PERF_MODE"
+          done
+
+      - name: Upload SIFT evaluation reports and metrics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sift-eval-${{ steps.config.outputs.suite }}-${{ github.run_id }}
+          path: |
+            ci-sift-artifacts/**/*.md
+            ci-sift-artifacts/**/*.json
+            ci-sift-artifacts/**/*.jsonl
+            ci-sift-artifacts/**/*.ini
+          if-no-files-found: warn

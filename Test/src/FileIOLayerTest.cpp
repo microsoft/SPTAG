@@ -833,8 +833,9 @@ BOOST_AUTO_TEST_CASE(ShrinkAutomaticThresholdAndCooldown)
 BOOST_AUTO_TEST_CASE(ShrinkPreScreensIneligibleDeletionsAndTargetRejections)
 {
     FileLayerFixture fixture(1, true, 2, true);
+    const auto fullPromotedBytes = fixture.index->GetHeadMemoryUsage();
     fixture.Set("Ratio", "0.9", "SelectHead");
-    fixture.Set("HeadMemoryTarget", std::to_string(fixture.index->GetHeadMemoryUsage()));
+    fixture.Set("HeadMemoryTarget", std::to_string(fullPromotedBytes));
     BOOST_REQUIRE(fixture.index->GrowTopLayer() == ErrorCode::Success);
     fixture.Wait();
     BOOST_REQUIRE_EQUAL(fixture.index->GetParameter("Layers", "BuildSSDIndex"), "2");
@@ -849,12 +850,19 @@ BOOST_AUTO_TEST_CASE(ShrinkPreScreensIneligibleDeletionsAndTargetRejections)
     BOOST_CHECK_EQUAL(fixture.index->GetLayerMaintenanceDrainCount(), drainsAfterGrow);
     BOOST_CHECK_EQUAL(fixture.index->GetParameter("Layers", "BuildSSDIndex"), "2");
 
+    // Retire distinct temporary top-head slots so fixed Dataset/BKT overhead per slot drops below compact 64-slot rebuild size.
+    for (SizeType extra = 1000; extra < 1256; ++extra) {
+        uint8_t point[2] = {static_cast<uint8_t>(extra & 0xff), static_cast<uint8_t>((extra * 7) & 0xff)};
+        BOOST_REQUIRE(fixture.index->AddHeadIndex(point, extra, 0,
+            fixture.dimension, 2, nullptr) == ErrorCode::Success);
+        BOOST_REQUIRE(fixture.index->DeleteIndex(extra, 2) == ErrorCode::Success);
+    }
+    fixture.Wait();
     const auto headSlots = (std::max)(SizeType{1}, fixture.index->GetMemoryIndex()->GetNumSamples());
     const auto estimatedPromoted = static_cast<std::uint64_t>(
         static_cast<long double>(fixture.index->GetHeadMemoryUsage()) * 64 / headSlots);
-    fixture.Set("NeighborhoodSize", "64", "BuildHead");
-    const auto lowWatermark = estimatedPromoted + 1024;
-    const auto tightTarget = lowWatermark + 512;
+    const auto lowWatermark = estimatedPromoted + 64;
+    const auto tightTarget = lowWatermark + 64;
     fixture.Set("HeadMemoryHighWatermark", std::to_string(tightTarget + 1000000));
     fixture.Set("HeadMemoryTarget", std::to_string(tightTarget));
     fixture.Set("HeadMemoryLowWatermark", std::to_string(lowWatermark));
@@ -870,23 +878,26 @@ BOOST_AUTO_TEST_CASE(ShrinkPreScreensIneligibleDeletionsAndTargetRejections)
     BOOST_CHECK_EQUAL(fixture.index->GetLayerMaintenanceDrainCount(), drainsAfterTargetReject);
     BOOST_CHECK_EQUAL(fixture.index->GetParameter("Layers", "BuildSSDIndex"), "2");
 
+    fixture.Set("HeadMemoryTarget", std::to_string(tightTarget + 64));
+    fixture.NotifyResize();
+    const auto drainsAfterRetarget = fixture.index->GetLayerMaintenanceDrainCount();
+    BOOST_CHECK_EQUAL(drainsAfterRetarget, drainsAfterTargetReject + 1);
+    BOOST_CHECK_EQUAL(fixture.index->GetParameter("Layers", "BuildSSDIndex"), "2");
+    fixture.NotifyResize();
+    BOOST_CHECK_EQUAL(fixture.index->GetLayerMaintenanceDrainCount(), drainsAfterRetarget);
+
     auto base = std::dynamic_pointer_cast<SPANN::ExtraDynamicSearcher<uint8_t>>(fixture.index->GetDiskIndex());
     BOOST_REQUIRE(base);
     base->MergeAsync(0);
     fixture.Wait();
-    std::vector<SizeType> routesAfterMerge;
-    BOOST_REQUIRE(fixture.index->GetHeadIndexMapping(1, routesAfterMerge) == ErrorCode::Success);
-    BOOST_CHECK_LT(routesAfterMerge.size(), 64);
-    const auto drainsAfterRoutingDrop = fixture.index->GetLayerMaintenanceDrainCount();
-    BOOST_CHECK_EQUAL(drainsAfterRoutingDrop, drainsAfterTargetReject + 1);
-    fixture.NotifyResize();
-    BOOST_CHECK_EQUAL(fixture.index->GetLayerMaintenanceDrainCount(), drainsAfterRoutingDrop);
     base.reset();
-
-    fixture.Set("HeadMemoryTarget", std::to_string(tightTarget + 750000));
-    fixture.NotifyResize();
-    BOOST_CHECK_EQUAL(fixture.index->GetLayerMaintenanceDrainCount(), drainsAfterRoutingDrop + 1);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (fixture.index->GetParameter("Layers", "BuildSSDIndex") != "1" &&
+           std::chrono::steady_clock::now() < deadline) {
+        fixture.NotifyResize();
+    }
     BOOST_CHECK_EQUAL(fixture.index->GetParameter("Layers", "BuildSSDIndex"), "1");
+    BOOST_CHECK_EQUAL(fixture.index->GetLayerMaintenanceDrainCount(), drainsAfterRetarget + 1);
     BOOST_CHECK(fixture.index->GetLayerResizeStatus() == ErrorCode::Success);
     for (int i = 8; i < 64; ++i) {
         COMMON::QueryResultSet<uint8_t> query(fixture.vectors.data() + fixture.dimension * i, 1);

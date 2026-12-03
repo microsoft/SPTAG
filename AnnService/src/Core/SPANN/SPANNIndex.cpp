@@ -2705,6 +2705,13 @@ template <typename T> ErrorCode Index<T>::SetParameter(const char *p_param, cons
     if (SPTAG::Helper::StrUtils::StrEqualIgnoreCase(p_section, "BuildHead") &&
         !SPTAG::Helper::StrUtils::StrEqualIgnoreCase(p_param, "isExecute"))
     {
+        if (m_bReady && m_topIndex != nullptr &&
+            SPTAG::Helper::StrUtils::StrEqualIgnoreCase(p_param, "NeighborhoodSize") &&
+            m_topIndex->GetParameter(p_param) != p_value) {
+            SPTAGLIB_LOG(Helper::LogLevel::LL_Error,
+                "BuildHead.NeighborhoodSize cannot be changed on a built index.\n");
+            return ErrorCode::Fail;
+        }
         m_shrinkRejectedRoutingFloor.store(0, std::memory_order_release);
         m_shrinkRejectedTargetWatermark.store(0, std::memory_order_relaxed);
         m_shrinkRejectedLayers.store(0, std::memory_order_relaxed);

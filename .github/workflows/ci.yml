@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   documentation:
     runs-on: ubuntu-24.04
@@ -20,8 +24,14 @@ jobs:
         run: node --test Tools/check-docs.test.mjs
       - name: Check local documentation links and fences
         run: node Tools/check-docs.mjs
-      - name: Check legacy driver syntax
-        run: bash -n build_spresh.sh
+      - name: Check shell script syntax
+        run: bash -n build_spresh.sh Tools/ci/setup_self_hosted_runner.sh
+      - name: Verify published SIFT evaluation reports offline
+        run: python3 Tools/ci/sift_eval_gate.py verify-published
+      - name: Run SIFT evaluation & CI gate unit tests
+        run: |
+          python3 -m unittest discover -s evaluation/2026-11-05-sift10m-tikv-pool16-cq8 -p 'test_*.py' -v
+          python3 -m unittest discover -s Tools/ci -p 'test_*.py' -v
 
   linux-baseline:
     runs-on: ubuntu-24.04
@@ -45,14 +55,25 @@ jobs:
         run: |
           cmake -S Examples/cpp -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DTIKV=OFF -DGPU=OFF -DRABITQ=OFF
-      - name: Build baseline targets
-        run: cmake --build build --target sptag_sdk_example _SPTAG indexbuilder indexsearcher SPTAGTest --parallel 2
+      - name: Build baseline targets and exact_truth helper
+        run: |
+          cmake --build build --target sptag_sdk_example _SPTAG indexbuilder indexsearcher SPTAGTest --parallel 2
+          g++ -O3 -std=c++20 -mavx2 -fopenmp -IAnnService \
+            evaluation/2026-11-05-sift10m-tikv-pool16-cq8/exact_truth.cpp \
+            Release/libDistanceUtils.a \
+            -o Release/exact_truth
       - name: Check standalone C++ SDK and independent-process reload
         run: |
           build/sptag_sdk_example quickstart-output/cpp
           build/sptag_sdk_example quickstart-output/cpp --load
       - name: Test public Python SDK
         run: python3 -m unittest discover -s Test/python -v
+      - name: Verify exact_truth tie-breaking and SIFT lifecycle profile contracts
+        run: |
+          EXACT_TRUTH_BIN="$PWD/Release/exact_truth" \
+            python3 -m unittest discover -s evaluation/2026-11-05-sift10m-tikv-pool16-cq8 -p 'test_reproduce.py' -k exact_truth -v
+          SPTAG_TEST_BINARY="$PWD/Release/SPTAGTest" \
+            python3 -m unittest discover -s benchmark-output/sift11m-auto-lifecycle -p 'test_profile.py' -v
       - name: Check Python SDK and independent-process reload
         run: |
           python3 Examples/python/quickstart.py --index quickstart-output/python
@@ -67,7 +88,13 @@ jobs:
             --load --queries quickstart-output/spann/queries.npy
       - name: Run self-contained unit tests
         working-directory: Release
-        run: ./SPTAGTest --run_test=CommonHelperTest:IniReaderTest:ConcurrentHashMapTest:AlgoTest/BKTTest:AlgoTest/KDTTest --log_level=test_suite
+        run: ./SPTAGTest --run_test=CommonHelperTest:IniReaderTest:ConcurrentHashMapTest:StringConvertTest:TestDataGeneratorTest:AlgoTest/BKTTest:AlgoTest/KDTTest --log_level=test_suite --color_output=no
+      - name: Run SPANN FILEIO dynamic-layer growth, shrink, and merge suite
+        working-directory: Release
+        run: >-
+          ./SPTAGTest
+          '--run_test=FileIOLayerTest:!FileIOLayerTest/Sift10MCheckpointReload:!FileIOLayerTest/AutomaticLargerWorkload:!FileIOLayerTest/AutomaticOrdinaryMergeLargerWorkload'
+          --log_level=test_suite --color_output=no
       - name: Known visibility regression diagnostic (non-blocking)
         id: dedup
         continue-on-error: true
@@ -84,4 +111,153 @@ jobs:
         with:
           name: visibility-diagnostic
           path: Release/dedup-diagnostic.log
+          if-no-files-found: warn
+
+  linux-asan:
+    runs-on: ubuntu-24.04
+    env:
+      OMP_NUM_THREADS: '2'
+      ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1:strict_string_checks=1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build \
+            libboost-system-dev libboost-thread-dev libboost-serialization-dev \
+            libboost-regex-dev libboost-filesystem-dev libboost-test-dev libtbb-dev libnuma-dev
+      - name: Initialize zstd submodule
+        run: git submodule update --init ThirdParty/zstd
+      - name: Configure and build SPTAGTest with AddressSanitizer
+        run: |
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DUSE_ASAN=ON \
+            -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DTIKV=OFF -DGPU=OFF -DRABITQ=OFF \
+            -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$PWD/asan-bin" \
+            -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$PWD/asan-bin" \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/asan-bin"
+          cmake --build build-asan --target SPTAGTest --parallel 2
+      - name: Run core and dynamic-layer tests under AddressSanitizer
+        run: >-
+          ./asan-bin/SPTAGTest
+          '--run_test=CommonHelperTest:IniReaderTest:ConcurrentHashMapTest:FileIOLayerTest/ShrinkPreScreensIneligibleDeletionsAndTargetRejections:FileIOLayerTest/OrdinaryMergeHonorsConfiguredThreshold:FileIOLayerTest/AutomaticOrdinaryMergeSmallWorkload'
+          --log_level=test_suite --color_output=no
+
+  linux-feature-matrix:
+    runs-on: ubuntu-24.04
+    env:
+      OMP_NUM_THREADS: '2'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: tikv-mock
+            cmake_flags: '-DTIKV=ON -DRABITQ=OFF'
+            test_filter: 'TiKVIOTest:DynamicLayerTest'
+          - name: rabitq
+            cmake_flags: '-DTIKV=OFF -DRABITQ=ON'
+            test_filter: 'RaBitQQuantizerTest'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies (${{ matrix.name }})
+        run: |
+          sudo apt-get update
+          EXTRA_PKGS=""
+          if [ "${{ matrix.name }}" = "tikv-mock" ]; then
+            EXTRA_PKGS="pkg-config libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc libabsl-dev"
+          fi
+          sudo apt-get install -y build-essential cmake ninja-build \
+            libboost-system-dev libboost-thread-dev libboost-serialization-dev \
+            libboost-regex-dev libboost-filesystem-dev libboost-test-dev libtbb-dev libnuma-dev $EXTRA_PKGS
+      - name: Initialize submodules and generated sources (${{ matrix.name }})
+        run: |
+          if [ "${{ matrix.name }}" = "rabitq" ]; then
+            git submodule update --init ThirdParty/zstd ThirdParty/RaBitQOfficial
+          else
+            git submodule update --init ThirdParty/zstd
+            (cd ThirdParty/kvproto && ./generate_cpp.sh)
+          fi
+      - name: Configure and build SPTAGTest (${{ matrix.name }})
+        run: |
+          cmake -S . -B build-feature -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DGPU=OFF -DLARGEVID=OFF \
+            -DLIBRARYONLY=OFF ${{ matrix.cmake_flags }}
+          cmake --build build-feature --target SPTAGTest --parallel 2
+      - name: Run feature unit and mock integration tests (${{ matrix.name }})
+        working-directory: Release
+        run: ./SPTAGTest '--run_test=${{ matrix.test_filter }}' --log_level=test_suite --color_output=no
+
+  pr-ab-perf-gate:
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    env:
+      OMP_NUM_THREADS: '2'
+    steps:
+      - name: Checkout candidate (PR) revision
+        uses: actions/checkout@v4
+        with:
+          path: pr-src
+          fetch-depth: 2
+      - name: Resolve base revision
+        id: base
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "ref=${{ github.event.pull_request.base.sha }}" >> "$GITHUB_OUTPUT"
+          else
+            BASE_SHA="$(git -C pr-src rev-parse HEAD~1 2>/dev/null || git -C pr-src rev-parse HEAD)"
+            echo "ref=$BASE_SHA" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Checkout base revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.base.outputs.ref }}
+          path: base-src
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build \
+            libboost-system-dev libboost-thread-dev libboost-serialization-dev \
+            libboost-regex-dev libboost-filesystem-dev libboost-test-dev libtbb-dev libnuma-dev
+      - name: Build PR and Base SPTAGTest binaries
+        run: |
+          git -C pr-src submodule update --init ThirdParty/zstd
+          cmake -S pr-src -B pr-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DTIKV=OFF -DGPU=OFF -DRABITQ=OFF
+          cmake --build pr-build --target SPTAGTest --parallel 2
+
+          # Base revision may contain pre-existing build bugs being fixed by this PR; tolerate with --allow-broken-base.
+          if git -C base-src submodule update --init ThirdParty/zstd && \
+             cmake -S base-src -B base-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+               -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DTIKV=OFF -DGPU=OFF -DRABITQ=OFF && \
+             cmake --build base-build --target SPTAGTest --parallel 2; then
+            echo "Base SPTAGTest built successfully."
+          else
+            echo "::warning::Base revision failed to build; running standalone PR benchmark gate."
+          fi
+      - name: Run SPANN FILEIO Layer-1 & Layer-2 A/B correctness and performance gate
+        run: |
+          python3 pr-src/Tools/ci/sift_eval_gate.py ab-compare \
+            --base-binary "$PWD/base-src/Release/SPTAGTest" \
+            --pr-binary "$PWD/pr-src/Release/SPTAGTest" \
+            --allow-broken-base \
+            --work-dir "$PWD/ab-gate-output" \
+            --base-vectors 8000 \
+            --insert-vectors 4000 \
+            --batch-num 4 \
+            --num-queries 200 \
+            --layers 1 2 \
+            --threads 2 \
+            --repeats 2 \
+            --max-check 1024 \
+            --perf-mode warn
+      - name: Upload A/B benchmark summary and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-ab-benchmark-report
+          path: |
+            ab-gate-output/ab-summary.md
+            ab-gate-output/ab-summary.json
+            ab-gate-output/*/output.json
+            ab-gate-output/*/saved-indexloader.ini
           if-no-files-found: warn
