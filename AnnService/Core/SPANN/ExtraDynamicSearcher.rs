@@ -1454,7 +1454,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             let mut candidate_head_vids: [SizeType; 2] = [-1, -1];
             let mut candidate_head_vers: [u8; 2] = [0, 0];
 
-            let (stored_vt, stored_dim) = if self.parent.get_quantizer().is_some() {
+            let (stored_vt, stored_dim) = if self.parent.quantizer().is_some() {
                 (VectorValueType::UInt8, vec_data_size)
             } else {
                 (T::VALUE_TYPE, self.parent.feature_dim() as usize)
