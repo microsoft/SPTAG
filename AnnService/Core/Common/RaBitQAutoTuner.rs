@@ -91,6 +91,32 @@ impl RaBitQAutoTuner {
         result_count: usize,
         threads: usize,
     ) -> SptagResult<f32> {
+        Self::evaluate_bits_with_distance(
+            quantizer,
+            base,
+            num_base,
+            queries,
+            num_queries,
+            truth,
+            result_count,
+            threads,
+            DistCalcMethod::L2,
+        )
+    }
+
+    /// Evaluates ADC recall@`result_count` under `distance` (`L2`, `Cosine`, or `InnerProduct`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_bits_with_distance(
+        quantizer: &RaBitQQuantizer,
+        base: &[f32],
+        num_base: usize,
+        queries: &[f32],
+        num_queries: usize,
+        truth: &[Vec<SizeType>],
+        result_count: usize,
+        threads: usize,
+        distance: DistCalcMethod,
+    ) -> SptagResult<f32> {
         let dim = quantizer.dimension() as usize;
         if num_base == 0
             || num_queries == 0
@@ -115,6 +141,7 @@ impl RaBitQAutoTuner {
         quantizer.set_enable_adc(true);
         let q_buf_size = quantizer.quantize_size();
         let eff_k = result_count.min(num_base);
+        let use_l2 = distance == DistCalcMethod::L2;
 
         let eval_closure = || -> Vec<f32> {
             (0..num_queries)
@@ -128,7 +155,12 @@ impl RaBitQAutoTuner {
                     let mut scores = Vec::with_capacity(num_base);
                     for j in 0..num_base {
                         let cand = &codes[j * code_dim..(j + 1) * code_dim];
-                        scores.push((j as SizeType, quantizer.l2_distance(&q_code, cand)));
+                        let d = if use_l2 {
+                            quantizer.l2_distance(&q_code, cand)
+                        } else {
+                            quantizer.cosine_distance(&q_code, cand)
+                        };
+                        scores.push((j as SizeType, d));
                     }
                     let top = top_k_indices(&mut scores, eff_k);
 
@@ -213,7 +245,7 @@ impl RaBitQAutoTuner {
         let mut selected: Option<RaBitQQuantizer> = None;
         let (selected_bits, recall) = Self::select_minimum_bits(target_recall, |bits| {
             let candidate = centroid_model.clone_with_bits(bits).map_err(|_| ErrorCode::Fail)?;
-            let r = Self::evaluate_bits(
+            let r = Self::evaluate_bits_with_distance(
                 &candidate,
                 base,
                 num_base,
@@ -222,6 +254,7 @@ impl RaBitQAutoTuner {
                 &truth,
                 result_count,
                 threads,
+                distance,
             )?;
             if r >= target_recall {
                 selected = Some(candidate);

@@ -6,8 +6,8 @@ use sptag::Core::{
     VectorValueType,
 };
 use sptag::Core::Common::rabitq_quantizer::{
-    excode_ip, pack_rabitqplus_code, unpack_rabitqplus_code, LEGACY_MODEL_VERSION,
-    LOCAL_MODEL_VERSION, MODEL_MAGIC, MODEL_VERSION,
+    excode_ip, pack_rabitqplus_code, unpack_rabitqplus_code, IP_LOCAL_MODEL_VERSION,
+    IP_MODEL_VERSION, LEGACY_MODEL_VERSION, MODEL_MAGIC,
 };
 use sptag::Quantizer::{
     load_quantizer, load_quantizer_from_bytes, load_quantizer_from_file, train_kmeans_f32,
@@ -583,7 +583,7 @@ fn test_rabitq_stores_requested_bits_1_to_8() {
         quantizer.train(&raw, count).unwrap();
         assert_eq!(
             quantizer.num_subvectors(),
-            (dim as i32) * (bits as i32) / 8 + 5 * 4
+            (dim as i32) * (bits as i32) / 8 + 6 * 4
         );
 
         let mut code = vec![0u8; quantizer.num_subvectors() as usize];
@@ -645,7 +645,7 @@ fn test_rabitq_encoded_width_matches_saved_model_padded_dim() {
     let mut quantizer = RaBitQQuantizer::new(dim as DimensionType, bits, false).unwrap();
     quantizer.train(&values, 2).unwrap();
     assert_eq!(quantizer.padded_dimension(), 128);
-    assert_eq!(quantizer.num_subvectors(), 128 * (bits as i32) / 8 + 20);
+    assert_eq!(quantizer.num_subvectors(), 128 * (bits as i32) / 8 + 24);
 
     let (r1, r2, r3) = save_and_reload_all(&quantizer, "rabitq_width");
     for loaded in [r1, r2, r3] {
@@ -667,7 +667,7 @@ fn test_rabitq_rotation_preserves_geometry_and_persistence() {
             let mut quantizer =
                 RaBitQQuantizer::new(dimension as DimensionType, 3, normalize).unwrap();
             quantizer.train(&values, 2).unwrap();
-            assert_eq!(quantizer.model_version(), MODEL_VERSION);
+            assert_eq!(quantizer.model_version(), IP_MODEL_VERSION);
 
             let padded = dimension.div_ceil(64) * 64;
             let expected_buf_size = (2 + 24 + 4 * (padded + dimension * padded)) as u64;
@@ -821,9 +821,9 @@ fn test_rabitq_v4_local_centroids_preserve_adc_sdc_and_persistence() {
             quantizer
                 .set_local_centroids(&centers, center_count)
                 .unwrap();
-            assert_eq!(quantizer.model_version(), LOCAL_MODEL_VERSION);
+            assert_eq!(quantizer.model_version(), IP_LOCAL_MODEL_VERSION);
             assert_eq!(quantizer.local_centroid_count(), center_count);
-            assert_eq!(quantizer.num_subvectors(), 128 * (bits as i32) / 8 + 24);
+            assert_eq!(quantizer.num_subvectors(), 128 * (bits as i32) / 8 + 28);
             assert_eq!(
                 quantizer.buffer_size(),
                 global_size + 4 + (center_count * 128 * 4) as u64
@@ -848,7 +848,10 @@ fn test_rabitq_v4_local_centroids_preserve_adc_sdc_and_persistence() {
 
             for model in [&disk_loaded, &mem_loaded, &cloned] {
                 model.set_enable_adc(true);
-                assert_eq!(model.quantize_size(), (128 + 2 + center_count) * 4);
+                assert_eq!(
+                    model.quantize_size(),
+                    (128 + 2 + center_count + 1 + center_count) * 4
+                );
 
                 let mut query = vec![0u8; model.quantize_size()];
                 model.quantize_vector(

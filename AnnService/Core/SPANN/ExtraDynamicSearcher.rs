@@ -1454,13 +1454,22 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             let mut candidate_head_vids: [SizeType; 2] = [-1, -1];
             let mut candidate_head_vers: [u8; 2] = [0, 0];
 
+            let (stored_vt, stored_dim) = if self.parent.get_quantizer().is_some() {
+                (VectorValueType::UInt8, vec_data_size)
+            } else {
+                (T::VALUE_TYPE, self.parent.feature_dim() as usize)
+            };
             for &k in &ks {
                 if counts[k] == 0 {
                     continue;
                 }
-                let dist_to_orig = self
-                    .parent
-                    .compute_stored_distance(head_vec_slice, &centers[k]);
+                let dist_to_orig = crate::Core::Common::compute_distance_bytes(
+                    stored_vt,
+                    crate::Core::DistCalcMethod::L2,
+                    head_vec_slice,
+                    &centers[k],
+                    stored_dim,
+                );
                 if same_head_cluster.is_none() && dist_to_orig < EPSILON {
                     same_head_cluster = Some(k);
                     candidate_head_vids[k] = head_id;

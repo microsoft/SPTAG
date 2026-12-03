@@ -16,9 +16,14 @@ pub const MODEL_MAGIC: u32 = 0x3246_4252; // "RBF2"
 pub const LEGACY_MODEL_VERSION: u32 = 2;
 pub const MODEL_VERSION: u32 = 3;
 pub const LOCAL_MODEL_VERSION: u32 = 4;
+pub const IP_MODEL_VERSION: u32 = 5;
+pub const IP_LOCAL_MODEL_VERSION: u32 = 6;
 pub const MAX_LOCAL_CENTROIDS: usize = 65536;
 pub const CODE_FACTOR_COUNT: usize = 5;
+pub const IP_CODE_FACTOR_COUNT: usize = 6;
+pub const IP_ADD_FACTOR_INDEX: usize = 5;
 pub const QUERY_FACTOR_COUNT: usize = 2;
+pub const IP_QUERY_FACTOR_COUNT: usize = 1;
 pub const DEFAULT_ROTATION_SEED: u64 = 0x5242_4632_5350_5447; // deterministic default seed
 
 const MODEL_HEADER_BYTES: usize = 24;
@@ -681,8 +686,9 @@ pub fn excode_ip(query: &[f32], compact_code: &[u8], dim: usize, bits: usize) ->
     (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]) + (lanes[4] + lanes[5]) + (lanes[6] + lanes[7])
 }
 
-/// Global and Local-Residual RaBitQ Quantizer matching `SPTAG::COMMON::RaBitQQuantizer` (v2, v3, v4).
+/// Global and Local-Residual RaBitQ Quantizer matching `SPTAG::COMMON::RaBitQQuantizer` (v2–v6).
 pub struct RaBitQQuantizer {
+    code_factor_count: usize,
     dimension: DimensionType,
     padded_dimension: DimensionType,
     bits: u8,
@@ -698,6 +704,7 @@ pub struct RaBitQQuantizer {
 impl Default for RaBitQQuantizer {
     fn default() -> Self {
         Self {
+            code_factor_count: IP_CODE_FACTOR_COUNT,
             dimension: 0,
             padded_dimension: 0,
             bits: 0,
@@ -733,12 +740,18 @@ impl RaBitQQuantizer {
         self.bits = bits;
         self.normalize = normalize;
         self.enable_adc.store(false, Ordering::Release);
+        self.code_factor_count = IP_CODE_FACTOR_COUNT;
         self.centroid = vec![0.0_f32; padded];
         self.rotation.clear();
         self.local_centroids.clear();
         self.t_const = faster_config_t_const(padded, bits as usize);
         self.trained = false;
         Ok(())
+    }
+
+    #[inline]
+    pub fn has_ip_factor(&self) -> bool {
+        self.code_factor_count == IP_CODE_FACTOR_COUNT
     }
 
     #[inline]
@@ -770,9 +783,15 @@ impl RaBitQQuantizer {
     #[inline]
     pub fn model_version(&self) -> u32 {
         if !self.local_centroids.is_empty() {
-            LOCAL_MODEL_VERSION
+            if self.has_ip_factor() {
+                IP_LOCAL_MODEL_VERSION
+            } else {
+                LOCAL_MODEL_VERSION
+            }
         } else if self.rotation.is_empty() {
             LEGACY_MODEL_VERSION
+        } else if self.has_ip_factor() {
+            IP_MODEL_VERSION
         } else {
             MODEL_VERSION
         }
@@ -817,7 +836,7 @@ impl RaBitQQuantizer {
     #[inline]
     pub fn code_bytes(&self) -> usize {
         self.packed_code_bytes()
-            + CODE_FACTOR_COUNT * std::mem::size_of::<f32>()
+            + self.code_factor_count * std::mem::size_of::<f32>()
             + if self.local_centroids.is_empty() {
                 0
             } else {
@@ -825,12 +844,12 @@ impl RaBitQQuantizer {
             }
     }
 
-    /// Trains a v3 rotated global RaBitQ model using the default deterministic seed.
+    /// Trains an IP-capable v5 rotated global RaBitQ model using the default deterministic seed.
     pub fn train(&mut self, vectors: &[f32], num_vectors: usize) -> SptagResult<()> {
         self.train_with_seed(vectors, num_vectors, DEFAULT_ROTATION_SEED)
     }
 
-    /// Trains a v3 rotated global RaBitQ model with a caller-specified RNG seed.
+    /// Trains an IP-capable v5 rotated global RaBitQ model with a caller-specified RNG seed.
     pub fn train_with_seed(
         &mut self,
         vectors: &[f32],
@@ -843,6 +862,7 @@ impl RaBitQQuantizer {
             return Err(ErrorCode::FailedParseValue);
         }
 
+        self.code_factor_count = IP_CODE_FACTOR_COUNT;
         self.local_centroids.clear();
         self.t_const = faster_config_t_const(p, self.bits as usize);
         self.rotation = generate_matrix_rotator(d, p, seed);
@@ -865,7 +885,7 @@ impl RaBitQQuantizer {
         Ok(())
     }
 
-    /// Trains a legacy v2 identity-transform global centroid model (no rotation matrix).
+    /// Trains a legacy v2 identity-transform global centroid model (no rotation matrix, 5-factor code).
     pub fn train_v2_identity(&mut self, vectors: &[f32], num_vectors: usize) -> SptagResult<()> {
         let d = self.dimension as usize;
         let p = self.padded_dimension as usize;
@@ -873,6 +893,7 @@ impl RaBitQQuantizer {
             return Err(ErrorCode::FailedParseValue);
         }
 
+        self.code_factor_count = CODE_FACTOR_COUNT;
         self.local_centroids.clear();
         self.rotation.clear();
         self.t_const = faster_config_t_const(p, self.bits as usize);
@@ -895,7 +916,7 @@ impl RaBitQQuantizer {
         Ok(())
     }
 
-    /// Configures v4 local residual quantization centers (`1..=65536` `f32` centroids of matching dimension).
+    /// Configures v4/v6 local residual quantization centers (`1..=65536` `f32` centroids of matching dimension).
     /// Requires an already-trained rotated model (`version >= 3`) and enables per-vector optimal scaling.
     pub fn set_local_centroids(
         &mut self,
@@ -904,7 +925,13 @@ impl RaBitQQuantizer {
     ) -> SptagResult<()> {
         let d = self.dimension as usize;
         let p = self.padded_dimension as usize;
-        let query_floats = (p as u64) + (QUERY_FACTOR_COUNT as u64) + (num_centroids as u64);
+        let ip_extra = if self.has_ip_factor() {
+            (IP_QUERY_FACTOR_COUNT as u64) + (num_centroids as u64)
+        } else {
+            0
+        };
+        let query_floats =
+            (p as u64) + (QUERY_FACTOR_COUNT as u64) + (num_centroids as u64) + ip_extra;
         let max_query_floats = (i32::MAX as u64) / (std::mem::size_of::<f32>() as u64);
 
         if !self.ready()
@@ -943,6 +970,7 @@ impl RaBitQQuantizer {
             return Err(ErrorCode::FailedParseValue);
         }
         let mut cloned = Self::new(self.dimension, bits, self.normalize)?;
+        cloned.code_factor_count = self.code_factor_count;
         cloned.centroid = self.centroid.clone();
         cloned.rotation = self.rotation.clone();
         cloned.local_centroids = self.local_centroids.clone();
@@ -955,9 +983,7 @@ impl RaBitQQuantizer {
 
     fn load_header(&mut self, header: &ModelHeader) -> SptagResult<()> {
         if header.magic != MODEL_MAGIC
-            || (header.version != LEGACY_MODEL_VERSION
-                && header.version != MODEL_VERSION
-                && header.version != LOCAL_MODEL_VERSION)
+            || !(LEGACY_MODEL_VERSION..=IP_LOCAL_MODEL_VERSION).contains(&header.version)
             || header.dimension <= 0
             || header.padded_dimension < header.dimension
             || header.padded_dimension % 64 != 0
@@ -967,6 +993,11 @@ impl RaBitQQuantizer {
         }
 
         self.initialize(header.dimension, header.bits as u8, header.normalize != 0)?;
+        self.code_factor_count = if header.version >= IP_MODEL_VERSION {
+            IP_CODE_FACTOR_COUNT
+        } else {
+            CODE_FACTOR_COUNT
+        };
         if self.padded_dimension != header.padded_dimension {
             return Err(ErrorCode::FailedParseValue);
         }
@@ -982,7 +1013,12 @@ impl RaBitQQuantizer {
     fn init_local_centroids_storage(&mut self, count: u32) -> SptagResult<()> {
         let c = count as usize;
         let p = self.padded_dimension as usize;
-        let query_floats = (p as u64) + (QUERY_FACTOR_COUNT as u64) + (c as u64);
+        let ip_extra = if self.has_ip_factor() {
+            (IP_QUERY_FACTOR_COUNT as u64) + (c as u64)
+        } else {
+            0
+        };
+        let query_floats = (p as u64) + (QUERY_FACTOR_COUNT as u64) + (c as u64) + ip_extra;
         let max_query_floats = (i32::MAX as u64) / (std::mem::size_of::<f32>() as u64);
         if c == 0 || c > MAX_LOCAL_CENTROIDS || query_floats > max_query_floats {
             return Err(ErrorCode::FailedParseValue);
@@ -1015,7 +1051,7 @@ impl RaBitQQuantizer {
             }
         }
 
-        if header.version == LOCAL_MODEL_VERSION {
+        if header.version == LOCAL_MODEL_VERSION || header.version == IP_LOCAL_MODEL_VERSION {
             let count = reader
                 .read_u32::<LittleEndian>()
                 .map_err(|_| ErrorCode::FailedParseValue)?;
@@ -1063,7 +1099,7 @@ impl RaBitQQuantizer {
             cursor += rot_bytes;
         }
 
-        if header.version == LOCAL_MODEL_VERSION {
+        if header.version == LOCAL_MODEL_VERSION || header.version == IP_LOCAL_MODEL_VERSION {
             if bytes.len() < cursor + 4 {
                 return Err(ErrorCode::FailedParseValue);
             }
@@ -1096,7 +1132,7 @@ impl RaBitQQuantizer {
         if self.local_centroids.is_empty() {
             return 0;
         }
-        let off = self.packed_code_bytes() + CODE_FACTOR_COUNT * std::mem::size_of::<f32>();
+        let off = self.packed_code_bytes() + self.code_factor_count * std::mem::size_of::<f32>();
         let id = u32::from_le_bytes([code[off], code[off + 1], code[off + 2], code[off + 3]])
             as usize;
         let count = self.local_centroid_count();
@@ -1267,6 +1303,76 @@ impl RaBitQQuantizer {
             f_add + g_add + f_rescale * (ip + k1xsumq * bit_scale)
         }
     }
+
+    fn compute_inner_product_distance(&self, p_x: &[u8], p_y: &[u8], adc: bool) -> f32 {
+        assert!(
+            self.has_ip_factor(),
+            "Legacy RaBitQ models have five-factor codes and do not support InnerProduct distance"
+        );
+        let p = self.padded_dimension as usize;
+        let bits = self.bits as usize;
+        let code_len = self.code_bytes();
+        assert!(p_y.len() >= code_len, "RaBitQ candidate code too short");
+
+        let y_centroid_id = self.centroid_id(p_y);
+        let (_, f_rescale) = self.read_distance_factors(p_y);
+        let ip_add_off = self.packed_code_bytes() + IP_ADD_FACTOR_INDEX * std::mem::size_of::<f32>();
+        let ip_add = f32::from_le_bytes([
+            p_y[ip_add_off],
+            p_y[ip_add_off + 1],
+            p_y[ip_add_off + 2],
+            p_y[ip_add_off + 3],
+        ]);
+        let packed_y = &p_y[..self.packed_code_bytes()];
+        let bit_scale = ((1u32 << bits) - 1) as f32;
+
+        if !adc {
+            assert!(p_x.len() >= code_len, "RaBitQ SDC query code too short");
+            let mut reconstructed_query = vec![0.0_f32; p];
+            self.decode_padded(p_x, &mut reconstructed_query);
+            let centroid_dot = dot_f32(&reconstructed_query, self.centroid_for_id(y_centroid_id));
+            let sum_q: f32 = reconstructed_query.iter().sum();
+            let k1xsumq = -0.5_f32 * sum_q;
+            let ip = excode_ip(&reconstructed_query, packed_y, p, bits);
+            ip_add + (-centroid_dot) + (0.5_f32 * f_rescale) * (ip + k1xsumq * bit_scale)
+        } else {
+            let local_count = self.local_centroid_count();
+            let expected_adc_bytes = (p
+                + QUERY_FACTOR_COUNT
+                + local_count
+                + IP_QUERY_FACTOR_COUNT
+                + local_count)
+                * std::mem::size_of::<f32>();
+            assert!(
+                p_x.len() >= expected_adc_bytes,
+                "RaBitQ ADC query buffer too short"
+            );
+            let query_floats = slice_as_elements::<f32>(p_x, p);
+            let factors_off = p * std::mem::size_of::<f32>();
+            let k1xsumq = f32::from_le_bytes([
+                p_x[factors_off + 4],
+                p_x[factors_off + 5],
+                p_x[factors_off + 6],
+                p_x[factors_off + 7],
+            ]);
+            let dot_factor_idx = QUERY_FACTOR_COUNT
+                + local_count
+                + if local_count == 0 {
+                    0
+                } else {
+                    IP_QUERY_FACTOR_COUNT + y_centroid_id
+                };
+            let dot_off = factors_off + dot_factor_idx * std::mem::size_of::<f32>();
+            let centroid_dot = f32::from_le_bytes([
+                p_x[dot_off],
+                p_x[dot_off + 1],
+                p_x[dot_off + 2],
+                p_x[dot_off + 3],
+            ]);
+            let ip = excode_ip(&query_floats, packed_y, p, bits);
+            ip_add + (-centroid_dot) + (0.5_f32 * f_rescale) * (ip + k1xsumq * bit_scale)
+        }
+    }
 }
 
 impl IQuantizer for RaBitQQuantizer {
@@ -1280,14 +1386,14 @@ impl IQuantizer for RaBitQQuantizer {
         self.compute_l2_distance(p_query_or_code, p_stored_code, self.get_enable_adc())
     }
 
-    fn cosine_distance_sdc(&self, _p_x: &[u8], _p_y: &[u8]) -> f32 {
-        tracing::error!("RaBitQQuantizer supports L2 distance only");
-        f32::INFINITY
+    #[inline]
+    fn cosine_distance_sdc(&self, p_x: &[u8], p_y: &[u8]) -> f32 {
+        self.compute_inner_product_distance(p_x, p_y, false)
     }
 
-    fn cosine_distance(&self, _p_query_or_code: &[u8], _p_stored_code: &[u8]) -> f32 {
-        tracing::error!("RaBitQQuantizer supports L2 distance only");
-        f32::INFINITY
+    #[inline]
+    fn cosine_distance(&self, p_query_or_code: &[u8], p_stored_code: &[u8]) -> f32 {
+        self.compute_inner_product_distance(p_query_or_code, p_stored_code, self.get_enable_adc())
     }
 
     fn quantize_vector(&self, raw_vec: &[u8], vec_out: &mut [u8], adc: bool) {
@@ -1305,7 +1411,12 @@ impl IQuantizer for RaBitQQuantizer {
 
         if adc && self.get_enable_adc() {
             let local_count = self.local_centroid_count();
-            let total_floats = p + QUERY_FACTOR_COUNT + local_count;
+            let ip_extra = if self.has_ip_factor() {
+                IP_QUERY_FACTOR_COUNT + local_count
+            } else {
+                0
+            };
+            let total_floats = p + QUERY_FACTOR_COUNT + local_count + ip_extra;
             assert!(
                 vec_out.len() >= total_floats * std::mem::size_of::<f32>(),
                 "RaBitQ ADC vec_out buffer too small"
@@ -1320,10 +1431,22 @@ impl IQuantizer for RaBitQQuantizer {
             vec_out[query_bytes..query_bytes + 4].copy_from_slice(&g_add.to_le_bytes());
             vec_out[query_bytes + 4..query_bytes + 8].copy_from_slice(&k1xsumq.to_le_bytes());
 
+            let dot_base = query_bytes + (QUERY_FACTOR_COUNT + local_count) * 4;
+            if self.has_ip_factor() {
+                let centroid_dot = dot_f32(&prepared, &self.centroid);
+                vec_out[dot_base..dot_base + 4].copy_from_slice(&centroid_dot.to_le_bytes());
+            }
+
             for id in 0..local_count {
-                let local_norm = euclidean_sqr_f32(&prepared, self.centroid_for_id(id));
+                let c_vec = self.centroid_for_id(id);
+                let local_norm = euclidean_sqr_f32(&prepared, c_vec);
                 let off = query_bytes + (QUERY_FACTOR_COUNT + id) * 4;
                 vec_out[off..off + 4].copy_from_slice(&local_norm.to_le_bytes());
+                if self.has_ip_factor() {
+                    let local_dot = dot_f32(&prepared, c_vec);
+                    let d_off = dot_base + (IP_QUERY_FACTOR_COUNT + id) * 4;
+                    vec_out[d_off..d_off + 4].copy_from_slice(&local_dot.to_le_bytes());
+                }
             }
             return;
         }
@@ -1450,8 +1573,19 @@ impl IQuantizer for RaBitQQuantizer {
         vec_out[factors_off + 12..factors_off + 16].copy_from_slice(&delta.to_le_bytes());
         vec_out[factors_off + 16..factors_off + 20].copy_from_slice(&lower_value.to_le_bytes());
 
+        if self.has_ip_factor() {
+            let mut residual = vec![0.0_f32; p];
+            for i in 0..p {
+                residual[i] = prepared[i] - centroid[i];
+            }
+            let ip_add = 1.0_f32 - dot_f32(&residual, centroid)
+                + 0.5_f32 * (f_add - l2norm_sqr_f32(&residual));
+            let ip_off = factors_off + IP_ADD_FACTOR_INDEX * 4;
+            vec_out[ip_off..ip_off + 4].copy_from_slice(&ip_add.to_le_bytes());
+        }
+
         if local_count > 0 {
-            let cid_off = factors_off + CODE_FACTOR_COUNT * std::mem::size_of::<f32>();
+            let cid_off = factors_off + self.code_factor_count * std::mem::size_of::<f32>();
             vec_out[cid_off..cid_off + 4].copy_from_slice(&centroid_id.to_le_bytes());
         }
     }
@@ -1459,10 +1593,14 @@ impl IQuantizer for RaBitQQuantizer {
     #[inline]
     fn quantize_size(&self) -> usize {
         if self.get_enable_adc() {
+            let local_count = self.local_centroid_count();
+            let ip_extra = if self.has_ip_factor() {
+                IP_QUERY_FACTOR_COUNT + local_count
+            } else {
+                0
+            };
             std::mem::size_of::<f32>()
-                * ((self.padded_dimension as usize)
-                    + QUERY_FACTOR_COUNT
-                    + self.local_centroid_count())
+                * ((self.padded_dimension as usize) + QUERY_FACTOR_COUNT + local_count + ip_extra)
         } else {
             self.code_bytes()
         }
