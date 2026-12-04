@@ -81,6 +81,7 @@ struct DynamicSearcherInner<T: VectorElement> {
     wal: RwLock<Option<Arc<PersistentBuffer>>>,
 
     split_list: DashMap<SizeType, i32>,
+    active_splits: DashMap<SizeType, ()>,
     split_jobs_in_flight: AtomicUsize,
     total_split_submitted: AtomicUsize,
     total_split_completed: AtomicUsize,
@@ -187,6 +188,7 @@ impl<T: VectorElement> ExtraDynamicSearcher<T> {
             stats: IndexStats::default(),
             wal: RwLock::new(None),
             split_list: DashMap::new(),
+            active_splits: DashMap::new(),
             split_jobs_in_flight: AtomicUsize::new(0),
             total_split_submitted: AtomicUsize::new(0),
             total_split_completed: AtomicUsize::new(0),
@@ -1331,6 +1333,40 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         let storage = opts.storage;
         let disable_reassign = opts.disable_reassign;
 
+        struct ActiveSplitGuard<'g> {
+            active: &'g DashMap<SizeType, ()>,
+            split_list: &'g DashMap<SizeType, i32>,
+            head_id: SizeType,
+            released: bool,
+        }
+        impl<'g> ActiveSplitGuard<'g> {
+            fn release_early(&mut self) {
+                if !self.released {
+                    self.split_list.remove(&self.head_id);
+                    self.active.remove(&self.head_id);
+                    self.released = true;
+                }
+            }
+        }
+        impl<'g> Drop for ActiveSplitGuard<'g> {
+            fn drop(&mut self) {
+                self.release_early();
+            }
+        }
+
+        if self.active_splits.insert(head_id, ()).is_some() {
+            // Another worker is already splitting `head_id`; drop `caller_guard` so it can commit cleanly.
+            drop(caller_guard);
+            self.split_list.remove(&head_id);
+            return Ok(());
+        }
+        let mut active_guard = ActiveSplitGuard {
+            active: &self.active_splits,
+            split_list: &self.split_list,
+            head_id,
+            released: false,
+        };
+
         let mut new_heads_id: [SizeType; 2] = [-1, -1];
         let mut new_heads_vec: [Option<Vec<u8>>; 2] = [None, None];
         let mut new_posting_lists: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
@@ -1353,8 +1389,6 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             } else {
                 None
             };
-
-            self.split_list.remove(&head_id);
 
             let mut retry = 0usize;
             let (live_entries, mut found_head_entry, has_live_head, raw_vec_count) = loop {
@@ -1548,7 +1582,19 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                         .contain_sample_in_layer(new_head_vid, self.layer + 1)
                     {
                         if !posting_contains_head(&built_plists[k], new_head_vid, vec_info_size) {
-                            built_plists[k].extend_from_slice(&live_entries[medoids[k]]);
+                            let mut medoid_copy = live_entries[medoids[k]].clone();
+                            medoid_copy[VID_BYTES] = self.version_map.get_version(new_head_vid);
+                            let mut prefixed =
+                                Vec::with_capacity(vec_info_size + built_plists[k].len());
+                            prefixed.extend_from_slice(&medoid_copy);
+                            prefixed.extend_from_slice(&built_plists[k]);
+                            built_plists[k] = prefixed;
+                        }
+                        let max_allowed = posting_limit + buffer_limit;
+                        if built_plists[k].len() / vec_info_size > max_allowed
+                            && storage == Storage::FILEIO
+                        {
+                            built_plists[k].truncate(max_allowed * vec_info_size);
                         }
                         self.db
                             .put(self.db_key(new_head_vid), &built_plists[k], timeout)?;
@@ -1644,8 +1690,30 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                     if !cluster_has_orig_head[k]
                         && !posting_contains_head(&built_plists[k], head_id, vec_info_size)
                     {
-                        built_plists[k].extend_from_slice(&head_entry);
+                        let mut h_copy = head_entry.clone();
+                        h_copy[VID_BYTES] = self.version_map.get_version(head_id);
+                        let mut prefixed =
+                            Vec::with_capacity(vec_info_size + built_plists[k].len());
+                        prefixed.extend_from_slice(&h_copy);
+                        prefixed.extend_from_slice(&built_plists[k]);
+                        built_plists[k] = prefixed;
                     }
+                    let max_allowed = posting_limit + buffer_limit;
+                    if built_plists[k].len() / vec_info_size > max_allowed
+                        && storage == Storage::FILEIO
+                    {
+                        if !posting_contains_head(
+                            &built_plists[k][..max_allowed * vec_info_size],
+                            head_id,
+                            vec_info_size,
+                        ) {
+                            let mut h_copy = head_entry.clone();
+                            h_copy[VID_BYTES] = self.version_map.get_version(head_id);
+                            built_plists[k][..vec_info_size].copy_from_slice(&h_copy);
+                        }
+                        built_plists[k].truncate(max_allowed * vec_info_size);
+                    }
+                    counts[k] = built_plists[k].len() / vec_info_size;
                     self.db
                         .put(self.db_key(head_id), &built_plists[k], timeout)?;
                     self.head_vectors.insert(head_id, head_vec_slice.to_vec());
@@ -1656,6 +1724,20 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                     new_heads_id[k] = new_head_vid;
                     new_heads_vec[k] = Some(centers[k].clone());
 
+                    if !self
+                        .parent
+                        .contain_sample_in_layer(new_head_vid, self.layer + 1)
+                    {
+                        // `new_head_vid` was already split/merged by another worker after `add_head_index`;
+                        // forward any `delta_entries[k]` via `reassign_async` instead of resurrecting its posting.
+                        for entry in delta_entries[k].chunks_exact(vec_info_size) {
+                            self.reassign_async(entry.to_vec(), head_id, true);
+                        }
+                        counts[k] = 0;
+                        new_posting_lists[k] = std::mem::take(&mut built_plists[k]);
+                        continue;
+                    }
+
                     // Re-read current posting of `new_head_vid` in case concurrent appends arrived after `add_head_index`.
                     let cur_new = self
                         .db
@@ -1664,7 +1746,9 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                     if !delta_entries[k].is_empty() || cur_new.len() != built_plists[k].len() {
                         let mut vid_set: HashSet<SizeType> = HashSet::new();
                         let mut merged =
-                            Vec::with_capacity(cur_new.len() + delta_entries[k].len());
+                            Vec::with_capacity(vec_info_size + cur_new.len() + delta_entries[k].len());
+                        let mut has_new_head = false;
+
                         for entry in cur_new.chunks_exact(vec_info_size) {
                             let (vid, ver, _) = parse_entry(entry, vec_data_size);
                             if vid >= 0
@@ -1672,18 +1756,41 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                                 && self.version_map.get_version(vid) == ver
                                 && vid_set.insert(vid)
                             {
+                                if vid == new_head_vid {
+                                    has_new_head = true;
+                                }
                                 merged.extend_from_slice(entry);
                             }
                         }
                         for entry in delta_entries[k].chunks_exact(vec_info_size) {
                             let (vid, _, _) = parse_entry(entry, vec_data_size);
                             if vid_set.insert(vid) {
+                                if vid == new_head_vid {
+                                    has_new_head = true;
+                                }
                                 merged.extend_from_slice(entry);
                             }
+                        }
+                        if !has_new_head {
+                            let mut medoid_copy = live_entries[medoids[k]].clone();
+                            medoid_copy[VID_BYTES] = self.version_map.get_version(new_head_vid);
+                            let mut prefixed = Vec::with_capacity(vec_info_size + merged.len());
+                            prefixed.extend_from_slice(&medoid_copy);
+                            prefixed.extend_from_slice(&merged);
+                            merged = prefixed;
                         }
                         let max_allowed = posting_limit + buffer_limit;
                         let mut cur_len = merged.len() / vec_info_size;
                         if cur_len > max_allowed && storage == Storage::FILEIO {
+                            if !posting_contains_head(
+                                &merged[..max_allowed * vec_info_size],
+                                new_head_vid,
+                                vec_info_size,
+                            ) {
+                                let mut medoid_copy = live_entries[medoids[k]].clone();
+                                medoid_copy[VID_BYTES] = self.version_map.get_version(new_head_vid);
+                                merged[..vec_info_size].copy_from_slice(&medoid_copy);
+                            }
                             merged.truncate(max_allowed * vec_info_size);
                             cur_len = max_allowed;
                         }
@@ -1762,6 +1869,8 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             }
 
             drop(_commit_guards);
+            // Release `active_splits` & `split_list` BEFORE scheduling follow-up `split_async` in case `same_head` still exceeds `posting_limit`.
+            active_guard.release_early();
 
             for k in 0..2 {
                 if counts[k] > posting_limit && new_heads_id[k] >= 0 {
