@@ -11,7 +11,7 @@
       "linux-baseline",
       "linux-asan",
       "linux-feature-matrix",
-      "pr-ab-perf-gate"
+      "sift10m-perf-evidence-gate"
     ],
     "backend": "auto",
     "copilot_model": "",

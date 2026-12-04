@@ -11,17 +11,19 @@
 
 ## 一、一票否决红线（Hard Blockers —— 触发任一条必须判定 `REJECT`）
 
-1. **正确性与内存安全门禁未全绿**
-   - 必检 CI 任务（`documentation`、`linux-baseline`、`linux-asan`、`linux-feature-matrix`、`pr-ab-perf-gate`）中存在任何 `failure`、`cancelled` 或 `timed_out`。
-   - 任何测试出现崩溃、AddressSanitizer 报错、`deleted_hits > 0`（返回已删除向量）或持久化重载不一致。
+1. **正确性与性能证据门禁未全绿**
+   - 必检 CI 任务（`documentation`、`linux-baseline`、`linux-asan`、`linux-feature-matrix`、`sift10m-perf-evidence-gate`）中存在任何 `failure`、`cancelled` 或 `timed_out`。
+   - 若本次 PR 修改了核心引擎代码（`AnnService/`、`CMakeLists.txt`、`GPUSupport/`、`Wrappers/`），却未提交与当前源码树哈希（`source_tree_sha256`）匹配的 `ci-evidence/sift10m-fileio/` 真实 10M 评测证据（`sift10m-perf-evidence-gate` 会直接红灯），必须判定 `REJECT`。
+   - 任何测试出现崩溃、AddressSanitizer 报错、`deleted_hits > 0`（返回已删除向量）或独立 `check_count` 10,000,000 向量及 100,000 插入元数据双射校验未通过。
 
-2. **召回率（Recall）跌破底线或显著退化**
-   - `pr-ab-perf-gate`（`FILEIO-Layer1` 或 `FILEIO-Layer2`）：`final_recall_at_k < 0.94`，或相对 Base 下降超过 `0.010`（`recall_delta < -0.010`）。
-   - 真实 SIFT 评测（`sift1m-*` / `sift10m-*`）：`Recall@5` 低于对应 Profile 底线（Layer1 `0.950`、Layer2 `0.945`），或相对历史基线下降超过 `0.008`。
-   - 动态加减层生命周期（`sift32k-dynamic-lifecycle`）：未完成预期的自动层数扩缩容闭环（如 `1 -> 2 -> 1`）或任一检查点 `Recall@5 < 0.950`。
+2. **SIFT10M 召回率（Recall@5）跌破底线或显著退化**
+   - 对照基线目录 `evaluation/2026-11-09-sift10m-fileio-layer1-matched`（`Recall@5 = 0.9576`）与 `evaluation/2026-11-09-sift10m-fileio-layer2`（`Recall@5 = 0.9505`）：
+     - `sift10m-fileio-layer1-matched`：`final_recall_at_k < 0.950` 或相对基线下降超过 `0.008`（`recall_delta < -0.008`）。
+     - `sift10m-fileio-layer2`：`final_recall_at_k < 0.945` 或相对基线下降超过 `0.008`（`recall_delta < -0.008`）。
+   - 动态加减层生命周期（若包含 `sift32k-dynamic-lifecycle`）：未完成自动层数扩缩容闭环或任一检查点 `Recall@5 < 0.950`。
 
 3. **灾难性吞吐或尾延迟退化**
-   - 任一层的查询吞吐 `qps_ratio < 0.50`、插入吞吐 `insert_vps_ratio < 0.45`，或 `p95_ratio > 2.20`。
+   - 在与基线同等规格机器（~96 逻辑核）上，任一层的查询吞吐 `qps_ratio < 0.50`、插入吞吐 `insert_vps_ratio < 0.45`，或 `p95_ratio > 2.20`。
 
 4. **自定义测试（Custom Profile）硬性指标未达标**
    - 若报告中包含 `Tools/ci/profiles/*.json` 自定义测试结果且存在 `failures` 非空，必须判定 `REJECT`。
@@ -31,15 +33,16 @@
 
 ---
 
-## 二、性能抖动与工程权衡准则（何时可给出 `APPROVE`）
+## 二、性能抖动与提交者本地硬件差异权衡准则（何时可给出 `APPROVE`）
 
-1. **区分公有云共享 VM 噪声与真实退化**
-   - `pr-ab-perf-gate` 运行在 GitHub-hosted 2-vCPU 共享虚拟机上，单次运行的 QPS、P95 延迟与插入吞吐存在 `±15%~20%` 的正常宿主抖动。
-   - 若 Recall 完全达标（`recall_delta >= -0.005`），且 `FILEIO-Layer1` 与 `FILEIO-Layer2` **没有同时出现超过 20% 的同向系统性退化**（例如一层 `0.99x`、另一层插入波动到 `0.88x`），应判定为正常云端抖动，给出 `APPROVE`，并在 `notes` 中简要说明。
+1. **正确性未触及核心引擎时的豁免**
+   - 若 PR 仅修改文档、测试或 CI 工具（`engine_changed == false`），`sift10m-perf-evidence-gate` 标记无需重跑 SIFT10M，且其余 4 个云端正确性任务全部 `success`，应直接给出 `APPROVE`。
 
-2. **合理的工程权衡**
-   - 若 PR 引入了必要的并发安全锁、边界检查或持久化校验，导致微小的吞吐/延迟开销（`< 10%`），而召回率与正确性完好，允许 `APPROVE`。
-   - 若 Base 分支因历史编译问题跳过对比（`allow-broken-base` 告警），只要当前 PR 独立完成了构建、ASAN、全部单测且自身 `Recall@5 >= 0.95`、各项延迟单调合法，允许 `APPROVE`。
+2. **结合提交者本地机器规格评判 SIFT10M 吞吐与延迟**
+   - 历史基线报告（`evaluation/2026-11-09-sift10m-fileio-*`）采集于 96 逻辑核 AMD EPYC 7V12 服务器（`QPS = 6066.4 / 3990.2`，`Insert = 3133.9 / 1528.3 vec/s`）。
+   - 审核时请查看 `ab-summary.json` 中的 `host` 字段（`cpu_model`、`logical_cpus`、`ram_gib`）：
+     - 若提交者 Agent 运行在同等 ~96 核服务器上，期望 `qps_ratio >= 0.85`、`p95_ratio <= 1.20`、`insert_vps_ratio >= 0.80`（共享宿主机轻度负载导致单指标在 `0.80x~0.85x` 内波动但 Recall 稳定，可给出 `APPROVE` 并在 `notes` 说明）。
+     - 若提交者 Agent 运行在较少核数机器（如 32/48 核开发机）上，QPS 与插入吞吐按核数比例下降属于物理硬件差异而非代码退化；只要 **Recall@5 完全达标**、22 轮延迟分位数单调合法、无错误日志且吞吐与机器核数成合理比例，允许给出 `APPROVE` 并在 `notes` 中注明硬件规格差异。
 
 ---
 

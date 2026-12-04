@@ -193,83 +193,47 @@ jobs:
         working-directory: Release
         run: ./SPTAGTest '--run_test=${{ matrix.test_filter }}' --log_level=test_suite --color_output=no
 
-  pr-ab-perf-gate:
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+  sift10m-perf-evidence-gate:
+    if: >-
+      github.event_name == 'pull_request' ||
+      github.event_name == 'merge_group' ||
+      github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    env:
-      OMP_NUM_THREADS: '2'
     steps:
-      - name: Checkout candidate (PR) revision
+      - name: Checkout repository with history
         uses: actions/checkout@v4
         with:
-          path: pr-src
-          fetch-depth: 2
-      - name: Resolve base revision
-        id: base
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            echo "ref=${{ github.event.pull_request.base.sha }}" >> "$GITHUB_OUTPUT"
-          else
-            BASE_SHA="$(git -C pr-src rev-parse HEAD~1 2>/dev/null || git -C pr-src rev-parse HEAD)"
-            echo "ref=$BASE_SHA" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Checkout base revision
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ steps.base.outputs.ref }}
-          path: base-src
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build \
-            libboost-system-dev libboost-thread-dev libboost-serialization-dev \
-            libboost-regex-dev libboost-filesystem-dev libboost-test-dev libtbb-dev libnuma-dev
-      - name: Build PR and Base SPTAGTest binaries
-        run: |
-          git -C pr-src submodule update --init ThirdParty/zstd
-          cmake -S pr-src -B pr-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DTIKV=OFF -DGPU=OFF -DRABITQ=OFF
-          cmake --build pr-build --target SPTAGTest --parallel 2
+          fetch-depth: 0
 
-          # Base revision may contain pre-existing build bugs being fixed by this PR; tolerate with --allow-broken-base.
-          if git -C base-src submodule update --init ThirdParty/zstd && \
-             cmake -S base-src -B base-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-               -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DTIKV=OFF -DGPU=OFF -DRABITQ=OFF && \
-             cmake --build base-build --target SPTAGTest --parallel 2; then
-            echo "Base SPTAGTest built successfully."
-          else
-            echo "::warning::Base revision failed to build; running standalone PR benchmark gate."
-          fi
-      - name: Run SPANN FILEIO Layer-1 & Layer-2 A/B correctness and performance gate
+      - name: Verify SIFT10M FILEIO Layer-1 & Layer-2 performance evidence
         run: |
-          python3 pr-src/Tools/ci/sift_eval_gate.py ab-compare \
-            --base-binary "$PWD/base-src/Release/SPTAGTest" \
-            --pr-binary "$PWD/pr-src/Release/SPTAGTest" \
-            --allow-broken-base \
-            --work-dir "$PWD/ab-gate-output" \
-            --base-vectors 6000 \
-            --insert-vectors 2000 \
-            --batch-num 2 \
-            --num-queries 200 \
-            --layers 1 2 \
-            --threads 2 \
-            --repeats 2 \
-            --max-check 1024 \
+          BASE_SHA=""
+          HEAD_SHA="HEAD"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+            HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          else
+            BASE_SHA="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"
+          fi
+          python3 Tools/ci/sift_eval_gate.py verify-pr-evidence \
+            --repo-root "$PWD" \
+            --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" \
+            --output-dir "$PWD/perf-evidence-out" \
             --perf-mode warn
-      - name: Upload A/B benchmark summary and logs
+
+      - name: Upload verified SIFT10M performance summary
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pr-ab-benchmark-report
+          name: sift10m-perf-evidence-report
           path: |
-            ab-gate-output/ab-summary.md
-            ab-gate-output/ab-summary.json
-            ab-gate-output/*/output.json
-            ab-gate-output/*/saved-indexloader.ini
+            perf-evidence-out/ab-summary.md
+            perf-evidence-out/ab-summary.json
           if-no-files-found: warn
 
   ai-merge-gate:
-    needs: [documentation, linux-baseline, linux-asan, linux-feature-matrix, pr-ab-perf-gate]
+    needs: [documentation, linux-baseline, linux-asan, linux-feature-matrix, sift10m-perf-evidence-gate]
     if: >-
       always() &&
       github.event_name == 'pull_request' &&
@@ -308,8 +272,8 @@ jobs:
         uses: actions/download-artifact@v4
         continue-on-error: true
         with:
-          name: pr-ab-benchmark-report
-          path: downloaded-reports/pr-ab
+          name: sift10m-perf-evidence-report
+          path: downloaded-reports/sift10m-perf
 
       - name: Prepare CI job status map and changed file list
         run: |

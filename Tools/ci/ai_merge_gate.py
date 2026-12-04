@@ -83,7 +83,7 @@ def evaluate_hard_gates(job_results, benchmark_reports, policy):
         "linux-baseline",
         "linux-asan",
         "linux-feature-matrix",
-        "pr-ab-perf-gate",
+        "sift10m-perf-evidence-gate",
     ])
 
     blocking = []

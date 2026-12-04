@@ -16,9 +16,10 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SUITE="quick"
-PROFILE="sift1m-fileio-layer1"
+PROFILE="sift10m-fileio-layer1-matched"
 PROFILE_FILE=""
 BASE_REF=""
+SCRATCH_DIR=""
 USE_DOCKER=0
 PERF_MODE="warn"
 JOBS="${SPTAG_BUILD_JOBS:-}"
@@ -31,11 +32,12 @@ Usage: ./Tools/ci/run_local_ci.sh [options]
 
 Options:
   --suite <name>         Suite to run: quick (default), all, docs, unit, dynamic-layer,
-                         asan, tikv-mock, rabitq, ab, sift
+                         asan, tikv-mock, rabitq, record-sift10m, verify-sift10m, ab, sift
   --profile <name>       Benchmark profile name in Tools/ci/profiles/ (for --suite sift)
   --profile-file <path>  Custom benchmark profile JSON file (for --suite sift)
-  --base-ref <git-ref>   Git ref to compare against in --suite ab (default: HEAD~1 or HEAD)
-  --sift-data-dir <dir>  Directory for SIFT .u8bin files (auto-downloaded if missing in --suite sift)
+  --scratch-dir <dir>    Temporary scratch disk directory for 10M index files (for record-sift10m)
+  --base-ref <git-ref>   Git ref to compare against in --suite ab / verify-sift10m
+  --sift-data-dir <dir>  Directory for SIFT .u8bin files (auto-downloaded if missing)
   --perf-mode <mode>     Performance threshold mode: warn (default) or hard
   --jobs <N>             Parallel CMake build jobs (default: min(nproc, 16))
   --docker               Run inside reproducible Ubuntu 24.04 Docker container (Tools/ci/Dockerfile)
@@ -49,6 +51,7 @@ while [ "$#" -gt 0 ]; do
     --suite) SUITE="$2"; shift 2 ;;
     --profile) PROFILE="$2"; shift 2 ;;
     --profile-file) PROFILE_FILE="$2"; shift 2 ;;
+    --scratch-dir) SCRATCH_DIR="$2"; shift 2 ;;
     --base-ref) BASE_REF="$2"; shift 2 ;;
     --sift-data-dir) SIFT_DATA_DIR="$2"; shift 2 ;;
     --perf-mode) PERF_MODE="$2"; shift 2 ;;
@@ -89,10 +92,13 @@ if [ -z "$JOBS" ]; then
 fi
 
 CMAKE_EXTRA_ARGS=()
+CXX_PREFIX_FLAGS=()
 if [ -n "${SPTAG_CMAKE_PREFIX_PATH:-}" ]; then
   CMAKE_EXTRA_ARGS+=("-DCMAKE_PREFIX_PATH=${SPTAG_CMAKE_PREFIX_PATH}")
+  CXX_PREFIX_FLAGS+=("-isystem" "${SPTAG_CMAKE_PREFIX_PATH}/include" "-L${SPTAG_CMAKE_PREFIX_PATH}/lib" "-L${SPTAG_CMAKE_PREFIX_PATH}/lib/x86_64-linux-gnu")
 elif [ -d "$HOME/.local/sptag-deps/usr" ]; then
   CMAKE_EXTRA_ARGS+=("-DCMAKE_PREFIX_PATH=$HOME/.local/sptag-deps/usr")
+  CXX_PREFIX_FLAGS+=("-isystem" "$HOME/.local/sptag-deps/usr/include" "-L$HOME/.local/sptag-deps/usr/lib/x86_64-linux-gnu")
   export LD_LIBRARY_PATH="$HOME/.local/sptag-deps/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
 fi
 
@@ -115,10 +121,15 @@ build_baseline() {
     -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DTIKV=OFF -DGPU=OFF -DRABITQ=OFF \
     -DLIBRARYONLY=OFF
   cmake --build build-local-ci --target _SPTAG indexbuilder indexsearcher SPTAGTest --parallel "$JOBS"
-  g++ -O3 -std=c++20 -mavx2 -fopenmp -DTBB -IAnnService \
+  g++ -O3 -std=c++20 -mavx2 -fopenmp -DTBB -IAnnService "${CXX_PREFIX_FLAGS[@]}" \
     evaluation/2026-11-05-sift10m-tikv-pool16-cq8/exact_truth.cpp \
     Release/libDistanceUtils.a \
     -o Release/exact_truth
+  g++ -O3 -std=c++20 -mavx2 -fopenmp -DTBB -IAnnService "${CXX_PREFIX_FLAGS[@]}" \
+    evaluation/2026-11-05-sift10m-tikv-pool16-cq8/check_count.cpp \
+    Release/libSPTAGLibStatic.a Release/libDistanceUtils.a Release/libzstd.a \
+    -ltbb -lnuma -lboost_filesystem -lboost_system -lboost_thread -lpthread -ldl \
+    -o Release/check_count
 }
 
 run_docs() {
@@ -261,6 +272,46 @@ run_sift() {
   fi
 }
 
+run_record_sift10m() {
+  build_baseline
+  if [ ! -f "$SIFT_DATA_DIR/sift-first-10m.u8bin" ] && \
+     [ ! -f "$SIFT_DATA_DIR/sift-first-11m.u8bin" ] && \
+     [ ! -f "$SIFT_DATA_DIR/bigann_base.u8bin" ]; then
+    echo "=== [record-sift10m] SIFT10M dataset not found in $SIFT_DATA_DIR; auto-downloading 10M ==="
+    python3 Tools/ci/prepare_sift_data.py --scale 10m --output-dir "$SIFT_DATA_DIR"
+  fi
+  SCRATCH_ARGS=()
+  if [ -n "$SCRATCH_DIR" ]; then
+    SCRATCH_ARGS=(--scratch-dir "$SCRATCH_DIR")
+  fi
+  python3 Tools/ci/sift_eval_gate.py record-pr-evidence \
+    --repo-root "$REPO_ROOT" \
+    --binary "$REPO_ROOT/Release/SPTAGTest" \
+    --exact-truth-binary "$REPO_ROOT/Release/exact_truth" \
+    --count-checker-binary "$REPO_ROOT/Release/check_count" \
+    --sift-data-dir "$SIFT_DATA_DIR" \
+    --perf-mode "$PERF_MODE" \
+    "${SCRATCH_ARGS[@]}"
+  echo "=== Verifying recorded SIFT10M evidence offline ==="
+  python3 Tools/ci/sift_eval_gate.py verify-pr-evidence \
+    --repo-root "$REPO_ROOT" \
+    --require-evidence \
+    --output-dir "$WORK_DIR/verify-sift10m" \
+    --perf-mode "$PERF_MODE"
+}
+
+run_verify_sift10m() {
+  BASE_ARGS=(--require-evidence)
+  if [ -n "$BASE_REF" ]; then
+    BASE_ARGS=(--base-sha "$BASE_REF" --head-sha HEAD)
+  fi
+  python3 Tools/ci/sift_eval_gate.py verify-pr-evidence \
+    --repo-root "$REPO_ROOT" \
+    "${BASE_ARGS[@]}" \
+    --output-dir "$WORK_DIR/verify-sift10m" \
+    --perf-mode "$PERF_MODE"
+}
+
 case "$SUITE" in
   docs) run_docs ;;
   unit) run_unit ;;
@@ -268,6 +319,8 @@ case "$SUITE" in
   asan) run_asan ;;
   tikv-mock) run_tikv_mock ;;
   rabitq) run_rabitq ;;
+  record-sift10m) run_record_sift10m ;;
+  verify-sift10m) run_verify_sift10m ;;
   ab) run_ab ;;
   sift) run_sift ;;
   quick)

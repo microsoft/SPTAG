@@ -20,13 +20,38 @@ external infrastructure:
 | `linux-baseline` | Release build (`FOLLY=OFF, TBB=ON`), standalone C++ SDK, Python SDK (`Test/python`), CLI save/load/search, exact-truth tie-breaking (`exact_truth`), SIFT lifecycle profile/guard tests, and **zero-config auto-discovered** C++ unit suites + SPANN `FILEIO` dynamic-layer suite (`Tools/ci/discover_tests.py`) |
 | `linux-asan` | AddressSanitizer (`USE_ASAN=ON`) build and execution across concurrent map, helper, and dynamic-layer `FILEIO` grow/shrink/merge workloads to catch heap/stack overflows and use-after-free bugs |
 | `linux-feature-matrix` | Parallel feature builds and tests for **`TIKV=ON`** (`TiKVIOTest` + `DynamicLayerTest` mock cluster/routing suite with regenerated `kvproto`) and **`RABITQ=ON`** (`RaBitQQuantizerTest`) |
-| `pr-ab-perf-gate` | Checks out both PR `base` and `head` on the same VM, runs interleaved `SPFreshTest/BenchmarkFromConfig` trials across **FILEIO Layer 1** and **FILEIO Layer 2**, enforces Recall@5 and telemetry invariants, checks QPS / P95 latency / insert throughput ratios, and publishes a Base-vs-PR Markdown table to the GitHub Actions Summary |
-| `ai-merge-gate` | Audits all CI job results and benchmark JSON artifacts against [`.github/ci-merge-instructions.md`](../.github/ci-merge-instructions.md) and [`Tools/ci/gate-policy.json`](../Tools/ci/gate-policy.json) via **GitHub Copilot CLI** (`copilot-requests: write`) or custom OpenAI/Azure AI Foundry endpoints, posts a sticky PR review report, and **automatically merges passing PRs** pinned to `head_sha` |
+| `sift10m-perf-evidence-gate` | When engine files (`AnnService/`, `CMakeLists.txt`, `GPUSupport/`, `Wrappers/`) change, verifies committed local-agent SIFT10M evidence (`ci-evidence/sift10m-fileio/`) for **both** [`evaluation/2026-11-09-sift10m-fileio-layer1-matched`](../evaluation/2026-11-09-sift10m-fileio-layer1-matched/README.md) and [`evaluation/2026-11-09-sift10m-fileio-layer2`](../evaluation/2026-11-09-sift10m-fileio-layer2/README.md): checks `source_tree_sha256` code binding, `artifacts.sha256`, canonical BigANN 10M hashes, 22-round/10-batch telemetry invariants, and `check_count` 10M bijection |
+| `ai-merge-gate` | Audits all CI job results and verified SIFT10M benchmark reports against [`.github/ci-merge-instructions.md`](../.github/ci-merge-instructions.md) and [`Tools/ci/gate-policy.json`](../Tools/ci/gate-policy.json) via **GitHub Copilot CLI** (`copilot-requests: write`) or custom OpenAI/Azure AI Foundry endpoints, posts a sticky PR review report, and **automatically merges passing PRs** pinned to `head_sha` |
 
-## 2. Tier 2: Self-Hosted Real SIFT Performance Gate (`sift-benchmark.yml`)
+## 2. Hybrid Performance Workflow: Committer-Agent Local SIFT10M + Cloud Verification
 
-Workflow: [`.github/workflows/sift-benchmark.yml`](../.github/workflows/sift-benchmark.yml) —
-runs on any Linux x64 machine labeled `[self-hosted, linux, x64, sptag-perf]`:
+Full-scale SIFT10M `FILEIO` Layer-1 and Layer-2 benchmarks require >100 GiB of
+scratch SSD/tmpfs and multi-core hardware that exceed GitHub-hosted 4-vCPU VMs.
+Instead of shrinking PR performance gates down to toy synthetic datasets:
+
+1. **Committer's Agent runs SIFT10M locally** (guided automatically by
+   [`AGENTS.md`](../AGENTS.md) and [`.github/copilot-instructions.md`](../.github/copilot-instructions.md)):
+   ```bash
+   # Auto-downloads 10M SIFT if missing, runs Layer-1 & Layer-2 + check_count, deletes multi-GB indexes,
+   # and writes ~250 KB verifiable evidence into ci-evidence/sift10m-fileio/
+   ./Tools/ci/run_local_ci.sh --suite record-sift10m
+   git add ci-evidence/sift10m-fileio
+   ```
+   *(If `/` has limited space, pass `--scratch-dir /path/on/large/disk`.)*
+2. **GitHub Cloud `sift10m-perf-evidence-gate` verifies authenticity in seconds**:
+   - Recomputes `source_tree_sha256` across `AnnService/`, `CMakeLists.txt`,
+     `GPUSupport/`, and `Wrappers/`. Editing even 1 byte of C++ code after
+     recording invalidates the evidence immediately.
+   - Verifies `artifacts.sha256`, official BigANN 10M / query / exact-truth
+     hashes, all 22 query rounds, 10 insert batches, and `check_count` `[0, 10M)`
+     live ID & metadata bijection, then compares directly against
+     [`evaluation/2026-11-09-sift10m-fileio-layer1-matched`](../evaluation/2026-11-09-sift10m-fileio-layer1-matched/README.md)
+     and [`evaluation/2026-11-09-sift10m-fileio-layer2`](../evaluation/2026-11-09-sift10m-fileio-layer2/README.md).
+3. **Optional Self-Hosted Runner (`sift-benchmark.yml`)**:
+   Workflow [`.github/workflows/sift-benchmark.yml`](../.github/workflows/sift-benchmark.yml)
+   remains available if you also attach a dedicated `[self-hosted, linux, x64, sptag-perf]`
+   machine (triggered via PR labels `run-sift-perf` / `run-sift-10m`, protected
+   branch pushes, or manual dispatch):
 
 - **Triggers**:
   - **PR label**: add label `run-sift-perf` to any in-repository PR to run the
@@ -173,5 +198,5 @@ Unattended PR review and auto-merge is controlled by two human-editable files:
      - `linux-asan`
      - `linux-feature-matrix (tikv-mock, -DTIKV=ON -DRABITQ=OFF, TiKVIOTest:DynamicLayerTest)`
      - `linux-feature-matrix (rabitq, -DTIKV=OFF -DRABITQ=ON, RaBitQQuantizerTest)`
-     - `pr-ab-perf-gate`
+     - `sift10m-perf-evidence-gate`
      - `ai-merge-gate`

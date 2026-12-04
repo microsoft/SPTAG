@@ -2,8 +2,11 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 
+import configparser
+import gzip
 import json
 from pathlib import Path
+import shutil
 import struct
 import sys
 import tempfile
@@ -293,7 +296,7 @@ SiftLifecycleTest
                     "linux-baseline": "success",
                     "linux-asan": "success",
                     "linux-feature-matrix": "failure",
-                    "pr-ab-perf-gate": "success",
+                    "sift10m-perf-evidence-gate": "success",
                 }),
                 "--reports-dir", str(reports_dir),
                 "--pr-metadata-json", str(pr_meta_path),
@@ -317,7 +320,7 @@ SiftLifecycleTest
                         "linux-baseline": "success",
                         "linux-asan": "success",
                         "linux-feature-matrix": "success",
-                        "pr-ab-perf-gate": "success",
+                        "sift10m-perf-evidence-gate": "success",
                     }),
                     "--reports-dir", str(reports_dir),
                     "--pr-metadata-json", str(pr_meta_path),
@@ -348,7 +351,7 @@ SiftLifecycleTest
                     "linux-baseline": "success",
                     "linux-asan": "success",
                     "linux-feature-matrix": "success",
-                    "pr-ab-perf-gate": "success",
+                    "sift10m-perf-evidence-gate": "success",
                 }),
                 "--reports-dir", str(reports_dir),
                 "--pr-metadata-json", str(pr_meta_path),
@@ -375,6 +378,120 @@ SiftLifecycleTest
             called_cmd = sub_mock.call_args[0][0]
             self.assertEqual(called_cmd, ["/usr/bin/copilot", "-s", "--no-ask-user"])
             self.assertNotIn("COPILOT_GITHUB_TOKEN", sub_mock.call_args[1]["env"])
+
+    def test_sift10m_ini_matches_published_evaluation_templates_exactly(self):
+        profiles = gate.load_profiles()
+        for prof_name, rel_eval in (
+            ("sift10m-fileio-layer1-matched", "evaluation/2026-11-09-sift10m-fileio-layer1-matched"),
+            ("sift10m-fileio-layer2", "evaluation/2026-11-09-sift10m-fileio-layer2"),
+        ):
+            spec = profiles[prof_name]
+            rendered_str = gate.render_spfresh_ini(
+                "/run/input/sift-first-10m.u8bin",
+                "/run/input/query.10K.u8bin",
+                "/run/fileio/index",
+                layers=spec["layers"],
+                base_vectors=spec["base_vectors"],
+                insert_vectors=spec["insert_vectors"],
+                batch_num=spec["batch_num"],
+                num_queries=spec["num_queries"],
+                top_k=spec["top_k"],
+                build_threads=spec["build_threads"],
+                search_threads=spec["search_threads"],
+                insert_threads=spec["insert_threads"],
+                append_threads=spec["append_threads"],
+                max_check=spec["max_check"],
+            )
+            expected_str = (
+                (gate.REPO_ROOT / rel_eval / "benchmark.ini")
+                .read_text(encoding="utf-8")
+                .replace("@RUN_ROOT@", "/run")
+            )
+            c_got = configparser.ConfigParser()
+            c_got.optionxform = str
+            c_got.read_string(rendered_str)
+            c_exp = configparser.ConfigParser()
+            c_exp.optionxform = str
+            c_exp.read_string(expected_str)
+            self.assertEqual(c_got.sections(), c_exp.sections())
+            for sec in c_exp.sections():
+                self.assertEqual(dict(c_got.items(sec)), dict(c_exp.items(sec)))
+
+    def test_verify_pr_evidence_enforces_source_tree_binding_and_sift10m_invariants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_repo = Path(tmp) / "repo"
+            (fake_repo / "AnnService/src").mkdir(parents=True)
+            cpp_file = fake_repo / "AnnService/src/Index.cpp"
+            cpp_file.write_text("int x = 1;\n", encoding="utf-8")
+            (fake_repo / "CMakeLists.txt").write_text("project(SPTAG)\n", encoding="utf-8")
+
+            src_sha, count = gate.compute_source_tree_sha256(fake_repo)
+            self.assertEqual(count, 2)
+
+            evidence_dir = fake_repo / "ci-evidence/sift10m-fileio"
+            evidence_dir.mkdir(parents=True)
+
+            # Populate valid SIFT10M Layer-1 & Layer-2 artifacts from committed evaluation dirs
+            for prof_name, rel_eval in (
+                ("sift10m-fileio-layer1-matched", "evaluation/2026-11-09-sift10m-fileio-layer1-matched"),
+                ("sift10m-fileio-layer2", "evaluation/2026-11-09-sift10m-fileio-layer2"),
+            ):
+                src_eval = gate.REPO_ROOT / rel_eval
+                dst_prof = evidence_dir / prof_name
+                dst_prof.mkdir()
+                shutil.copy2(src_eval / "benchmark-output.json", dst_prof / "benchmark-output.json")
+                shutil.copy2(src_eval / "saved-indexloader.ini", dst_prof / "saved-indexloader.ini")
+                shutil.copy2(src_eval / "final-count-check.log", dst_prof / "final-count-check.log")
+                (dst_prof / "checkpoint.txt").write_text("9\n", encoding="utf-8")
+                with (src_eval / "run.log").open("rb") as raw_in, \
+                     gzip.open(dst_prof / "run.log.gz", "wb", compresslevel=1) as gz_out:
+                    shutil.copyfileobj(raw_in, gz_out)
+
+            (evidence_dir / "provenance.json").write_text(json.dumps({
+                "schema_version": 1,
+                "recorded_at_utc": "2026-12-03T00:00:00Z",
+                "source_tree_sha256": src_sha,
+                "profiles": ["sift10m-fileio-layer1-matched", "sift10m-fileio-layer2"],
+                "host": {"cpu_model": "AMD EPYC 7V12", "logical_cpus": 96, "ram_gib": 1500.0},
+                "binary_sha256": "deadbeef",
+                "count_checker_sha256": "cafebabe",
+                "input_checksums": {
+                    "native_base_sha256": gate.KNOWN_SIFT_HASHES[10_000_000],
+                    "native_queries_sha256": gate.KNOWN_SIFT_HASHES["queries_10k"],
+                    "phase_truth_sha256": gate.KNOWN_SIFT_HASHES["truth_10m_top5"],
+                },
+            }, indent=2) + "\n", encoding="utf-8")
+            gate.write_artifacts_sha256(evidence_dir)
+
+            # Committing ci-evidence/ does NOT change source_tree_sha256!
+            src_sha_after_evidence, _ = gate.compute_source_tree_sha256(fake_repo)
+            self.assertEqual(src_sha, src_sha_after_evidence)
+
+            # 1. Valid matching evidence passes cloud verification
+            out_ok = Path(tmp) / "out-ok"
+            rc_ok = gate.main([
+                "verify-pr-evidence",
+                "--repo-root", str(fake_repo),
+                "--evidence-dir", str(evidence_dir),
+                "--require-evidence",
+                "--output-dir", str(out_ok),
+            ])
+            self.assertEqual(rc_ok, 0)
+            verified_summary = json.loads((out_ok / "ab-summary.json").read_text())
+            self.assertEqual(verified_summary["status"], "passed")
+            self.assertEqual(len(verified_summary["comparisons"]), 2)
+
+            # 2. Editing even 1 byte of AnnService/ without re-running SIFT10M fails immediately!
+            cpp_file.write_text("int x = 2;\n", encoding="utf-8")
+            out_stale = Path(tmp) / "out-stale"
+            rc_stale = gate.main([
+                "verify-pr-evidence",
+                "--repo-root", str(fake_repo),
+                "--evidence-dir", str(evidence_dir),
+                "--require-evidence",
+                "--output-dir", str(out_stale),
+            ])
+            self.assertEqual(rc_stale, 1)
 
 
 if __name__ == "__main__":
