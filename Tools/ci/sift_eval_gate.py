@@ -2106,6 +2106,23 @@ def cmd_verify_pr_evidence(args):
     out_dir.mkdir(parents=True, exist_ok=True)
 
     current_source_sha, _ = compute_source_tree_sha256(repo_root)
+    if args.head_sha and args.head_sha != "HEAD" and (repo_root / ".git").exists():
+        wt_head = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=False,
+        )
+        target_head = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", args.head_sha],
+            capture_output=True, text=True, check=False,
+        )
+        if (
+            wt_head.returncode == 0
+            and target_head.returncode == 0
+            and wt_head.stdout.strip() != target_head.stdout.strip()
+        ):
+            head_ref_sha = compute_git_ref_source_tree_sha256(repo_root, args.head_sha)
+            if head_ref_sha:
+                current_source_sha = head_ref_sha
     engine_changed = True
     changed_files = []
     if args.base_sha and not args.require_evidence:

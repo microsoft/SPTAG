@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -519,6 +520,58 @@ SiftLifecycleTest
                 "--output-dir", str(out_stale),
             ])
             self.assertEqual(rc_stale, 1)
+
+            # 3. GitHub Actions `pull_request` checks out a synthetic merge commit (`refs/pull/N/merge`)
+            #    where target branch advanced after merge-base; `--head-sha <pr_head>` still verifies
+            #    against the PR head commit's engine tree and merge-base's engine tree!
+            cpp_file.write_text("int x = 0;\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(fake_repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(fake_repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(fake_repo), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(fake_repo), "add", "AnnService", "CMakeLists.txt"], check=True)
+            subprocess.run(["git", "-C", str(fake_repo), "commit", "-q", "-m", "merge-base"], check=True)
+            mb_sha = subprocess.run(
+                ["git", "-C", str(fake_repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            mb_tree_sha = gate.compute_git_ref_source_tree_sha256(fake_repo, mb_sha)
+
+            # Target branch advances independently on a different file
+            subprocess.run(["git", "-C", str(fake_repo), "checkout", "-q", "-b", "target"], check=True)
+            (fake_repo / "AnnService/src/Other.cpp").write_text("int other = 42;\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(fake_repo), "add", "AnnService/src/Other.cpp"], check=True)
+            subprocess.run(["git", "-C", str(fake_repo), "commit", "-q", "-m", "upstream commit"], check=True)
+            target_sha = subprocess.run(
+                ["git", "-C", str(fake_repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+
+            # PR branch modifies Index.cpp and commits matching evidence for `mb_tree_sha` -> `src_sha`
+            subprocess.run(["git", "-C", str(fake_repo), "checkout", "-q", "-b", "pr", mb_sha], check=True)
+            cpp_file.write_text("int x = 1;\n", encoding="utf-8")
+            prov_obj = json.loads((evidence_dir / "provenance.json").read_text(encoding="utf-8"))
+            prov_obj["base_commit"] = mb_sha
+            prov_obj["base_source_tree_sha256"] = mb_tree_sha
+            prov_obj["source_tree_sha256"] = src_sha
+            (evidence_dir / "provenance.json").write_text(json.dumps(prov_obj, indent=2) + "\n", encoding="utf-8")
+            gate.write_artifacts_sha256(evidence_dir)
+            subprocess.run(["git", "-C", str(fake_repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(fake_repo), "commit", "-q", "-m", "pr head"], check=True)
+            pr_head_sha = subprocess.run(
+                ["git", "-C", str(fake_repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+
+            # Simulate GitHub Actions `refs/pull/N/merge` checkout (target + pr merged)
+            subprocess.run(["git", "-C", str(fake_repo), "checkout", "-q", target_sha], check=True)
+            subprocess.run(["git", "-C", str(fake_repo), "merge", "-q", "--no-edit", pr_head_sha], check=True)
+            out_pr_merge = Path(tmp) / "out-pr-merge"
+            rc_pr_merge = gate.main([
+                "verify-pr-evidence",
+                "--repo-root", str(fake_repo),
+                "--evidence-dir", str(evidence_dir),
+                "--base-sha", target_sha,
+                "--head-sha", pr_head_sha,
+                "--output-dir", str(out_pr_merge),
+            ])
+            self.assertEqual(rc_pr_merge, 0)
 
 
 if __name__ == "__main__":
