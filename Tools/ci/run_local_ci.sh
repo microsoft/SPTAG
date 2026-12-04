@@ -86,6 +86,13 @@ fi
 
 cd "$REPO_ROOT"
 
+if [ -n "$SCRATCH_DIR" ]; then
+  mkdir -p "$SCRATCH_DIR"
+  SCRATCH_DIR="$(realpath "$SCRATCH_DIR")"
+  WORK_DIR="$SCRATCH_DIR/ci-work"
+fi
+mkdir -p "$WORK_DIR"
+
 if [ -z "$JOBS" ]; then
   JOBS="$(nproc 2>/dev/null || echo 4)"
   if [ "$JOBS" -gt 16 ]; then JOBS=16; fi
@@ -115,12 +122,13 @@ ensure_zstd() {
 
 build_baseline() {
   ensure_zstd
-  echo "=== Building Release SPTAGTest + _SPTAG + exact_truth (jobs=$JOBS) ==="
-  cmake -S . -B build-local-ci "${GENERATOR_ARGS[@]}" "${CMAKE_EXTRA_ARGS[@]}" \
+  local bdir="$WORK_DIR/build-pr"
+  echo "=== Building Release SPTAGTest + _SPTAG + exact_truth + check_count (jobs=$JOBS, build_dir=$bdir) ==="
+  cmake -S . -B "$bdir" "${GENERATOR_ARGS[@]}" "${CMAKE_EXTRA_ARGS[@]}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DTIKV=OFF -DGPU=OFF -DRABITQ=OFF \
     -DLIBRARYONLY=OFF
-  cmake --build build-local-ci --target _SPTAG indexbuilder indexsearcher SPTAGTest --parallel "$JOBS"
+  cmake --build "$bdir" --target _SPTAG indexbuilder indexsearcher SPTAGTest --parallel "$JOBS"
   g++ -O3 -std=c++20 -mavx2 -fopenmp -DTBB -IAnnService "${CXX_PREFIX_FLAGS[@]}" \
     evaluation/2026-11-05-sift10m-tikv-pool16-cq8/exact_truth.cpp \
     Release/libDistanceUtils.a \
@@ -272,8 +280,43 @@ run_sift() {
   fi
 }
 
+resolve_default_base_sha() {
+  if [ -n "$BASE_REF" ]; then
+    git rev-parse "$BASE_REF"
+    return
+  fi
+  local head_sha
+  head_sha="$(git rev-parse HEAD)"
+  for candidate_target in origin/users/qiazh/pre-merge-tikv-bugfix origin/main origin/master; do
+    if git rev-parse --verify "$candidate_target" >/dev/null 2>&1; then
+      local mb
+      mb="$(git merge-base HEAD "$candidate_target" 2>/dev/null || true)"
+      if [ -n "$mb" ] && [ "$mb" != "$head_sha" ]; then
+        echo "$mb"
+        return
+      fi
+    fi
+  done
+  git rev-parse HEAD~1 2>/dev/null || echo "$head_sha"
+}
+
 run_record_sift10m() {
   build_baseline
+  local resolved_base_sha
+  resolved_base_sha="$(resolve_default_base_sha)"
+  echo "=== [record-sift10m] Building Pre-PR Base SPTAGTest from commit $resolved_base_sha ==="
+  local base_wt="$WORK_DIR/sift10m-base-wt"
+  local base_bdir="$WORK_DIR/sift10m-base-build"
+  rm -rf "$base_wt" "$base_bdir"
+  git worktree add --detach "$base_wt" "$resolved_base_sha"
+  trap 'git worktree remove --force "$base_wt" >/dev/null 2>&1 || true' EXIT
+  git -C "$base_wt" submodule update --init ThirdParty/zstd
+  cmake -S "$base_wt" -B "$base_bdir" "${GENERATOR_ARGS[@]}" "${CMAKE_EXTRA_ARGS[@]}" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DTIKV=OFF -DGPU=OFF -DRABITQ=OFF \
+    -DLIBRARYONLY=OFF
+  cmake --build "$base_bdir" --target SPTAGTest --parallel "$JOBS"
+
   if [ ! -f "$SIFT_DATA_DIR/sift-first-10m.u8bin" ] && \
      [ ! -f "$SIFT_DATA_DIR/sift-first-11m.u8bin" ] && \
      [ ! -f "$SIFT_DATA_DIR/bigann_base.u8bin" ]; then
@@ -282,19 +325,24 @@ run_record_sift10m() {
   fi
   SCRATCH_ARGS=()
   if [ -n "$SCRATCH_DIR" ]; then
-    SCRATCH_ARGS=(--scratch-dir "$SCRATCH_DIR")
+    SCRATCH_ARGS=(--scratch-dir "$SCRATCH_DIR/sift10m-runs")
   fi
   python3 Tools/ci/sift_eval_gate.py record-pr-evidence \
     --repo-root "$REPO_ROOT" \
+    --base-repo-root "$base_wt" \
+    --base-commit "$resolved_base_sha" \
+    --base-binary "$base_wt/Release/SPTAGTest" \
     --binary "$REPO_ROOT/Release/SPTAGTest" \
     --exact-truth-binary "$REPO_ROOT/Release/exact_truth" \
     --count-checker-binary "$REPO_ROOT/Release/check_count" \
     --sift-data-dir "$SIFT_DATA_DIR" \
     --perf-mode "$PERF_MODE" \
     "${SCRATCH_ARGS[@]}"
-  echo "=== Verifying recorded SIFT10M evidence offline ==="
+  echo "=== Verifying recorded SIFT10M Pre-PR vs Post-PR evidence offline ==="
   python3 Tools/ci/sift_eval_gate.py verify-pr-evidence \
     --repo-root "$REPO_ROOT" \
+    --base-sha "$resolved_base_sha" \
+    --head-sha HEAD \
     --require-evidence \
     --output-dir "$WORK_DIR/verify-sift10m" \
     --perf-mode "$PERF_MODE"

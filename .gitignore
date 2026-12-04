@@ -470,3 +470,5 @@ FodyWeavers.xsd
 !/benchmark-output/sift11m-auto-lifecycle/
 /quickstart-output/
 /.ci-local-out/
+!/ci-evidence/
+!/ci-evidence/**

@@ -448,25 +448,30 @@ SiftLifecycleTest
             evidence_dir = fake_repo / "ci-evidence/sift10m-fileio"
             evidence_dir.mkdir(parents=True)
 
-            # Populate valid SIFT10M Layer-1 & Layer-2 artifacts from committed evaluation dirs
+            # Populate valid same-host Base (pre-PR) & Candidate (post-PR) SIFT10M Layer-1 & Layer-2 artifacts
             for prof_name, rel_eval in (
                 ("sift10m-fileio-layer1-matched", "evaluation/2026-11-09-sift10m-fileio-layer1-matched"),
                 ("sift10m-fileio-layer2", "evaluation/2026-11-09-sift10m-fileio-layer2"),
             ):
                 src_eval = gate.REPO_ROOT / rel_eval
-                dst_prof = evidence_dir / prof_name
-                dst_prof.mkdir()
-                shutil.copy2(src_eval / "benchmark-output.json", dst_prof / "benchmark-output.json")
-                shutil.copy2(src_eval / "saved-indexloader.ini", dst_prof / "saved-indexloader.ini")
-                shutil.copy2(src_eval / "final-count-check.log", dst_prof / "final-count-check.log")
-                (dst_prof / "checkpoint.txt").write_text("9\n", encoding="utf-8")
-                with (src_eval / "run.log").open("rb") as raw_in, \
-                     gzip.open(dst_prof / "run.log.gz", "wb", compresslevel=1) as gz_out:
-                    shutil.copyfileobj(raw_in, gz_out)
+                for side in ("base", "pr"):
+                    dst_prof = evidence_dir / prof_name / side
+                    dst_prof.mkdir(parents=True)
+                    shutil.copy2(src_eval / "benchmark-output.json", dst_prof / "benchmark-output.json")
+                    shutil.copy2(src_eval / "saved-indexloader.ini", dst_prof / "saved-indexloader.ini")
+                    shutil.copy2(src_eval / "final-count-check.log", dst_prof / "final-count-check.log")
+                    (dst_prof / "checkpoint.txt").write_text("9\n", encoding="utf-8")
+                    with (src_eval / "run.log").open("rb") as raw_in, \
+                         gzip.open(dst_prof / "run.log.gz", "wb", compresslevel=1) as gz_out:
+                        shutil.copyfileobj(raw_in, gz_out)
 
             (evidence_dir / "provenance.json").write_text(json.dumps({
-                "schema_version": 1,
+                "schema_version": 2,
+                "comparison_mode": "same-host-base-vs-pr",
                 "recorded_at_utc": "2026-12-03T00:00:00Z",
+                "base_commit": "539f6a60711c490d72902176cb0aad608bcb60e4",
+                "base_source_tree_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "base_binary_sha256": "11112222",
                 "source_tree_sha256": src_sha,
                 "profiles": ["sift10m-fileio-layer1-matched", "sift10m-fileio-layer2"],
                 "host": {"cpu_model": "AMD EPYC 7V12", "logical_cpus": 96, "ram_gib": 1500.0},
@@ -484,7 +489,7 @@ SiftLifecycleTest
             src_sha_after_evidence, _ = gate.compute_source_tree_sha256(fake_repo)
             self.assertEqual(src_sha, src_sha_after_evidence)
 
-            # 1. Valid matching evidence passes cloud verification
+            # 1. Valid matching Pre-PR vs Post-PR evidence passes cloud verification and emits paired_series_stats
             out_ok = Path(tmp) / "out-ok"
             rc_ok = gate.main([
                 "verify-pr-evidence",
@@ -496,7 +501,12 @@ SiftLifecycleTest
             self.assertEqual(rc_ok, 0)
             verified_summary = json.loads((out_ok / "ab-summary.json").read_text())
             self.assertEqual(verified_summary["status"], "passed")
+            self.assertEqual(verified_summary["comparison_mode"], "same-host-base-vs-pr")
             self.assertEqual(len(verified_summary["comparisons"]), 2)
+            paired = verified_summary["comparisons"][0]["paired_series_stats"]
+            self.assertEqual(paired["num_query_phases"], 11)
+            self.assertEqual(paired["num_insert_batches"], 10)
+            self.assertAlmostEqual(paired["phase_median_mean_latency_ratio"], 1.0)
 
             # 2. Editing even 1 byte of AnnService/ without re-running SIFT10M fails immediately!
             cpp_file.write_text("int x = 2;\n", encoding="utf-8")

@@ -424,6 +424,7 @@ def validate_spfresh_output(data, log_text, saved_ini_path, checkpoint_path, *,
         (0, 2, results["benchmark0b_query_before_insert_round2"]),
     ]
     insert_seconds_sum = 0.0
+    insert_series = []
     for phase in range(1, batch_num + 1):
         batch = batches[f"batch_{phase}"]
         expected_loaded = base_vectors + (phase - 1) * per_batch
@@ -437,6 +438,12 @@ def validate_spfresh_output(data, log_text, saved_ini_path, checkpoint_path, *,
         require(abs(ins_tput - expected_rate) / expected_rate < 0.02,
                 f"Inconsistent batch {phase} throughput {ins_tput} vs {expected_rate}")
         insert_seconds_sum += ins_sec
+        insert_series.append({
+            "batch": phase,
+            "inserted": per_batch,
+            "insert_seconds": ins_sec,
+            "insert_vps": ins_tput,
+        })
         query_records.append((phase, 1, batch["search"]))
         query_records.append((phase, 2, batch["search_round2"]))
 
@@ -574,7 +581,53 @@ def validate_spfresh_output(data, log_text, saved_ini_path, checkpoint_path, *,
         "insert_total_seconds": insert_seconds_sum,
         "aggregate_insert_vps": insert_vectors / insert_seconds_sum,
         "round2_series": round2_rows,
+        "insert_series": insert_series,
     }
+
+
+def compute_paired_series_stats(candidate, reference):
+    """Compute de-noised cross-phase & cross-batch paired statistics (PR vs Base).
+
+    Used by `ai-merge-gate` to separate single-batch host/IO jitter from genuine
+    search latency, QPS, recall, or insertion throughput regressions.
+    """
+    cand_r2 = candidate.get("round2_series") or []
+    ref_r2 = reference.get("round2_series") or []
+    stats = {}
+    if cand_r2 and len(cand_r2) == len(ref_r2):
+        n_phases = len(cand_r2)
+        rec_deltas = [c["recall_at_k"] - r["recall_at_k"] for c, r in zip(cand_r2, ref_r2)]
+        mean_ratios = [c["mean_ms"] / r["mean_ms"] for c, r in zip(cand_r2, ref_r2)]
+        p50_ratios = [c["p50_ms"] / r["p50_ms"] for c, r in zip(cand_r2, ref_r2)]
+        p95_ratios = [c["p95_ms"] / r["p95_ms"] for c, r in zip(cand_r2, ref_r2)]
+        p99_ratios = [c["p99_ms"] / r["p99_ms"] for c, r in zip(cand_r2, ref_r2)]
+        qps_ratios = [c["qps"] / r["qps"] for c, r in zip(cand_r2, ref_r2)]
+        stats.update({
+            "num_query_phases": n_phases,
+            "phase_median_recall_delta": round(statistics.median(rec_deltas), 6),
+            "phases_recall_lower": sum(1 for d in rec_deltas if d < -1e-6),
+            "phase_median_mean_latency_ratio": round(statistics.median(mean_ratios), 4),
+            "phases_mean_latency_slower_gt_1pct": sum(1 for x in mean_ratios if x > 1.01),
+            "phase_median_p50_ratio": round(statistics.median(p50_ratios), 4),
+            "phases_p50_slower_gt_1pct": sum(1 for x in p50_ratios if x > 1.01),
+            "phase_median_p95_ratio": round(statistics.median(p95_ratios), 4),
+            "phases_p95_slower_gt_1pct": sum(1 for x in p95_ratios if x > 1.01),
+            "phase_median_p99_ratio": round(statistics.median(p99_ratios), 4),
+            "phases_p99_slower_gt_2pct": sum(1 for x in p99_ratios if x > 1.02),
+            "phase_median_qps_ratio": round(statistics.median(qps_ratios), 4),
+            "phases_qps_lower_gt_1pct": sum(1 for x in qps_ratios if x < 0.99),
+        })
+
+    cand_ins = candidate.get("insert_series") or []
+    ref_ins = reference.get("insert_series") or []
+    if cand_ins and len(cand_ins) == len(ref_ins):
+        ins_ratios = [c["insert_vps"] / r["insert_vps"] for c, r in zip(cand_ins, ref_ins)]
+        stats.update({
+            "num_insert_batches": len(cand_ins),
+            "batch_median_insert_vps_ratio": round(statistics.median(ins_ratios), 4),
+            "batches_insert_lower_gt_1pct": sum(1 for x in ins_ratios if x < 0.99),
+        })
+    return stats
 
 
 def load_published_sift10m_baseline(report_relpath):
@@ -869,6 +922,21 @@ def format_ab_markdown(title, comparisons, hard_failures, warnings, perf_mode):
             f"| `{label}` | Final QPS | {base['final_qps']:.1f} | {cand['final_qps']:.1f} | {deltas['qps_ratio']:.3f}x |",
             f"| `{label}` | Insert (vec/s) | {base['aggregate_insert_vps']:.1f} | {cand['aggregate_insert_vps']:.1f} | {deltas['insert_vps_ratio']:.3f}x |",
         ])
+        paired = item.get("paired_series_stats") or {}
+        if paired.get("num_query_phases"):
+            nq = paired["num_query_phases"]
+            lines.append(
+                f"| `{label}` | De-noised {nq}-Phase Median (MeanLat / P95 / QPS) | - | - | "
+                f"{paired['phase_median_mean_latency_ratio']:.3f}x ({paired['phases_mean_latency_slower_gt_1pct']}/{nq} slower) · "
+                f"{paired['phase_median_p95_ratio']:.3f}x · "
+                f"{paired['phase_median_qps_ratio']:.3f}x ({paired['phases_qps_lower_gt_1pct']}/{nq} lower) |"
+            )
+        if paired.get("num_insert_batches"):
+            nb = paired["num_insert_batches"]
+            lines.append(
+                f"| `{label}` | De-noised {nb}-Batch Median Insert | - | - | "
+                f"{paired['batch_median_insert_vps_ratio']:.3f}x ({paired['batches_insert_lower_gt_1pct']}/{nb} lower) |"
+            )
     if warnings:
         lines.extend(["", "### Performance Warnings", *[f"- {w}" for w in warnings]])
     if hard_failures:
@@ -1701,13 +1769,88 @@ def choose_scratch_dir(explicit_scratch, required_gib):
     return default_scratch
 
 
+def compute_git_ref_source_tree_sha256(repo_root, git_ref, engine_paths=ENGINE_SOURCE_PATHS):
+    """Compute the exact same `source_tree_sha256` directly from any git commit/ref."""
+    repo_root = Path(repo_root).resolve()
+    ls_proc = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-tree", "-r", "--name-only", git_ref, "--", *engine_paths],
+        capture_output=True, text=True, check=False,
+    )
+    if ls_proc.returncode != 0:
+        return None
+    rel_files = sorted({Path(line.strip()).as_posix() for line in ls_proc.stdout.splitlines() if line.strip()})
+    digest = hashlib.sha256()
+    for rel_posix in rel_files:
+        blob = subprocess.run(
+            ["git", "-C", str(repo_root), "show", f"{git_ref}:{rel_posix}"],
+            capture_output=True, check=True,
+        ).stdout
+        digest.update(f"{rel_posix}\0{len(blob)}\0".encode("utf-8"))
+        digest.update(blob)
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def save_spfresh_trial_artifacts(trial_scratch, dst_dir):
+    dst_dir = Path(dst_dir)
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(trial_scratch / "output.json", dst_dir / "benchmark-output.json")
+    shutil.copy2(trial_scratch / "saved-indexloader.ini", dst_dir / "saved-indexloader.ini")
+    shutil.copy2(trial_scratch / "checkpoint.txt", dst_dir / "checkpoint.txt")
+    if (trial_scratch / "final-count-check.log").is_file():
+        shutil.copy2(trial_scratch / "final-count-check.log", dst_dir / "final-count-check.log")
+    with (trial_scratch / "run.log").open("rb") as src_log, \
+         gzip.open(dst_dir / "run.log.gz", "wb", compresslevel=6) as dst_gz:
+        shutil.copyfileobj(src_log, dst_gz)
+
+
+def verify_single_recorded_spfresh_dir(prof_dir, spec):
+    gz_log = prof_dir / "run.log.gz"
+    raw_log = prof_dir / "run.log"
+    if gz_log.is_file():
+        with gzip.open(gz_log, "rt", encoding="utf-8", errors="replace") as fh:
+            log_text = fh.read()
+    elif raw_log.is_file():
+        log_text = raw_log.read_text(encoding="utf-8", errors="replace")
+    else:
+        raise GateFailure(f"Missing run.log.gz in {prof_dir}")
+
+    count_log_path = prof_dir / "final-count-check.log"
+    require(count_log_path.is_file() and FINAL_10M_VERIFIED_MARKER in count_log_path.read_text(errors="replace"),
+            f"Missing or failed 10M check_count verification in {count_log_path}")
+
+    data = json.loads((prof_dir / "benchmark-output.json").read_text(encoding="utf-8"))
+    return validate_spfresh_output(
+        data, log_text,
+        prof_dir / "saved-indexloader.ini",
+        prof_dir / "checkpoint.txt",
+        base_vectors=spec["base_vectors"],
+        insert_vectors=spec["insert_vectors"],
+        batch_num=spec["batch_num"],
+        num_queries=spec["num_queries"],
+        top_k=spec["top_k"],
+        layers=spec["layers"],
+        max_check=spec["max_check"],
+    )
+
+
 def cmd_record_pr_evidence(args):
-    """Run SIFT10M FILEIO Layer-1 & Layer-2 locally and export verifiable PR evidence."""
+    """Run same-host Base (pre-PR) vs Candidate (post-PR) SIFT10M Layer-1 & Layer-2 locally."""
     repo_root = args.repo_root.resolve()
     profiles_map = load_profiles(args.profiles_dir)
     profile_names = list(args.profiles or REQUIRED_SIFT10M_PROFILES)
     for name in profile_names:
         require(name in profiles_map, f"Unknown profile {name!r}")
+
+    require(args.base_binary and args.base_binary.is_file(),
+            f"Same-host pre-PR vs post-PR SIFT10M requires --base-binary (missing {args.base_binary})")
+    if args.base_repo_root:
+        base_source_sha, _ = compute_source_tree_sha256(args.base_repo_root.resolve())
+    elif args.base_commit:
+        base_source_sha = compute_git_ref_source_tree_sha256(repo_root, args.base_commit)
+        require(base_source_sha is not None, f"Could not resolve --base-commit {args.base_commit} in {repo_root}")
+    else:
+        raise GateFailure("Provide --base-repo-root or --base-commit so pre-PR engine tree hash is recorded")
 
     source_sha_before, file_count = compute_source_tree_sha256(repo_root)
     max_free_needed = max(float(profiles_map[p].get("min_free_gib", 120)) for p in profile_names)
@@ -1716,10 +1859,10 @@ def cmd_record_pr_evidence(args):
     require(
         free_gib >= max_free_needed,
         f"Need >= {max_free_needed} GiB free in scratch directory {scratch_root} (found {free_gib:.2f} GiB). "
-        "Pass --scratch-dir <PATH_ON_LARGE_DISK> or free old benchmark index directories.",
+        "Pass --scratch-dir <PATH_ON_LARGE_DISK> (for example /raid/<user>/sift10m-scratch).",
     )
 
-    cache_dir = (args.cache_dir or (Path.home() / ".cache/sptag-ci-sift")).resolve()
+    cache_dir = (args.cache_dir or (scratch_root / "sift-cache")).resolve()
     cache_dir.mkdir(parents=True, exist_ok=True)
     vector_path, query_path = prepare_cached_sift_inputs(
         args.sift_data_dir, cache_dir, 10_000_000, 10_000
@@ -1732,14 +1875,18 @@ def cmd_record_pr_evidence(args):
     truth_name = "perftest_batchtruth.L2.UInt8_9900000_128_10000_5_10000_0_10"
     cached_truth = cache_dir / truth_name
     if not cached_truth.is_file():
-        require(args.exact_truth_binary and args.exact_truth_binary.is_file(),
-                f"Missing cached 10M truth ({cached_truth}) and --exact-truth-binary not provided")
-        subprocess.run([
-            str(args.exact_truth_binary.resolve()),
-            str(vector_path), str(query_path),
-            "9900000", "10000", "10",
-            str(min(32, os.cpu_count() or 8)), str(cached_truth),
-        ], check=True)
+        default_cache_truth = Path.home() / ".cache/sptag-ci-sift" / truth_name
+        if default_cache_truth.is_file() and sha256_file(default_cache_truth) == KNOWN_SIFT_HASHES["truth_10m_top5"]:
+            shutil.copy2(default_cache_truth, cached_truth)
+        else:
+            require(args.exact_truth_binary and args.exact_truth_binary.is_file(),
+                    f"Missing cached 10M truth ({cached_truth}) and --exact-truth-binary not provided")
+            subprocess.run([
+                str(args.exact_truth_binary.resolve()),
+                str(vector_path), str(query_path),
+                "9900000", "10000", "10",
+                str(min(32, os.cpu_count() or 8)), str(cached_truth),
+            ], check=True)
     require(sha256_file(cached_truth) == KNOWN_SIFT_HASHES["truth_10m_top5"],
             f"10M exact truth SHA256 mismatch: {cached_truth}")
 
@@ -1754,74 +1901,84 @@ def cmd_record_pr_evidence(args):
     all_failures = []
     all_warnings = []
 
-    try:
-        for profile_name in profile_names:
-            spec = profiles_map[profile_name]
-            trial_scratch = scratch_root / profile_name
-            if trial_scratch.exists():
-                shutil.rmtree(trial_scratch)
+    for profile_name in profile_names:
+        spec = profiles_map[profile_name]
+        build_t = min(spec["build_threads"], ncpus)
+        search_t = min(spec["search_threads"], ncpus)
+        insert_t = min(spec["insert_threads"], ncpus)
+        append_t = min(spec["append_threads"], ncpus)
 
-            # Cap thread counts gracefully if local dev machine has fewer logical CPUs than 80
-            build_t = min(spec["build_threads"], ncpus)
-            search_t = min(spec["search_threads"], ncpus)
-            insert_t = min(spec["insert_threads"], ncpus)
-            append_t = min(spec["append_threads"], ncpus)
+        base_scratch = scratch_root / f"{profile_name}-base"
+        if base_scratch.exists():
+            shutil.rmtree(base_scratch)
+        print(f"=== [1/2 Pre-PR Base] Running {profile_name} (scratch={base_scratch}) ===", flush=True)
+        base_metrics = run_single_spfresh_trial(
+            args.base_binary, base_scratch, vector_path, query_path,
+            layers=spec["layers"],
+            base_vectors=spec["base_vectors"],
+            insert_vectors=spec["insert_vectors"],
+            batch_num=spec["batch_num"],
+            num_queries=spec["num_queries"],
+            top_k=spec["top_k"],
+            build_threads=build_t,
+            search_threads=search_t,
+            insert_threads=insert_t,
+            append_threads=append_t,
+            max_check=spec["max_check"],
+            truth_path=str(cached_truth),
+            timeout_seconds=args.timeout_seconds,
+            keep_index=False,
+            count_checker_binary=args.count_checker_binary,
+        )
+        save_spfresh_trial_artifacts(base_scratch, evidence_dir / profile_name / "base")
+        shutil.rmtree(base_scratch, ignore_errors=True)
 
-            print(f"=== Recording SIFT10M PR evidence for {profile_name} (scratch={trial_scratch}) ===",
-                  flush=True)
-            cand_metrics = run_single_spfresh_trial(
-                args.binary, trial_scratch, vector_path, query_path,
-                layers=spec["layers"],
-                base_vectors=spec["base_vectors"],
-                insert_vectors=spec["insert_vectors"],
-                batch_num=spec["batch_num"],
-                num_queries=spec["num_queries"],
-                top_k=spec["top_k"],
-                build_threads=build_t,
-                search_threads=search_t,
-                insert_threads=insert_t,
-                append_threads=append_t,
-                max_check=spec["max_check"],
-                truth_path=str(cached_truth),
-                timeout_seconds=args.timeout_seconds,
-                keep_index=False,
-                count_checker_binary=args.count_checker_binary,
-            )
+        pr_scratch = scratch_root / f"{profile_name}-pr"
+        if pr_scratch.exists():
+            shutil.rmtree(pr_scratch)
+        print(f"=== [2/2 Post-PR Candidate] Running {profile_name} (scratch={pr_scratch}) ===", flush=True)
+        cand_metrics = run_single_spfresh_trial(
+            args.binary, pr_scratch, vector_path, query_path,
+            layers=spec["layers"],
+            base_vectors=spec["base_vectors"],
+            insert_vectors=spec["insert_vectors"],
+            batch_num=spec["batch_num"],
+            num_queries=spec["num_queries"],
+            top_k=spec["top_k"],
+            build_threads=build_t,
+            search_threads=search_t,
+            insert_threads=insert_t,
+            append_threads=append_t,
+            max_check=spec["max_check"],
+            truth_path=str(cached_truth),
+            timeout_seconds=args.timeout_seconds,
+            keep_index=False,
+            count_checker_binary=args.count_checker_binary,
+        )
+        save_spfresh_trial_artifacts(pr_scratch, evidence_dir / profile_name / "pr")
+        shutil.rmtree(pr_scratch, ignore_errors=True)
 
-            prof_out = evidence_dir / profile_name
-            prof_out.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(trial_scratch / "output.json", prof_out / "benchmark-output.json")
-            shutil.copy2(trial_scratch / "saved-indexloader.ini", prof_out / "saved-indexloader.ini")
-            shutil.copy2(trial_scratch / "checkpoint.txt", prof_out / "checkpoint.txt")
-            if (trial_scratch / "final-count-check.log").is_file():
-                shutil.copy2(trial_scratch / "final-count-check.log", prof_out / "final-count-check.log")
-            with (trial_scratch / "run.log").open("rb") as src_log, \
-                 gzip.open(prof_out / "run.log.gz", "wb", compresslevel=6) as dst_gz:
-                shutil.copyfileobj(src_log, dst_gz)
-            shutil.rmtree(trial_scratch, ignore_errors=True)
-
-            reference = load_published_sift10m_baseline(spec["baseline_report"])
-            f_list, w_list, deltas = evaluate_regression_thresholds(
-                cand_metrics, reference,
-                min_recall=spec["min_recall"],
-                max_recall_drop=args.max_recall_drop,
-                min_qps_ratio=args.min_qps_ratio,
-                max_p95_ratio=args.max_p95_ratio,
-                min_insert_ratio=args.min_insert_ratio,
-                perf_mode=args.perf_mode,
-                label=profile_name,
-            )
-            all_failures.extend(f_list)
-            all_warnings.extend(w_list)
-            comparisons.append({
-                "label": profile_name,
-                "reference": reference,
-                "candidate": cand_metrics,
-                "deltas": deltas,
-            })
-    finally:
-        if scratch_root.exists() and not any(scratch_root.iterdir()):
-            scratch_root.rmdir()
+        f_list, w_list, deltas = evaluate_regression_thresholds(
+            cand_metrics, base_metrics,
+            min_recall=spec["min_recall"],
+            max_recall_drop=args.max_recall_drop,
+            min_qps_ratio=args.min_qps_ratio,
+            max_p95_ratio=args.max_p95_ratio,
+            min_insert_ratio=args.min_insert_ratio,
+            perf_mode=args.perf_mode,
+            label=profile_name,
+        )
+        paired_stats = compute_paired_series_stats(cand_metrics, base_metrics)
+        all_failures.extend(f_list)
+        all_warnings.extend(w_list)
+        comparisons.append({
+            "label": profile_name,
+            "comparison_mode": "same-host-base-vs-pr",
+            "reference": base_metrics,
+            "candidate": cand_metrics,
+            "deltas": deltas,
+            "paired_series_stats": paired_stats,
+        })
 
     source_sha_after, _ = compute_source_tree_sha256(repo_root)
     require(
@@ -1830,8 +1987,12 @@ def cmd_record_pr_evidence(args):
     )
 
     provenance = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "comparison_mode": "same-host-base-vs-pr",
         "recorded_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "base_commit": args.base_commit,
+        "base_source_tree_sha256": base_source_sha,
+        "base_binary_sha256": sha256_file(args.base_binary),
         "source_tree_sha256": source_sha_after,
         "engine_paths": list(ENGINE_SOURCE_PATHS),
         "engine_file_count": file_count,
@@ -1851,14 +2012,17 @@ def cmd_record_pr_evidence(args):
     (evidence_dir / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
 
     markdown = format_ab_markdown(
-        "SIFT10M FILEIO Layer-1 & Layer-2 Evidence vs Published Baselines",
+        "Same-Host Pre-PR (Base) vs Post-PR SIFT10M FILEIO Layer-1 & Layer-2 Evidence",
         comparisons, all_failures, all_warnings, args.perf_mode,
     )
     (evidence_dir / "ab-summary.md").write_text(markdown, encoding="utf-8")
     (evidence_dir / "ab-summary.json").write_text(
         json.dumps({
             "status": "failed" if all_failures else ("warn" if all_warnings else "passed"),
+            "comparison_mode": "same-host-base-vs-pr",
             "perf_mode": args.perf_mode,
+            "base_commit": args.base_commit,
+            "base_source_tree_sha256": base_source_sha,
             "source_tree_sha256": source_sha_after,
             "host": host_info,
             "comparisons": comparisons,
@@ -1874,7 +2038,7 @@ def cmd_record_pr_evidence(args):
 
 
 def cmd_verify_pr_evidence(args):
-    """Cloud gate: verify committed SIFT10M Layer-1 & Layer-2 evidence matches current source tree."""
+    """Cloud gate: verify committed same-host Base vs PR SIFT10M Layer-1 & Layer-2 evidence."""
     repo_root = args.repo_root.resolve()
     evidence_dir = args.evidence_dir.resolve()
     out_dir = args.output_dir.resolve()
@@ -1890,7 +2054,6 @@ def cmd_verify_pr_evidence(args):
 
     prov_path = evidence_dir / "provenance.json"
     if not engine_changed:
-        # If valid matching evidence happens to be present anyway, verify it; otherwise pass cleanly.
         if not prov_path.is_file() or json.loads(prov_path.read_text()).get("source_tree_sha256") != current_source_sha:
             md = (
                 "## SIFT10M FILEIO Performance Evidence Gate — `PASS` (no engine code changes)\n\n"
@@ -1916,10 +2079,10 @@ def cmd_verify_pr_evidence(args):
     if not prov_path.is_file():
         sample = ", ".join(changed_files[:8]) if changed_files else "core engine paths"
         raise GateFailure(
-            f"Core engine code changed ({sample}), but local SIFT10M performance evidence is missing at "
-            f"{evidence_dir.relative_to(repo_root) if evidence_dir.is_relative_to(repo_root) else evidence_dir}. "
+            f"Core engine code changed ({sample}), but local SIFT10M Pre-PR vs Post-PR performance evidence "
+            f"is missing at {evidence_dir.relative_to(repo_root) if evidence_dir.is_relative_to(repo_root) else evidence_dir}. "
             "Have your local agent run `./Tools/ci/run_local_ci.sh --suite record-sift10m` "
-            "(matching `evaluation/2026-11-09-sift10m-fileio-layer1-matched` & `layer2`) and commit "
+            "(runs Base vs PR on `sift10m-fileio-layer1-matched` & `sift10m-fileio-layer2`) and commit "
             "`ci-evidence/sift10m-fileio/`."
         )
 
@@ -1928,10 +2091,35 @@ def cmd_verify_pr_evidence(args):
     recorded_sha = prov.get("source_tree_sha256")
     require(
         recorded_sha == current_source_sha,
-        f"Stale SIFT10M performance evidence: recorded source_tree_sha256={recorded_sha} != "
+        f"Stale SIFT10M performance evidence: recorded post-PR source_tree_sha256={recorded_sha} != "
         f"current engine source tree {current_source_sha}. Re-run "
         "`./Tools/ci/run_local_ci.sh --suite record-sift10m` after your latest C++/CMake changes.",
     )
+
+    require(
+        prov.get("comparison_mode") == "same-host-base-vs-pr" and prov.get("base_source_tree_sha256"),
+        "Evidence in ci-evidence/sift10m-fileio must record same-host Pre-PR (Base) vs Post-PR (Candidate) runs.",
+    )
+    if args.base_sha and (repo_root / ".git").exists():
+        valid_base_shas = set()
+        direct_base_tree = compute_git_ref_source_tree_sha256(repo_root, args.base_sha)
+        if direct_base_tree:
+            valid_base_shas.add(direct_base_tree)
+        mb = subprocess.run(
+            ["git", "-C", str(repo_root), "merge-base", args.base_sha, args.head_sha or "HEAD"],
+            capture_output=True, text=True, check=False,
+        )
+        if mb.returncode == 0 and mb.stdout.strip():
+            mb_tree = compute_git_ref_source_tree_sha256(repo_root, mb.stdout.strip())
+            if mb_tree:
+                valid_base_shas.add(mb_tree)
+        if valid_base_shas:
+            require(
+                prov["base_source_tree_sha256"] in valid_base_shas,
+                f"Recorded Pre-PR base_source_tree_sha256={prov['base_source_tree_sha256']} does not match "
+                f"target base branch or merge-base ({sorted(valid_base_shas)}). Re-run `record-sift10m` against "
+                "the current target branch.",
+            )
 
     inputs = prov.get("input_checksums") or {}
     require(
@@ -1940,8 +2128,8 @@ def cmd_verify_pr_evidence(args):
         and inputs.get("phase_truth_sha256") == KNOWN_SIFT_HASHES["truth_10m_top5"],
         f"Invalid SIFT10M input/truth SHA256s in provenance.json: {inputs}",
     )
-    require(prov.get("count_checker_sha256"),
-            "Missing independent check_count binary SHA256 in provenance.json")
+    require(prov.get("count_checker_sha256") and prov.get("base_binary_sha256"),
+            "Missing base_binary_sha256 or count_checker_sha256 in provenance.json")
 
     profiles_map = load_profiles(args.profiles_dir)
     policy = load_gate_policy(args.policy_file)
@@ -1957,38 +2145,14 @@ def cmd_verify_pr_evidence(args):
     for profile_name in recorded_profiles:
         spec = profiles_map[profile_name]
         prof_dir = evidence_dir / profile_name
-        require(prof_dir.is_dir(), f"Missing profile evidence directory: {prof_dir}")
+        require((prof_dir / "base").is_dir() and (prof_dir / "pr").is_dir(),
+                f"Expected both {prof_dir / 'base'} (pre-PR) and {prof_dir / 'pr'} (post-PR) directories")
 
-        gz_log = prof_dir / "run.log.gz"
-        raw_log = prof_dir / "run.log"
-        if gz_log.is_file():
-            with gzip.open(gz_log, "rt", encoding="utf-8", errors="replace") as fh:
-                log_text = fh.read()
-        elif raw_log.is_file():
-            log_text = raw_log.read_text(encoding="utf-8", errors="replace")
-        else:
-            raise GateFailure(f"Missing run.log.gz in {prof_dir}")
+        base_metrics = verify_single_recorded_spfresh_dir(prof_dir / "base", spec)
+        cand_metrics = verify_single_recorded_spfresh_dir(prof_dir / "pr", spec)
 
-        count_log_path = prof_dir / "final-count-check.log"
-        require(count_log_path.is_file() and FINAL_10M_VERIFIED_MARKER in count_log_path.read_text(errors="replace"),
-                f"Missing or failed 10M check_count verification in {count_log_path}")
-
-        data = json.loads((prof_dir / "benchmark-output.json").read_text(encoding="utf-8"))
-        cand_metrics = validate_spfresh_output(
-            data, log_text,
-            prof_dir / "saved-indexloader.ini",
-            prof_dir / "checkpoint.txt",
-            base_vectors=spec["base_vectors"],
-            insert_vectors=spec["insert_vectors"],
-            batch_num=spec["batch_num"],
-            num_queries=spec["num_queries"],
-            top_k=spec["top_k"],
-            layers=spec["layers"],
-            max_check=spec["max_check"],
-        )
-        reference = load_published_sift10m_baseline(spec["baseline_report"])
         f_list, w_list, deltas = evaluate_regression_thresholds(
-            cand_metrics, reference,
+            cand_metrics, base_metrics,
             min_recall=spec["min_recall"],
             max_recall_drop=args.max_recall_drop,
             min_qps_ratio=args.min_qps_ratio,
@@ -1997,12 +2161,14 @@ def cmd_verify_pr_evidence(args):
             perf_mode=args.perf_mode,
             label=profile_name,
         )
+        paired_stats = compute_paired_series_stats(cand_metrics, base_metrics)
         extra_rules = list(spec.get("rules") or []) + list(
             policy.get("profile_overrides", {}).get(profile_name, [])
         )
         if extra_rules:
             rf, rw = evaluate_declarative_rules(
-                {**cand_metrics, **deltas}, extra_rules, perf_mode=args.perf_mode, label=profile_name
+                {**cand_metrics, **deltas, **paired_stats},
+                extra_rules, perf_mode=args.perf_mode, label=profile_name,
             )
             f_list.extend(rf)
             w_list.extend(rw)
@@ -2010,19 +2176,22 @@ def cmd_verify_pr_evidence(args):
         all_warnings.extend(w_list)
         comparisons.append({
             "label": profile_name,
-            "reference": reference,
+            "comparison_mode": "same-host-base-vs-pr",
+            "reference": base_metrics,
             "candidate": cand_metrics,
             "deltas": deltas,
+            "paired_series_stats": paired_stats,
         })
 
     host = prov.get("host") or {}
     markdown = format_ab_markdown(
-        "Verified SIFT10M FILEIO Layer-1 & Layer-2 PR Evidence Gate",
+        "Verified Same-Host Pre-PR (Base) vs Post-PR SIFT10M FILEIO Layer-1 & Layer-2 Gate",
         comparisons, all_failures, all_warnings, args.perf_mode,
     )
     host_note = (
-        f"\n> Verified `source_tree_sha256={current_source_sha[:16]}...` · "
-        f"Recorded on `{host.get('cpu_model', 'unknown')}` "
+        f"\n> Verified `base_tree={prov['base_source_tree_sha256'][:12]}...` vs "
+        f"`pr_tree={current_source_sha[:12]}...` · "
+        f"Same-host measurement on `{host.get('cpu_model', 'unknown')}` "
         f"(`{host.get('logical_cpus', '?')}` logical CPUs, `{host.get('ram_gib', '?')}` GiB RAM) "
         f"at `{prov.get('recorded_at_utc', '')}`\n"
     )
@@ -2032,8 +2201,11 @@ def cmd_verify_pr_evidence(args):
     (out_dir / "ab-summary.json").write_text(
         json.dumps({
             "status": "failed" if all_failures else ("warn" if all_warnings else "passed"),
+            "comparison_mode": "same-host-base-vs-pr",
             "engine_changed": engine_changed,
             "perf_mode": args.perf_mode,
+            "base_commit": prov.get("base_commit"),
+            "base_source_tree_sha256": prov.get("base_source_tree_sha256"),
             "source_tree_sha256": current_source_sha,
             "recorded_at_utc": prov.get("recorded_at_utc"),
             "host": host,
@@ -2114,15 +2286,22 @@ def build_parser():
 
     rec = sub.add_parser(
         "record-pr-evidence",
-        help="Run SIFT10M FILEIO Layer-1 & Layer-2 locally and record source-bound PR evidence",
+        help="Run same-host Pre-PR (Base) vs Post-PR SIFT10M FILEIO Layer-1 & Layer-2 locally",
     )
     rec.add_argument("--repo-root", type=Path, default=REPO_ROOT)
+    rec.add_argument("--base-repo-root", type=Path, default=None,
+                     help="Checked-out Pre-PR base worktree used to compute base_source_tree_sha256")
+    rec.add_argument("--base-commit", default=None,
+                     help="Git commit SHA of Pre-PR base revision")
+    rec.add_argument("--base-binary", type=Path, required=True,
+                     help="Compiled SPTAGTest binary from Pre-PR base revision")
     rec.add_argument("--evidence-dir", type=Path, default=DEFAULT_EVIDENCE_DIR)
     rec.add_argument("--scratch-dir", type=Path, default=None,
-                     help="Temporary scratch directory on fast SSD/tmpfs for multi-GB 10M indexes")
+                     help="Temporary scratch directory on fast SSD/RAID for multi-GB 10M indexes")
     rec.add_argument("--profiles-dir", type=Path, default=DEFAULT_PROFILES_DIR)
     rec.add_argument("--profiles", nargs="+", default=list(REQUIRED_SIFT10M_PROFILES))
-    rec.add_argument("--binary", type=Path, default=REPO_ROOT / "Release/SPTAGTest")
+    rec.add_argument("--binary", type=Path, default=REPO_ROOT / "Release/SPTAGTest",
+                     help="Compiled SPTAGTest binary from Post-PR candidate code")
     rec.add_argument("--exact-truth-binary", type=Path, default=REPO_ROOT / "Release/exact_truth")
     rec.add_argument("--count-checker-binary", type=Path, default=REPO_ROOT / "Release/check_count")
     rec.add_argument("--sift-data-dir", type=Path,

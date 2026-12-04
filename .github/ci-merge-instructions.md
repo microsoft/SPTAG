@@ -16,19 +16,22 @@
    - 若本次 PR 修改了核心引擎代码（`AnnService/`、`CMakeLists.txt`、`GPUSupport/`、`Wrappers/`），却未提交与当前源码树哈希（`source_tree_sha256`）匹配的 `ci-evidence/sift10m-fileio/` 真实 10M 评测证据（`sift10m-perf-evidence-gate` 会直接红灯），必须判定 `REJECT`。
    - 任何测试出现崩溃、AddressSanitizer 报错、`deleted_hits > 0`（返回已删除向量）或独立 `check_count` 10,000,000 向量及 100,000 插入元数据双射校验未通过。
 
-2. **SIFT10M 召回率（Recall@5）跌破底线或显著退化**
-   - 对照基线目录 `evaluation/2026-11-09-sift10m-fileio-layer1-matched`（`Recall@5 = 0.9576`）与 `evaluation/2026-11-09-sift10m-fileio-layer2`（`Recall@5 = 0.9505`）：
-     - `sift10m-fileio-layer1-matched`：`final_recall_at_k < 0.950` 或相对基线下降超过 `0.008`（`recall_delta < -0.008`）。
-     - `sift10m-fileio-layer2`：`final_recall_at_k < 0.945` 或相对基线下降超过 `0.008`（`recall_delta < -0.008`）。
-   - 动态加减层生命周期（若包含 `sift32k-dynamic-lifecycle`）：未完成自动层数扩缩容闭环或任一检查点 `Recall@5 < 0.950`。
+2. **SIFT10M 同机 PR 前（Base）vs PR 后（Candidate）性能与召回率：去除随机因素，有下降即拒绝（`REJECT`）**
+   - 第二层性能证据（`ci-evidence/sift10m-fileio/`）是在**同一台物理机器**上背靠背运行 **PR 前（Base）** 与 **PR 后（Candidate）** 的 `sift10m-fileio-layer1-matched` 和 `sift10m-fileio-layer2` 生成的，已经彻底消除了跨机器硬件差异。
+   - 审核时，请同时查看 `ab-summary.json` 中每个 Profile 的：
+     - **最终 10M 指标（`deltas`）**：`recall_delta`、`mean_latency_ratio`、`p50_ratio`、`p95_ratio`、`p99_ratio`、`qps_ratio`、`insert_vps_ratio`，以及耗时拆解 `Head / DiskRead / Comp (ms)`；
+     - **全过程配对去噪统计（`paired_series_stats`）与 11 阶段/10 批次完整序列（`round2_series`、`insert_series`）**：包含 11 个查询阶段的中位数比值（`phase_median_mean_latency_ratio`、`phase_median_p50_ratio`、`phase_median_p95_ratio`、`phase_median_qps_ratio`）与变慢阶段数占比（如 `phases_mean_latency_slower_gt_1pct / 11`），以及 10 个动态插入批次的中位数比值（`batch_median_insert_vps_ratio`）与变慢批次数占比（`batches_insert_lower_gt_1pct / 10`）。
+   - **核心裁决原则（去除随机抖动后，有真实下降就 `REJECT`）**：
+     1. **Recall@5 零妥协**：`Layer-1` `< 0.950`、`Layer-2` `< 0.945`，或相比同机 Base 出现真实召回率下降（例如 `phase_median_recall_delta < -0.002` 或 `recall_delta < -0.005`），一律判定 `REJECT`。
+     2. **如何剔除随机噪声**：若仅在个别阶段（例如 `<= 3/11` 个查询阶段或 `<= 2/10` 个插入批次）因宿主机偶发刷盘/调度产生毛刺（如最后第 10 阶段偶发波动 3%~5%），但跨阶段中位数比值（`phase_median_*` / `batch_median_*`）基本持平（延迟比值 `<= 1.02x`、吞吐比值 `>= 0.98x`），这属于随机噪声，不视为退化，应判定 `APPROVE`。
+     3. **真实退化一律拒绝（`REJECT`）**：只要在剔除单点毛刺后，跨多数阶段呈现**持续、系统性的指标恶化**——例如：
+        - **检索延迟变慢**：`phase_median_mean_latency_ratio > 1.03` 或 `phase_median_p95_ratio > 1.04`（且 `>= 8/11` 个阶段一致变慢），或 `P99` 长尾延迟持续恶化；
+        - **查询吞吐下降**：`phase_median_qps_ratio < 0.97`（且 `>= 8/11` 个阶段一致变低）；
+        - **动态插入吞吐下降**：`batch_median_insert_vps_ratio < 0.95`（且 `>= 7/10` 个批次一致变低）；
+        无论退化幅度是 5% 还是 30%，只要确认不是偶发随机噪声而是 PR 代码引入的真实性能下降，**必须判定 `REJECT` 并在 `blocking_issues` 中写明退化指标与跨阶段证据**！
 
-3. **检索延迟（Search Latency）与灾难性吞吐退化**
-   - 对照基线检索延迟：
-     - `Layer-1` 基线：`Mean = 5.256 ms`、`P50 = 5.332 ms`、`P95 = 6.373 ms`、`P99 = 9.026 ms`
-     - `Layer-2` 基线：`Mean = 7.992 ms`、`P50 = 8.060 ms`、`P95 = 10.175 ms`、`P99 = 11.338 ms`
-   - 任一层的检索延迟突破硬上限（`final_mean_ms > 50 ms`、`final_p95_ms > 50 ms`，或 `mean_latency_ratio > 2.20`、`p95_ratio > 2.50`、`p99_ratio > 2.80`），必须判定 `REJECT`。
-   - 注意：**单次查询的 Search Latency（`Mean / P50 / P95 / P99` 及拆分项 `head_mean_ms / posting_read_mean_ms / comp_mean_ms`）不受机器总 CPU 核数成倍影响**！因此即使在较少核数的机器上，若计算耗时（`comp_mean_ms` / `head_mean_ms`）或整体延迟（`mean_latency_ratio > 1.20`、`p50_ratio > 1.20`、`p95_ratio > 1.20`、`p99_ratio > 1.35`）出现无合理解释的显著上涨，必须判定 `REJECT`。
-   - 在与基线同等规格机器（~96 逻辑核）上，任一层的查询吞吐 `qps_ratio < 0.50` 或插入吞吐 `insert_vps_ratio < 0.45`，必须判定 `REJECT`。
+3. **极端红线兜底**
+   - 任一层 `final_mean_ms > 50 ms`、`final_p95_ms > 50 ms`、`qps_ratio < 0.50` 或 `insert_vps_ratio < 0.45`，无条件判定 `REJECT`。
 
 4. **自定义测试（Custom Profile）硬性指标未达标**
    - 若报告中包含 `Tools/ci/profiles/*.json` 自定义测试结果且存在 `failures` 非空，必须判定 `REJECT`。
@@ -38,16 +41,14 @@
 
 ---
 
-## 二、性能抖动与提交者本地硬件差异权衡准则（何时可给出 `APPROVE`）
+## 二、工程豁免与随机抖动过滤准则（何时可给出 `APPROVE`）
 
-1. **正确性未触及核心引擎时的豁免**
+1. **未触及核心引擎代码时的豁免**
    - 若 PR 仅修改文档、测试或 CI 工具（`engine_changed == false`），`sift10m-perf-evidence-gate` 标记无需重跑 SIFT10M，且其余 4 个云端正确性任务全部 `success`，应直接给出 `APPROVE`。
 
-2. **结合提交者本地机器规格评判 SIFT10M 吞吐与延迟**
-   - 历史基线报告（`evaluation/2026-11-09-sift10m-fileio-*`）采集于 96 逻辑核 AMD EPYC 7V12 服务器（`QPS = 6066.4 / 3990.2`，`Insert = 3133.9 / 1528.3 vec/s`）。
-   - 审核时请查看 `ab-summary.json` 中的 `host` 字段（`cpu_model`、`logical_cpus`、`ram_gib`）：
-     - 若提交者 Agent 运行在同等 ~96 核服务器上，期望 `qps_ratio >= 0.85`、`p95_ratio <= 1.20`、`insert_vps_ratio >= 0.80`（共享宿主机轻度负载导致单指标在 `0.80x~0.85x` 内波动但 Recall 稳定，可给出 `APPROVE` 并在 `notes` 说明）。
-     - 若提交者 Agent 运行在较少核数机器（如 32/48 核开发机）上，QPS 与插入吞吐按核数比例下降属于物理硬件差异而非代码退化；只要 **Recall@5 完全达标**、22 轮延迟分位数单调合法、无错误日志且吞吐与机器核数成合理比例，允许给出 `APPROVE` 并在 `notes` 中注明硬件规格差异。
+2. **同机 PR 前 vs PR 后对比中的随机噪声剔除**
+   - 由于 Base（PR 前）与 Candidate（PR 后）在同一台物理机上运行，不存在跨机器硬件差异。
+   - 仅当各项核心指标（Recall@5、Mean/P50/P95/P99 Search Latency、QPS、Insert 吞吐）在跨 11 个阶段 / 10 个批次的中位数上**持平或更优**（无系统性退化），仅在极个别单批次出现宿主机偶发调度毛刺时，方可给出 `APPROVE`。一旦去除随机毛刺后仍呈现真实下降，一律按第一部分红线判定 `REJECT`。
 
 ---
 

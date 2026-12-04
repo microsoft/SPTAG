@@ -73,17 +73,21 @@ jobs:
       - name: Checkout candidate revision
         uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           submodules: false
 
       - name: Initialize zstd submodule
         run: git submodule update --init ThirdParty/zstd
 
-      - name: Configure and build Release SPTAGTest + exact_truth
+      - name: Configure and build Pre-PR Base and Post-PR SPTAGTest + exact_truth
+        id: build
         run: |
           set -euo pipefail
           PREFIX_ARG=""
+          CXX_INC=""
           if [ -d "$HOME/.local/sptag-deps/usr" ]; then
             PREFIX_ARG="-DCMAKE_PREFIX_PATH=$HOME/.local/sptag-deps/usr"
+            CXX_INC="-isystem $HOME/.local/sptag-deps/usr/include -L$HOME/.local/sptag-deps/usr/lib/x86_64-linux-gnu"
             export LD_LIBRARY_PATH="$HOME/.local/sptag-deps/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
           fi
           JOBS="$(nproc 2>/dev/null || echo 8)"
@@ -92,10 +96,24 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DTIKV=OFF -DGPU=OFF -DRABITQ=OFF
           cmake --build build-ci-perf --target SPTAGTest -j "$JOBS"
-          g++ -O3 -std=c++20 -mavx2 -fopenmp -DTBB -IAnnService \
+          g++ -O3 -std=c++20 -mavx2 -fopenmp -DTBB -IAnnService $CXX_INC \
             evaluation/2026-11-05-sift10m-tikv-pool16-cq8/exact_truth.cpp \
             Release/libDistanceUtils.a \
             -o Release/exact_truth
+
+          BASE_BIN=""
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+            rm -rf ../sift-base-wt ../sift-base-build
+            git worktree add --detach ../sift-base-wt "$BASE_SHA"
+            git -C ../sift-base-wt submodule update --init ThirdParty/zstd
+            cmake -S ../sift-base-wt -B ../sift-base-build $PREFIX_ARG \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DTIKV=OFF -DGPU=OFF -DRABITQ=OFF
+            cmake --build ../sift-base-build --target SPTAGTest -j "$JOBS"
+            BASE_BIN="$(realpath ../sift-base-wt/Release/SPTAGTest)"
+          fi
+          echo "base_bin=$BASE_BIN" >> "$GITHUB_OUTPUT"
 
       - name: Resolve suite and SIFT dataset location
         id: config
@@ -172,11 +190,18 @@ jobs:
             PROFILES=("$SUITE")
           fi
 
+          BASE_BIN="${{ steps.build.outputs.base_bin }}"
+          BASE_ARGS=()
+          if [ -n "$BASE_BIN" ] && [ -f "$BASE_BIN" ]; then
+            BASE_ARGS=(--base-binary "$BASE_BIN")
+          fi
+
           for PROFILE in "${PROFILES[@]}"; do
             echo "=== Running SIFT gate profile: $PROFILE ==="
             python3 Tools/ci/sift_eval_gate.py sift-profile \
               --profile "$PROFILE" \
               --binary "$PWD/Release/SPTAGTest" \
+              "${BASE_ARGS[@]}" \
               --exact-truth-binary "$PWD/Release/exact_truth" \
               --sift-data-dir "$DATA_DIR" \
               --cache-dir "$CACHE_DIR" \
