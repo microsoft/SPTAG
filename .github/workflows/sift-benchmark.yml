@@ -105,7 +105,7 @@ jobs:
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             BASE_SHA="${{ github.event.pull_request.base.sha }}"
             rm -rf ../sift-base-wt ../sift-base-build
-            git worktree add --detach ../sift-base-wt "$BASE_SHA"
+            GIT_LFS_SKIP_SMUDGE=1 git worktree add --detach ../sift-base-wt "$BASE_SHA"
             git -C ../sift-base-wt submodule update --init ThirdParty/zstd
             cmake -S ../sift-base-wt -B ../sift-base-build $PREFIX_ARG \
               -DCMAKE_BUILD_TYPE=Release \

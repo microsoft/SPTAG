@@ -13,6 +13,7 @@
 #   ./Tools/ci/run_local_ci.sh --docker --suite quick   # Execute inside clean Ubuntu 24.04 Docker container
 
 set -euo pipefail
+export GIT_LFS_SKIP_SMUDGE=1
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SUITE="quick"
@@ -225,9 +226,10 @@ run_ab() {
     echo "=== [ab] Building comparison base ref: $BASE_REF ==="
     BASE_WT="$WORK_DIR/base-worktree"
     rm -rf "$BASE_WT"
-    git worktree add --detach "$BASE_WT" "$BASE_REF"
+    git worktree prune
+    GIT_LFS_SKIP_SMUDGE=1 git worktree add --detach "$BASE_WT" "$BASE_REF"
     trap 'git worktree remove --force "$BASE_WT" >/dev/null 2>&1 || true' EXIT
-    git -C "$BASE_WT" submodule update --init ThirdParty/zstd
+    git -C "$BASE_WT" submodule update --init --reference "$REPO_ROOT/ThirdParty/zstd" ThirdParty/zstd
     cmake -S "$BASE_WT" -B "$WORK_DIR/base-build" "${GENERATOR_ARGS[@]}" "${CMAKE_EXTRA_ARGS[@]}" \
       -DCMAKE_BUILD_TYPE=Release -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DTIKV=OFF -DGPU=OFF -DRABITQ=OFF
     cmake --build "$WORK_DIR/base-build" --target SPTAGTest --parallel "$JOBS"
@@ -308,9 +310,10 @@ run_record_sift10m() {
   local base_wt="$WORK_DIR/sift10m-base-wt"
   local base_bdir="$WORK_DIR/sift10m-base-build"
   rm -rf "$base_wt" "$base_bdir"
-  git worktree add --detach "$base_wt" "$resolved_base_sha"
+  git worktree prune
+  GIT_LFS_SKIP_SMUDGE=1 git worktree add --detach "$base_wt" "$resolved_base_sha"
   trap 'git worktree remove --force "$base_wt" >/dev/null 2>&1 || true' EXIT
-  git -C "$base_wt" submodule update --init ThirdParty/zstd
+  git -C "$base_wt" submodule update --init --reference "$REPO_ROOT/ThirdParty/zstd" ThirdParty/zstd
   cmake -S "$base_wt" -B "$base_bdir" "${GENERATOR_ARGS[@]}" "${CMAKE_EXTRA_ARGS[@]}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DTIKV=OFF -DGPU=OFF -DRABITQ=OFF \
