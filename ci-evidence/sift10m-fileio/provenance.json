@@ -1,0 +1,36 @@
+{
+  "schema_version": 2,
+  "comparison_mode": "same-host-base-vs-pr",
+  "recorded_at_utc": "2026-12-04T09:05:20Z",
+  "base_commit": "62deacc681cc3218fd3eaa377a07d35340850374",
+  "base_source_tree_sha256": "99f803fd56655b42f24bddba617907964aa081d83a8ec74a434928332d42ce15",
+  "base_binary_sha256": "fcdb2836e7f6f7a0b39e3b3282b64bef395e46e8372fd9344d266dedde7a1a99",
+  "source_tree_sha256": "643f402b38fbacf64d4d45bdf8b6ce08ff7f5a23e41332dbdf135d8b526752d9",
+  "engine_paths": [
+    "AnnService",
+    "Cargo.toml",
+    "Cargo.lock",
+    "ThirdParty/kvproto",
+    "CMakeLists.txt",
+    "GPUSupport",
+    "Wrappers"
+  ],
+  "engine_file_count": 101,
+  "profiles": [
+    "sift10m-fileio-layer1-matched",
+    "sift10m-fileio-layer2"
+  ],
+  "host": {
+    "os": "Linux-7.0.0-42-generic-x86_64-with-glibc2.39",
+    "cpu_model": "INTEL(R) XEON(R) GOLD 6530",
+    "logical_cpus": 128,
+    "ram_gib": 125.5
+  },
+  "binary_sha256": "03e994be469308d17492b81ebc1293d37a88228a7ec056993ab7527635989ed1",
+  "count_checker_sha256": "fc1db284a83c2369a281f09b10cc8efcde2930fd1fcbcc136d44b01a131ccae9",
+  "input_checksums": {
+    "native_base_sha256": "3f92342f582ebe3aa50751be105791e11894c4caac5b9d3321999457c56b054d",
+    "native_queries_sha256": "eca755831fc9a8004e14886df48b81109a8ed3bfc6b632509c93c0460a30d552",
+    "phase_truth_sha256": "2cfad2347ac180705e701d43e9fd5a46cbc9e4cd4bd2695b8fe4959dfc287c1b"
+  }
+}
