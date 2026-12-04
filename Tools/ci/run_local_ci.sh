@@ -307,14 +307,14 @@ run_record_sift10m() {
   local resolved_base_sha
   resolved_base_sha="$(resolve_default_base_sha)"
   echo "=== [record-sift10m] Building Pre-PR Base SPTAGTest from commit $resolved_base_sha ==="
-  local base_wt="$WORK_DIR/sift10m-base-wt"
+  SIFT10M_BASE_WT="$WORK_DIR/sift10m-base-wt"
   local base_bdir="$WORK_DIR/sift10m-base-build"
-  rm -rf "$base_wt" "$base_bdir"
+  rm -rf "$SIFT10M_BASE_WT" "$base_bdir"
   git worktree prune
-  GIT_LFS_SKIP_SMUDGE=1 git worktree add --detach "$base_wt" "$resolved_base_sha"
-  trap 'git worktree remove --force "$base_wt" >/dev/null 2>&1 || true' EXIT
-  git -C "$base_wt" submodule update --init --reference "$REPO_ROOT/ThirdParty/zstd" ThirdParty/zstd
-  cmake -S "$base_wt" -B "$base_bdir" "${GENERATOR_ARGS[@]}" "${CMAKE_EXTRA_ARGS[@]}" \
+  GIT_LFS_SKIP_SMUDGE=1 git worktree add --detach "$SIFT10M_BASE_WT" "$resolved_base_sha"
+  trap 'git worktree remove --force "$SIFT10M_BASE_WT" >/dev/null 2>&1 || true' EXIT
+  git -C "$SIFT10M_BASE_WT" submodule update --init --reference "$REPO_ROOT/ThirdParty/zstd" ThirdParty/zstd
+  cmake -S "$SIFT10M_BASE_WT" -B "$base_bdir" "${GENERATOR_ARGS[@]}" "${CMAKE_EXTRA_ARGS[@]}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DTIKV=OFF -DGPU=OFF -DRABITQ=OFF \
     -DLIBRARYONLY=OFF
@@ -332,9 +332,9 @@ run_record_sift10m() {
   fi
   python3 Tools/ci/sift_eval_gate.py record-pr-evidence \
     --repo-root "$REPO_ROOT" \
-    --base-repo-root "$base_wt" \
+    --base-repo-root "$SIFT10M_BASE_WT" \
     --base-commit "$resolved_base_sha" \
-    --base-binary "$base_wt/Release/SPTAGTest" \
+    --base-binary "$SIFT10M_BASE_WT/Release/SPTAGTest" \
     --binary "$REPO_ROOT/Release/SPTAGTest" \
     --exact-truth-binary "$REPO_ROOT/Release/exact_truth" \
     --count-checker-binary "$REPO_ROOT/Release/check_count" \

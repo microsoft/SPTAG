@@ -1,0 +1,33 @@
+{
+  "schema_version": 2,
+  "comparison_mode": "same-host-base-vs-pr",
+  "recorded_at_utc": "2026-12-04T09:58:18Z",
+  "base_commit": "539f6a60711c490d72902176cb0aad608bcb60e4",
+  "base_source_tree_sha256": "7aa781d8a1b0fbfb4594aa76eb3e4befbc9918c3b1f0f513f325e36ad135ab5c",
+  "base_binary_sha256": "71ad107207b9c6d460da403fba3eed69394fdb8bd79193e6bd1b92016b05ac28",
+  "source_tree_sha256": "576ddd9a2a2c97842e78988ba81d80a55a9eb57e982e6e8ec12c6061549dc27d",
+  "engine_paths": [
+    "AnnService",
+    "CMakeLists.txt",
+    "GPUSupport",
+    "Wrappers"
+  ],
+  "engine_file_count": 251,
+  "profiles": [
+    "sift10m-fileio-layer1-matched",
+    "sift10m-fileio-layer2"
+  ],
+  "host": {
+    "os": "Linux-5.15.0-1058-nvidia-x86_64-with-glibc2.35",
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8168 CPU @ 2.70GHz",
+    "logical_cpus": 96,
+    "ram_gib": 1510.5
+  },
+  "binary_sha256": "2bb2d6b96b76bd27528d5a2f89613d6af10caaba9985735d6353e215d68ce8c1",
+  "count_checker_sha256": "37cede852592fb21c54311e6135659b2968e3fd7b3417c6c7ea36fa254b57b24",
+  "input_checksums": {
+    "native_base_sha256": "3f92342f582ebe3aa50751be105791e11894c4caac5b9d3321999457c56b054d",
+    "native_queries_sha256": "eca755831fc9a8004e14886df48b81109a8ed3bfc6b632509c93c0460a30d552",
+    "phase_truth_sha256": "2cfad2347ac180705e701d43e9fd5a46cbc9e4cd4bd2695b8fe4959dfc287c1b"
+  }
+}
