@@ -124,10 +124,6 @@ jobs:
           --run
 
   sift10m-perf-evidence-gate:
-    if: >-
-      github.event_name == 'pull_request' ||
-      github.event_name == 'merge_group' ||
-      github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository with history
@@ -141,16 +137,30 @@ jobs:
         run: |
           BASE_SHA=""
           HEAD_SHA="HEAD"
+          EXTRA_ARGS=()
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             BASE_SHA="${{ github.event.pull_request.base.sha }}"
             HEAD_SHA="${{ github.event.pull_request.head.sha }}"
           else
-            BASE_SHA="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"
+            if [ -f "ci-evidence/sift10m-fileio/provenance.json" ]; then
+              REC_BASE="$(python3 -c 'import json; print(json.load(open("ci-evidence/sift10m-fileio/provenance.json")).get("base_commit", ""))')"
+              if [ -n "$REC_BASE" ]; then
+                git cat-file -e "${REC_BASE}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$REC_BASE" 2>/dev/null || true
+                if git cat-file -e "${REC_BASE}^{commit}" 2>/dev/null; then
+                  BASE_SHA="$REC_BASE"
+                  EXTRA_ARGS+=(--require-evidence)
+                fi
+              fi
+            fi
+            if [ -z "$BASE_SHA" ]; then
+              BASE_SHA="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"
+            fi
           fi
           python3 Tools/ci/sift_eval_gate.py verify-pr-evidence \
             --repo-root "$PWD" \
             --base-sha "$BASE_SHA" \
             --head-sha "$HEAD_SHA" \
+            "${EXTRA_ARGS[@]}" \
             --output-dir "$PWD/perf-evidence-out" \
             --perf-mode warn
 
