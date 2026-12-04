@@ -94,5 +94,6 @@ An ASAN-linked binary loads its matching sanitizer runtime; do not commit an
 - Keep local data and outputs untracked; `git diff --check` should pass.
 
 The [GitHub workflow](.github/workflows/ci.yml) covers documentation checks,
-Linux and Windows `cargo build --release` / `cargo test --release` validation,
-and the `Tools/quickstart.mjs` CLI smoke test.
+`linux-baseline`, `linux-asan`, `linux-feature-matrix`, `sift10m-perf-evidence-gate`,
+and `ai-merge-gate`. See **[`docs/CI-CD.md`](docs/CI-CD.md)** and
+[`AGENTS.md`](AGENTS.md) for the complete contributor and AI auto-merge rules.

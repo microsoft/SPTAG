@@ -1,0 +1,209 @@
+name: SIFT Performance & Lifecycle Gate (Self-Hosted)
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: 'SIFT evaluation suite to execute'
+        required: true
+        default: 'pr-standard-suite'
+        type: choice
+        options:
+          - pr-standard-suite
+          - sift32k-dynamic-lifecycle
+          - sift1m-fileio-layer1
+          - sift1m-fileio-layer2
+          - sift10m-fileio-layer1-matched
+          - sift10m-fileio-layer2
+          - sift10m-both
+      perf_mode:
+        description: 'How to treat throughput/latency regressions (correctness & recall always fail hard)'
+        required: true
+        default: 'hard'
+        type: choice
+        options:
+          - hard
+          - warn
+      custom_profile:
+        description: 'Optional custom profile name from Tools/ci/profiles/<name>.json (overrides suite)'
+        required: false
+        default: ''
+        type: string
+      auto_download_sift:
+        description: 'Automatically download & SHA256-verify missing SIFT .u8bin files on the runner'
+        required: false
+        default: true
+        type: boolean
+      sift_data_dir:
+        description: 'Optional override path containing SIFT .u8bin files on the runner'
+        required: false
+        default: ''
+        type: string
+  pull_request:
+    types: [labeled, synchronize]
+  push:
+    branches:
+      - main
+      - users/zhangt/main-rust
+      - users/qiazh/pre-merge-tikv-bugfix
+
+permissions:
+  contents: read
+
+# Never run two heavy SIFT benchmarks simultaneously on the same physical host.
+concurrency:
+  group: sptag-self-hosted-sift-benchmark
+  cancel-in-progress: false
+
+jobs:
+  sift-evaluation:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'push' ||
+      (
+        github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        (
+          contains(github.event.pull_request.labels.*.name, 'run-sift-perf') ||
+          contains(github.event.pull_request.labels.*.name, 'run-sift-10m')
+        )
+      )
+    runs-on: [self-hosted, linux, x64, sptag-perf]
+    timeout-minutes: 360
+    steps:
+      - name: Checkout candidate revision
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Build Pre-PR Base and Post-PR Rust SPTAGTest + exact_truth + check_count
+        id: build
+        run: |
+          set -euo pipefail
+          JOBS="$(nproc 2>/dev/null || echo 8)"
+          if [ "$JOBS" -gt 16 ]; then JOBS=16; fi
+          RUSTFLAGS="-C target-cpu=native" cargo build --release --bins -j "$JOBS"
+          mkdir -p Release
+          ln -sf "$PWD/target/release/SPTAGTest" Release/SPTAGTest
+          ln -sf "$PWD/target/release/exact_truth" Release/exact_truth
+          ln -sf "$PWD/target/release/check_count" Release/check_count
+
+          BASE_BIN=""
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+            rm -rf ../sift-base-wt ../sift-base-build
+            GIT_LFS_SKIP_SMUDGE=1 git worktree add --detach ../sift-base-wt "$BASE_SHA"
+            if [ -f "../sift-base-wt/Cargo.toml" ]; then
+              CARGO_TARGET_DIR="../sift-base-build" RUSTFLAGS="-C target-cpu=native" \
+                cargo build --release --bin SPTAGTest --manifest-path ../sift-base-wt/Cargo.toml -j "$JOBS"
+              BASE_BIN="$(realpath ../sift-base-build/release/SPTAGTest)"
+            fi
+          fi
+          echo "base_bin=$BASE_BIN" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve suite and SIFT dataset location
+        id: config
+        run: |
+          set -euo pipefail
+          CUSTOM_PROFILE="${{ inputs.custom_profile }}"
+          SUITE="${{ inputs.suite }}"
+          if [ -n "$CUSTOM_PROFILE" ]; then
+            SUITE="$CUSTOM_PROFILE"
+          elif [ -z "$SUITE" ]; then
+            if [ "${{ github.event_name }}" = "pull_request" ] && \
+               [[ "${{ join(github.event.pull_request.labels.*.name, ',') }}" == *"run-sift-10m"* ]]; then
+              SUITE="sift10m-both"
+            else
+              SUITE="pr-standard-suite"
+            fi
+          fi
+
+          DATA_DIR="${{ inputs.sift_data_dir }}"
+          if [ -z "$DATA_DIR" ]; then
+            DATA_DIR="${SPTAG_SIFT_DATA_DIR:-$PWD/benchmark-output/sift11m-auto-lifecycle/input}"
+          fi
+          CACHE_DIR="${SPTAG_CI_CACHE_DIR:-$HOME/.cache/sptag-ci-sift}"
+
+          AUTO_DL="${{ inputs.auto_download_sift }}"
+          if [ ! -f "$DATA_DIR/query.10k.u8bin" ] && [ ! -f "$DATA_DIR/query.10K.u8bin" ]; then
+            if [ "${AUTO_DL:-true}" = "true" ]; then
+              case "$SUITE" in
+                *10m*) DL_SCALE="10m" ;;
+                *pr-standard-suite*|*dynamic-lifecycle*) DL_SCALE="11m" ;;
+                *) DL_SCALE="1m" ;;
+              esac
+              echo "SIFT dataset missing in $DATA_DIR; bootstrapping scale=$DL_SCALE ..."
+              python3 Tools/ci/prepare_sift_data.py --scale "$DL_SCALE" --output-dir "$DATA_DIR"
+            else
+              echo "::error::SIFT data directory missing query.10k.u8bin: $DATA_DIR. Set SPTAG_SIFT_DATA_DIR or enable auto_download_sift."
+              exit 1
+            fi
+          fi
+
+          # Link SIFT input into benchmark-output/sift11m-auto-lifecycle/input for dynamic lifecycle runs.
+          mkdir -p benchmark-output/sift11m-auto-lifecycle/input
+          for f in sift-first-11m.u8bin sift-first-10m.u8bin sift-first-1000000.u8bin query.10k.u8bin query.10K.u8bin; do
+            if [ -f "$DATA_DIR/$f" ] && [ ! -e "benchmark-output/sift11m-auto-lifecycle/input/$f" ]; then
+              ln -s "$DATA_DIR/$f" "benchmark-output/sift11m-auto-lifecycle/input/$f"
+            fi
+          done
+          if [ ! -f "benchmark-output/sift11m-auto-lifecycle/data.json" ] && [ -f "$DATA_DIR/../data.json" ]; then
+            cp "$DATA_DIR/../data.json" "benchmark-output/sift11m-auto-lifecycle/data.json"
+          elif [ ! -f "benchmark-output/sift11m-auto-lifecycle/data.json" ]; then
+            printf '{"source":"local-self-hosted-cache","dimension":128}\n' \
+              > benchmark-output/sift11m-auto-lifecycle/data.json
+          fi
+
+          echo "suite=$SUITE" >> "$GITHUB_OUTPUT"
+          echo "data_dir=$DATA_DIR" >> "$GITHUB_OUTPUT"
+          echo "cache_dir=$CACHE_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Execute SIFT correctness & performance gate
+        run: |
+          set -euo pipefail
+          if [ -d "$HOME/.local/sptag-deps/usr" ]; then
+            export LD_LIBRARY_PATH="$HOME/.local/sptag-deps/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
+          fi
+          SUITE="${{ steps.config.outputs.suite }}"
+          DATA_DIR="${{ steps.config.outputs.data_dir }}"
+          CACHE_DIR="${{ steps.config.outputs.cache_dir }}"
+          PERF_MODE="${{ inputs.perf_mode || 'hard' }}"
+          OUT_ROOT="$PWD/ci-sift-artifacts"
+          mkdir -p "$OUT_ROOT"
+
+          mapfile -t PROFILES < <(python3 Tools/ci/sift_eval_gate.py list-profiles --suite "$SUITE")
+          if [ "${#PROFILES[@]}" -eq 0 ]; then
+            PROFILES=("$SUITE")
+          fi
+
+          BASE_BIN="${{ steps.build.outputs.base_bin }}"
+          BASE_ARGS=()
+          if [ -n "$BASE_BIN" ] && [ -f "$BASE_BIN" ]; then
+            BASE_ARGS=(--base-binary "$BASE_BIN")
+          fi
+
+          for PROFILE in "${PROFILES[@]}"; do
+            echo "=== Running SIFT gate profile: $PROFILE ==="
+            python3 Tools/ci/sift_eval_gate.py sift-profile \
+              --profile "$PROFILE" \
+              --binary "$PWD/Release/SPTAGTest" \
+              "${BASE_ARGS[@]}" \
+              --exact-truth-binary "$PWD/Release/exact_truth" \
+              --sift-data-dir "$DATA_DIR" \
+              --cache-dir "$CACHE_DIR" \
+              --work-dir "$OUT_ROOT/$PROFILE" \
+              --perf-mode "$PERF_MODE"
+          done
+
+      - name: Upload SIFT evaluation reports and metrics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sift-eval-${{ steps.config.outputs.suite }}-${{ github.run_id }}
+          path: |
+            ci-sift-artifacts/**/*.md
+            ci-sift-artifacts/**/*.json
+            ci-sift-artifacts/**/*.jsonl
+            ci-sift-artifacts/**/*.ini
+          if-no-files-found: warn

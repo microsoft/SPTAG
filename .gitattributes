@@ -1,2 +1,5 @@
 *.bin filter=lfs diff=lfs merge=lfs -text
 *.sh text eol=lf
+evaluation/** -text
+
+

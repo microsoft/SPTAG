@@ -2,3 +2,13 @@
 /target-*
 *.pdb
 *.bk
+*perftest_*
+/benchmark-output/*
+!/benchmark-output/sift11m-auto-lifecycle/
+/quickstart-output/
+/.ci-local-out/
+/perf-evidence-out/
+/ai-audit-out/
+!/ci-evidence/
+!/ci-evidence/**
+

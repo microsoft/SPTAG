@@ -50,6 +50,18 @@ path = "AnnService/SPFresh/main.rs"
 name = "balanceddatapartition"
 path = "AnnService/BalancedDataPartition/main.rs"
 
+[[bin]]
+name = "exact_truth"
+path = "Tools/ci/exact_truth.rs"
+
+[[bin]]
+name = "check_count"
+path = "Tools/ci/check_count.rs"
+
+[[bin]]
+name = "SPTAGTest"
+path = "Tools/ci/SPTAGTest.rs"
+
 [[test]]
 name = "AlgoTest"
 path = "Test/src/AlgoTest.rs"

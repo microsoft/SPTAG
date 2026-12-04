@@ -14,6 +14,7 @@ compatibility with C++ SPTAG (`users/qiazh/pre-merge-tikv-bugfix`).
 **Start with:** [choose a capability](#choose-a-capability) |
 [CLI quick start](docs/CLIQuickStart.md) |
 [build & verify](#build--verify) |
+[CI/CD & pass criteria](docs/CI-CD.md) |
 [reproduce FILEIO/TiKV benchmarks](evaluation/2026-10-28-sift1m/Reproduce.md) |
 [documentation index](docs/README.md).
 

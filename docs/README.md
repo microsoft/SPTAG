@@ -40,6 +40,7 @@ in-memory ANN.
 ## Development
 
 - [Contributing, testing, and local debugging](../CONTRIBUTING.md).
+- [GitHub CI/CD correctness and SIFT performance gates](CI-CD.md).
 - [Recorded local validation and limits](Validation.md).
 - [Architecture and storage boundaries](Architecture.md).
 - [Local version tracking](development/LocalVersionMap.md).

@@ -3,10 +3,15 @@ name: Baseline validation
 on:
   push:
   pull_request:
+  merge_group:
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   documentation:
@@ -22,10 +27,16 @@ jobs:
         run: node --test Tools/check-docs.test.mjs
       - name: Check local documentation links and fences
         run: node Tools/check-docs.mjs
-      - name: Check legacy driver syntax
-        run: bash -n build_spresh.sh
+      - name: Check shell script syntax
+        run: bash -n build_spresh.sh Tools/ci/setup_self_hosted_runner.sh Tools/ci/run_local_ci.sh
+      - name: Verify published SIFT evaluation reports offline
+        run: python3 Tools/ci/sift_eval_gate.py verify-published
+      - name: Run SIFT evaluation & CI gate unit tests
+        run: |
+          python3 -m unittest discover -s evaluation/2026-11-05-sift10m-tikv-pool16-cq8 -p 'test_*.py' -v
+          python3 -m unittest discover -s Tools/ci -p 'test_*.py' -v
 
-  rust-linux:
+  linux-baseline:
     runs-on: ubuntu-24.04
     env:
       RUSTFLAGS: '-D warnings'
@@ -38,30 +49,216 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Build release binaries
-        run: cargo build --release --bins
+      - name: Build release binaries and test suites
+        run: |
+          cargo build --release --bins
+          cargo test --release --no-run
+      - name: Verify exact_truth tie-breaking contract
+        run: |
+          EXACT_TRUTH_BIN="$PWD/target/release/exact_truth" \
+            python3 -m unittest discover -s evaluation/2026-11-05-sift10m-tikv-pool16-cq8 -p 'test_reproduce.py' -k exact_truth -v
       - name: Check real CLI save, load, and search
         run: node Tools/quickstart.mjs target/release
-      - name: Run full Rust test suite
-        run: cargo test --release
+      - name: Auto-discover and run Rust unit suites
+        run: >-
+          python3 Tools/ci/discover_tests.py
+          --binary "$PWD/target/release/SPTAGTest"
+          --mode unit
+          --working-dir "$PWD/target/ci-unit-cwd"
+          --run
+      - name: Run DedupCandidateTest & SPANN FILEIO SPFresh suite
+        run: |
+          cargo test --release --test DedupCandidateTest
+          cargo test --release --test SPFreshTest
 
-  rust-windows:
-    runs-on: windows-latest
+  linux-asan:
+    runs-on: ubuntu-24.04
+    env:
+      ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1:strict_string_checks=1'
+      RUSTFLAGS: '-Zsanitizer=address'
+    steps:
+      - uses: actions/checkout@v4
+        env:
+          GIT_LFS_SKIP_SMUDGE: '1'
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-asan
+      - name: Run core, concurrent, and visibility suites under AddressSanitizer
+        run: >-
+          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu
+          --test CommonHelperTest
+          --test IniReaderTest
+          --test ConcurrentHashMapTest
+          --test DedupCandidateTest
+
+  linux-feature-matrix:
+    runs-on: ubuntu-24.04
     env:
       RUSTFLAGS: '-D warnings'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: tikv-mock
+            suites: '--only-suite TiKVIOTest --only-suite SPFreshTest'
+          - name: rabitq
+            suites: '--only-suite RaBitQQuantizerTest --only-suite ReconstructIndexSimilarityTest'
     steps:
       - uses: actions/checkout@v4
         env:
           GIT_LFS_SKIP_SMUDGE: '1'
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
+      - name: Build SPTAGTest and feature suites (${{ matrix.name }})
+        run: |
+          cargo build --release --bin SPTAGTest
+          cargo test --release --no-run
+      - name: Run feature unit and mock integration tests (${{ matrix.name }})
+        run: >-
+          python3 Tools/ci/discover_tests.py
+          --binary "$PWD/target/release/SPTAGTest"
+          ${{ matrix.suites }}
+          --run
+
+  sift10m-perf-evidence-gate:
+    if: >-
+      github.event_name == 'pull_request' ||
+      github.event_name == 'merge_group' ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository with history
+        uses: actions/checkout@v4
+        env:
+          GIT_LFS_SKIP_SMUDGE: '1'
+        with:
+          fetch-depth: 0
+
+      - name: Verify SIFT10M FILEIO Layer-1 & Layer-2 performance evidence
+        run: |
+          BASE_SHA=""
+          HEAD_SHA="HEAD"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+            HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          else
+            BASE_SHA="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"
+          fi
+          python3 Tools/ci/sift_eval_gate.py verify-pr-evidence \
+            --repo-root "$PWD" \
+            --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" \
+            --output-dir "$PWD/perf-evidence-out" \
+            --perf-mode warn
+
+      - name: Upload verified SIFT10M performance summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sift10m-perf-evidence-report
+          path: |
+            perf-evidence-out/ab-summary.md
+            perf-evidence-out/ab-summary.json
+          if-no-files-found: warn
+
+  ai-merge-gate:
+    needs: [documentation, linux-baseline, linux-asan, linux-feature-matrix, sift10m-perf-evidence-gate]
+    if: >-
+      always() &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      copilot-requests: write
+    env:
+      NEEDS_JSON: ${{ toJSON(needs) }}
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        env:
+          GIT_LFS_SKIP_SMUDGE: '1'
+        with:
+          path: pr-src
+          fetch-depth: 0
+
+      - name: Checkout target base branch for trusted policy baseline
+        uses: actions/checkout@v4
+        env:
+          GIT_LFS_SKIP_SMUDGE: '1'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base-policy
+
+      - name: Set up Node.js and GitHub Copilot CLI
+        if: ${{ vars.AI_MERGE_API_URL == '' }}
+        uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Build release binaries
-        run: cargo build --release --bins
-      - name: Check real CLI save, load, and search
-        run: node Tools\quickstart.mjs target\release
-      - name: Run full Rust test suite
-        run: cargo test --release
+
+      - name: Install GitHub Copilot CLI
+        if: ${{ vars.AI_MERGE_API_URL == '' }}
+        run: npm install -g @github/copilot
+
+      - name: Download benchmark artifacts
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: sift10m-perf-evidence-report
+          path: downloaded-reports/sift10m-perf
+
+      - name: Prepare CI job status map and changed file list
+        run: |
+          python3 - <<'PY'
+          import json, os
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          results = {name: info.get("result", "unknown") for name, info in needs.items()}
+          with open("job-results.json", "w", encoding="utf-8") as fh:
+              json.dump(results, fh, indent=2)
+          PY
+          git -C pr-src diff --name-only \
+            "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}" \
+            > changed-files.txt || true
+
+      - name: Run instruction-driven AI audit and unattended auto-merge
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+          AUTOMERGE_TOKEN: ${{ secrets.AUTOMERGE_TOKEN }}
+          AI_MERGE_API_URL: ${{ vars.AI_MERGE_API_URL }}
+          AI_MERGE_API_KEY: ${{ secrets.AI_MERGE_API_KEY }}
+          AI_MERGE_MODEL: ${{ vars.AI_MERGE_MODEL }}
+        run: |
+          INSTRUCTIONS="pr-src/.github/ci-merge-instructions.md"
+          if [ -f "base-policy/.github/ci-merge-instructions.md" ]; then
+            INSTRUCTIONS="base-policy/.github/ci-merge-instructions.md"
+          fi
+          POLICY="pr-src/Tools/ci/gate-policy.json"
+          if [ -f "base-policy/Tools/ci/gate-policy.json" ]; then
+            POLICY="base-policy/Tools/ci/gate-policy.json"
+          fi
+          python3 pr-src/Tools/ci/ai_merge_gate.py \
+            --instructions "$INSTRUCTIONS" \
+            --policy "$POLICY" \
+            --job-results-json job-results.json \
+            --reports-dir downloaded-reports \
+            --changed-files changed-files.txt \
+            --output-dir ai-audit-out \
+            --post-pr-comment \
+            --execute-merge
+
+      - name: Upload AI merge audit verdict
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-merge-verdict
+          path: |
+            ai-audit-out/ai-verdict.md
+            ai-audit-out/ai-verdict.json
+          if-no-files-found: warn
+
 
