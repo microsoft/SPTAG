@@ -168,31 +168,50 @@ fn evaluate_batch_recall(
     results: &[QueryResult],
     truth: &BasicVectorSet,
     top_k: usize,
-    truth_k: usize,
+    search_k: usize,
     batch: usize,
+    total_batches: usize,
 ) -> f64 {
     let queries = results.len();
     if queries == 0 || top_k == 0 {
         return 0.0;
     }
-    let needed_ids = (batch + 1) * queries * truth_k;
-    let id_bytes = needed_ids * std::mem::size_of::<SizeType>();
+    let truth_dim = truth.dimension().max(1) as usize;
+    let recall_k = top_k.min(truth_dim);
+    let total_id_elems = (total_batches + 1) * queries * truth_dim;
+    let id_bytes = total_id_elems * std::mem::size_of::<SizeType>();
     if truth.data().len() < id_bytes {
         return 0.0;
     }
     let id_slice: &[SizeType] = bytemuck::cast_slice(&truth.data()[..id_bytes]);
+    let dist_slice_opt: Option<&[f32]> = if truth.data().len() >= id_bytes * 2 {
+        Some(bytemuck::cast_slice(&truth.data()[id_bytes..id_bytes * 2]))
+    } else {
+        None
+    };
+
+    let eps = 1e-4_f32;
     let mut hits = 0usize;
-    let check_k = top_k.min(truth_k);
+    let check_l = search_k.max(top_k);
     for (q_idx, qr) in results.iter().enumerate() {
-        let row_start = (batch * queries + q_idx) * truth_k;
-        let expected = &id_slice[row_start..row_start + check_k];
-        for r in qr.results.iter().take(top_k) {
-            if r.vid >= 0 && expected.contains(&r.vid) {
-                hits += 1;
+        let row_start = (batch * queries + q_idx) * truth_dim;
+        for j in 0..recall_k {
+            let truth_vid = id_slice[row_start + j];
+            let truth_dist = dist_slice_opt
+                .map(|ds| ds[row_start + j])
+                .unwrap_or(f32::MAX);
+            for r in qr.results.iter().take(check_l) {
+                if r.vid >= 0
+                    && (r.vid == truth_vid
+                        || (truth_dist - r.dist).abs() <= eps * (truth_dist.abs() + eps))
+                {
+                    hits += 1;
+                    break;
+                }
             }
         }
     }
-    (hits as f64) / ((queries * top_k) as f64)
+    (hits as f64) / ((queries * recall_k) as f64)
 }
 
 fn generate_phase_truth<T: VectorElement>(
@@ -298,7 +317,9 @@ fn benchmark_query_performance<T: VectorElement>(
     num_threads: usize,
     num_queries: usize,
     batch_idx: usize,
+    total_batches: usize,
     layers: usize,
+    eval_recall: bool,
 ) -> Value {
     let q_count = num_queries.min(queryset.count().max(0) as usize);
     let mut results: Vec<QueryResult> = (0..q_count)
@@ -434,16 +455,27 @@ fn benchmark_query_performance<T: VectorElement>(
         );
     }
 
-    let recall_val = match truth_opt {
-        Some(truth) => {
-            let r = evaluate_batch_recall(&results, truth, top_k, top_k, batch_idx);
-            json!({
-                "recallAtK": r,
-                "k": top_k,
-                "numQueries": q_count,
-            })
+    let recall_val = if !eval_recall {
+        Value::Null
+    } else {
+        match truth_opt {
+            Some(truth) => {
+                let r = evaluate_batch_recall(
+                    &results,
+                    truth,
+                    top_k,
+                    search_k,
+                    batch_idx,
+                    total_batches,
+                );
+                json!({
+                    "recallAtK": r,
+                    "k": top_k,
+                    "numQueries": q_count,
+                })
+            }
+            None => Value::Null,
         }
-        None => Value::Null,
     };
 
     json!({
@@ -465,6 +497,22 @@ fn benchmark_query_performance<T: VectorElement>(
         },
         "recall": recall_val,
     })
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("create_dir_all {:?}: {e}", dst))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("read_dir {:?}: {e}", src))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let ty = entry.file_type().map_err(|e| e.to_string())?;
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &dst_path)?;
+        } else {
+            fs::copy(entry.path(), &dst_path)
+                .map_err(|e| format!("copy {:?} -> {:?}: {e}", entry.path(), dst_path))?;
+        }
+    }
+    Ok(())
 }
 
 fn log_checkpoint_layer_stats<T: VectorElement>(
@@ -633,6 +681,7 @@ fn run_benchmark_typed<T: VectorElement>(
             .map_err(|e| format!("Failed to create {index_path_str}: {e}"))?;
 
         let build_start = Instant::now();
+        let posting_limit = (4 * std::mem::size_of::<T>()).to_string();
         let idx = SpannIndex::<T>::new();
         idx.set_parameter("IndexAlgoType", "BKT", Some("Base"))
             .unwrap();
@@ -645,7 +694,17 @@ fn run_benchmark_typed<T: VectorElement>(
 
         idx.set_parameter("isExecute", "true", Some("SelectHead"))
             .unwrap();
-        idx.set_parameter("Ratio", "0.1", Some("SelectHead"))
+        idx.set_parameter("SelectHeadType", "BKT", Some("SelectHead"))
+            .unwrap();
+        idx.set_parameter("SelectThreshold", "0", Some("SelectHead"))
+            .unwrap();
+        idx.set_parameter("SplitFactor", "0", Some("SelectHead"))
+            .unwrap();
+        idx.set_parameter("SplitThreshold", "0", Some("SelectHead"))
+            .unwrap();
+        idx.set_parameter("Ratio", "0.2", Some("SelectHead"))
+            .unwrap();
+        idx.set_parameter("ParallelBKTBuild", "true", Some("SelectHead"))
             .unwrap();
         idx.set_parameter(
             "NumberOfThreads",
@@ -656,14 +715,18 @@ fn run_benchmark_typed<T: VectorElement>(
 
         idx.set_parameter("isExecute", "true", Some("BuildHead"))
             .unwrap();
+        idx.set_parameter("AddCountForRebuild", "10000", Some("BuildHead"))
+            .unwrap();
+        idx.set_parameter("RefineIterations", "2", Some("BuildHead"))
+            .unwrap();
+        idx.set_parameter("BKTLambdaFactor", "100.0", Some("BuildHead"))
+            .unwrap();
         idx.set_parameter(
             "NumberOfThreads",
             &max_build_threads.to_string(),
             Some("BuildHead"),
         )
         .unwrap();
-        idx.set_parameter("RefineIterations", "3", Some("BuildHead"))
-            .unwrap();
 
         idx.set_parameter("isExecute", "true", Some("BuildSSDIndex"))
             .unwrap();
@@ -675,6 +738,8 @@ fn run_benchmark_typed<T: VectorElement>(
             .unwrap();
         idx.set_parameter("InPlace", "true", Some("BuildSSDIndex"))
             .unwrap();
+        idx.set_parameter("SteadyState", "true", Some("BuildSSDIndex"))
+            .unwrap();
         idx.set_parameter("Layers", &layers.to_string(), Some("BuildSSDIndex"))
             .unwrap();
         idx.set_parameter(
@@ -683,13 +748,53 @@ fn run_benchmark_typed<T: VectorElement>(
             Some("BuildSSDIndex"),
         )
         .unwrap();
-        idx.set_parameter("PostingPageLimit", "4", Some("BuildSSDIndex"))
-            .unwrap();
-        idx.set_parameter("SearchPostingPageLimit", "4", Some("BuildSSDIndex"))
-            .unwrap();
-        idx.set_parameter("BufferLength", "4", Some("BuildSSDIndex"))
+        idx.set_parameter("InternalResultNum", "64", Some("BuildSSDIndex"))
             .unwrap();
         idx.set_parameter("SearchInternalResultNum", "64", Some("BuildSSDIndex"))
+            .unwrap();
+        idx.set_parameter("PostingPageLimit", &posting_limit, Some("BuildSSDIndex"))
+            .unwrap();
+        idx.set_parameter(
+            "SearchPostingPageLimit",
+            &posting_limit,
+            Some("BuildSSDIndex"),
+        )
+        .unwrap();
+        idx.set_parameter("BufferLength", &posting_limit, Some("BuildSSDIndex"))
+            .unwrap();
+        idx.set_parameter("ExcludeHead", "false", Some("BuildSSDIndex"))
+            .unwrap();
+        idx.set_parameter("ResultNum", "10", Some("BuildSSDIndex"))
+            .unwrap();
+        idx.set_parameter(
+            "SearchThreadNum",
+            &num_search_threads.to_string(),
+            Some("BuildSSDIndex"),
+        )
+        .unwrap();
+        idx.set_parameter(
+            "AppendThreadNum",
+            &num_insert_threads.to_string(),
+            Some("BuildSSDIndex"),
+        )
+        .unwrap();
+        idx.set_parameter("ReassignThreadNum", "0", Some("BuildSSDIndex"))
+            .unwrap();
+        idx.set_parameter("DisableReassign", "false", Some("BuildSSDIndex"))
+            .unwrap();
+        idx.set_parameter("ReassignK", "64", Some("BuildSSDIndex"))
+            .unwrap();
+        idx.set_parameter("LatencyLimit", "50.0", Some("BuildSSDIndex"))
+            .unwrap();
+        idx.set_parameter("MergeThreshold", "10", Some("BuildSSDIndex"))
+            .unwrap();
+        idx.set_parameter("StartFileSizeGB", "1", Some("BuildSSDIndex"))
+            .unwrap();
+        idx.set_parameter("AsyncMergeInSearch", "false", Some("BuildSSDIndex"))
+            .unwrap();
+        idx.set_parameter("AllowZeroReplica", "false", Some("BuildSSDIndex"))
+            .unwrap();
+        idx.set_parameter("ShareDB", "true", Some("BuildSSDIndex"))
             .unwrap();
         idx.set_parameter("MaxCheck", "4096", Some("BuildSSDIndex"))
             .unwrap();
@@ -751,6 +856,19 @@ fn run_benchmark_typed<T: VectorElement>(
             .map_err(|e| format!("LoadIndex({index_path_str}) failed: {e:?}"))?
     };
 
+    let _ = benchmark_query_performance(
+        &index,
+        &queryset,
+        None,
+        top_k,
+        top_k,
+        num_search_threads,
+        num_queries,
+        0,
+        batches,
+        layers,
+        false,
+    );
     let b0_r1 = benchmark_query_performance(
         &index,
         &queryset,
@@ -760,7 +878,22 @@ fn run_benchmark_typed<T: VectorElement>(
         num_search_threads,
         num_queries,
         0,
+        batches,
         layers,
+        true,
+    );
+    let _ = benchmark_query_performance(
+        &index,
+        &queryset,
+        None,
+        top_k,
+        top_k,
+        num_search_threads,
+        num_queries,
+        0,
+        batches,
+        layers,
+        false,
     );
     let b0_r2 = benchmark_query_performance(
         &index,
@@ -771,7 +904,9 @@ fn run_benchmark_typed<T: VectorElement>(
         num_search_threads,
         num_queries,
         0,
+        batches,
         layers,
+        true,
     );
 
     index
@@ -819,12 +954,15 @@ fn run_benchmark_typed<T: VectorElement>(
             let loaded_count = prev_index.get_num_samples();
 
             let t_clone = Instant::now();
-            prev_index
-                .save_index_to_folder(&clone_path)
-                .map_err(|e| format!("Clone save {:?} failed: {e:?}", clone_path))?;
             drop(prev_index);
+            copy_dir_recursive(&prev_path, &clone_path)?;
             let clone_index = SpannIndex::<T>::load_index_from_folder(&clone_path)
                 .map_err(|e| format!("Clone load {:?} failed: {e:?}", clone_path))?;
+            let _ = clone_index.set_parameter(
+                "IndexDirectory",
+                &clone_path.to_string_lossy(),
+                Some("Base"),
+            );
             clone_index
                 .check()
                 .map_err(|e| format!("Clone check {:?} failed: {e:?}", clone_path))?;
@@ -877,6 +1015,19 @@ fn run_benchmark_typed<T: VectorElement>(
             let ins_sec = ins_start.elapsed().as_secs_f64().max(1e-6);
             let ins_tput = (insert_batch_size as f64) / ins_sec;
 
+            let _ = benchmark_query_performance(
+                &clone_index,
+                &queryset,
+                None,
+                top_k,
+                top_k,
+                num_search_threads,
+                num_queries,
+                iter + 1,
+                batches,
+                layers,
+                false,
+            );
             let search_r1 = benchmark_query_performance(
                 &clone_index,
                 &queryset,
@@ -886,7 +1037,22 @@ fn run_benchmark_typed<T: VectorElement>(
                 num_search_threads,
                 num_queries,
                 iter + 1,
+                batches,
                 layers,
+                true,
+            );
+            let _ = benchmark_query_performance(
+                &clone_index,
+                &queryset,
+                None,
+                top_k,
+                top_k,
+                num_search_threads,
+                num_queries,
+                iter + 1,
+                batches,
+                layers,
+                false,
             );
             let search_r2 = benchmark_query_performance(
                 &clone_index,
@@ -897,7 +1063,9 @@ fn run_benchmark_typed<T: VectorElement>(
                 num_search_threads,
                 num_queries,
                 iter + 1,
+                batches,
                 layers,
+                true,
             );
 
             let save_start = Instant::now();

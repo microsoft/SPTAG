@@ -546,10 +546,20 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
                 let est_bytes = (opts.vector_size.max(64) as usize)
                     .saturating_mul(opts.replica_count.max(1) as usize)
                     .saturating_mul(vec_info_size);
-                let est_blocks = ((est_bytes / PAGE_SIZE) as i64).clamp(256, 16_384);
+                let raw_est_blocks = ((est_bytes / PAGE_SIZE) as i64).max(256);
                 let cfg_start_blocks = (opts.start_file_size.max(1) as i64) * blocks_per_gb;
-                let start_blocks = est_blocks.min(cfg_start_blocks).min(max_blocks).max(64);
-                let growth_blocks = (est_blocks.max(1024)).min(max_blocks);
+                let cfg_growth_blocks = (opts.growth_file_size.max(1) as i64) * blocks_per_gb;
+                let (start_blocks, growth_blocks) = if opts.vector_size >= 100_000 {
+                    (
+                        raw_est_blocks.max(cfg_start_blocks).min(max_blocks),
+                        cfg_growth_blocks.max(65_536).min(max_blocks),
+                    )
+                } else {
+                    (
+                        raw_est_blocks.min(cfg_start_blocks).min(max_blocks).max(64),
+                        raw_est_blocks.clamp(1024, 65_536).min(max_blocks),
+                    )
+                };
 
                 let mut fio_opts = FileIOOptions::new(&opts.index_directory)
                     .with_mapping_file(&opts.ssd_mapping_file)
