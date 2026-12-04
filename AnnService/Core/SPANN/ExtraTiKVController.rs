@@ -28,7 +28,7 @@ const MAX_DEADLINE_CAP: Duration = Duration::from_secs(60);
 const DEFAULT_SCAN_PAGE_LIMIT: u32 = 1024;
 const DEFAULT_MAX_RETRIES: usize = 10;
 const DEFAULT_MAX_CAS_CONFLICTS: usize = 64;
-const DEFAULT_CHANNELS_PER_STORE: usize = 4;
+const DEFAULT_CHANNELS_PER_STORE: usize = 16;
 
 /// Configuration for [`TikvIo`].
 #[derive(Debug, Clone)]

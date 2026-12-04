@@ -362,7 +362,7 @@ impl Default for Options {
             use_direct_io: false,
             buffer_length: 3,
             enable_wal: false,
-            disable_checkpoint: false,
+            disable_checkpoint: true,
 
             use_multi_chunk_posting: false,
             posting_count_cache_capacity: 100_000,
@@ -428,7 +428,7 @@ impl Default for Options {
 
             disable_reassign: false,
             search_during_update: false,
-            reassign_k: 0,
+            reassign_k: 64,
             recovery: false,
             max_file_size: 300,
             start_file_size: 10,
@@ -1436,6 +1436,8 @@ impl Options {
         writeln!(out, "ChecksumFile={}", self.checksum_file).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "BufferLength={}", self.buffer_length).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "EnableWAL={}", self.enable_wal).map_err(|_| ErrorCode::DiskIOFail)?;
+        writeln!(out, "DisableCheckpoint={}", self.disable_checkpoint)
+            .map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "UseMultiChunkPosting={}", self.use_multi_chunk_posting).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "PostingCountCacheCapacity={}", self.posting_count_cache_capacity).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "DistributedVersionMap={}", self.distributed_version_map).map_err(|_| ErrorCode::DiskIOFail)?;

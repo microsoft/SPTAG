@@ -1198,7 +1198,7 @@ fn test_static_searcher_pq_and_rabitq_quantized_adc_sdc() {
             .expect("train RaBitQ"),
         );
         let quantizer: Arc<dyn IQuantizer> = rabitq;
-        assert_eq!(quantizer.num_subvectors(), 88); // 64*8/8 (64B) + 5*4 (20B) + 4B centroid_id = 88 bytes
+        assert_eq!(quantizer.num_subvectors(), 92); // 64*8/8 (64B) + 6*4 (24B) + 4B centroid_id = 92 bytes
 
         let reader = MemoryVectorReader::new(
             ReaderOptions::new(VectorValueType::Float, dim as DimensionType, VectorFileType::DEFAULT),

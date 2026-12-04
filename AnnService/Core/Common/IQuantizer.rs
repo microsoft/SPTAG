@@ -100,53 +100,57 @@ pub fn load_quantizer_from_bytes(bytes: &[u8]) -> SptagResult<Option<Arc<dyn IQu
     let r_type = decode_value_type(bytes[1])?;
     let body = &bytes[2..];
 
-    match q_type {
-        QuantizerType::None => Ok(None),
-        QuantizerType::Undefined => Err(ErrorCode::FailedParseValue),
+    let loaded: Arc<dyn IQuantizer> = match q_type {
+        QuantizerType::None => return Ok(None),
+        QuantizerType::Undefined => return Err(ErrorCode::FailedParseValue),
         QuantizerType::PQQuantizer => match r_type {
             VectorValueType::Int8 => {
                 let (q, _) = PQQuantizer::<i8>::load_body_from_bytes(body)?;
-                Ok(Some(Arc::new(q)))
+                Arc::new(q)
             }
             VectorValueType::UInt8 => {
                 let (q, _) = PQQuantizer::<u8>::load_body_from_bytes(body)?;
-                Ok(Some(Arc::new(q)))
+                Arc::new(q)
             }
             VectorValueType::Int16 => {
                 let (q, _) = PQQuantizer::<i16>::load_body_from_bytes(body)?;
-                Ok(Some(Arc::new(q)))
+                Arc::new(q)
             }
             VectorValueType::Float => {
                 let (q, _) = PQQuantizer::<f32>::load_body_from_bytes(body)?;
-                Ok(Some(Arc::new(q)))
+                Arc::new(q)
             }
-            VectorValueType::Undefined => Err(ErrorCode::FailedParseValue),
+            VectorValueType::Undefined => return Err(ErrorCode::FailedParseValue),
         },
         QuantizerType::OPQQuantizer => match r_type {
             VectorValueType::Int8 => {
                 let (q, _) = OPQQuantizer::<i8>::load_body_from_bytes(body)?;
-                Ok(Some(Arc::new(q)))
+                Arc::new(q)
             }
             VectorValueType::UInt8 => {
                 let (q, _) = OPQQuantizer::<u8>::load_body_from_bytes(body)?;
-                Ok(Some(Arc::new(q)))
+                Arc::new(q)
             }
             VectorValueType::Int16 => {
                 let (q, _) = OPQQuantizer::<i16>::load_body_from_bytes(body)?;
-                Ok(Some(Arc::new(q)))
+                Arc::new(q)
             }
             VectorValueType::Float => {
                 let (q, _) = OPQQuantizer::<f32>::load_body_from_bytes(body)?;
-                Ok(Some(Arc::new(q)))
+                Arc::new(q)
             }
-            VectorValueType::Undefined => Err(ErrorCode::FailedParseValue),
+            VectorValueType::Undefined => return Err(ErrorCode::FailedParseValue),
         },
         QuantizerType::RaBitQQuantizer => {
             if r_type != VectorValueType::Float {
                 return Err(ErrorCode::FailedParseValue);
             }
             let (q, _) = RaBitQQuantizer::load_body_from_bytes(body)?;
-            Ok(Some(Arc::new(q)))
+            Arc::new(q)
         }
+    };
+    if (bytes.len() as u64) < loaded.buffer_size() {
+        return Err(ErrorCode::FailedParseValue);
     }
+    Ok(Some(loaded))
 }

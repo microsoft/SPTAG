@@ -2075,6 +2075,9 @@ impl<T: VectorElement> VectorIndex for BktIndex<T> {
         let base = self.inner.base_value() as f32;
         let base_sq = base * base;
         let xy = base_sq - self.compute_distance(p_x, p_y);
+        if method == DistCalcMethod::InnerProduct {
+            return 1.0 - xy;
+        }
         let xx = base_sq - self.compute_distance(p_x, p_x);
         let yy = base_sq - self.compute_distance(p_y, p_y);
         let denom = xx.max(0.0).sqrt() * yy.max(0.0).sqrt();

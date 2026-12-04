@@ -1,8 +1,8 @@
 use crate::Core::Common::pq_quantizer::{slice_as_elements, write_elements_to_bytes, PQQuantizer};
 use byteorder::WriteBytesExt;
 use crate::Core::{
-    DimensionType, ErrorCode, IQuantizer, QuantizerType, SptagResult, VectorElement,
-    VectorValueType,
+    DimensionType, DistCalcMethod, ErrorCode, IQuantizer, QuantizerType, SptagResult,
+    VectorElement, VectorValueType,
 };
 use std::io::{Read, Write};
 use std::marker::PhantomData;
@@ -58,12 +58,33 @@ impl<T: VectorElement> OPQQuantizer<T> {
         codebooks: Vec<f32>,
         opq_matrix: Vec<f32>,
     ) -> SptagResult<Self> {
-        let pq = PQQuantizer::<f32>::new(
+        Self::new_with_dist(
             num_subvectors,
             ks_per_subvector,
             dim_per_subvector,
             enable_adc,
             codebooks,
+            opq_matrix,
+            DistCalcMethod::L2,
+        )
+    }
+
+    pub fn new_with_dist(
+        num_subvectors: DimensionType,
+        ks_per_subvector: usize,
+        dim_per_subvector: DimensionType,
+        enable_adc: bool,
+        codebooks: Vec<f32>,
+        opq_matrix: Vec<f32>,
+        dist_calc_method: DistCalcMethod,
+    ) -> SptagResult<Self> {
+        let pq = PQQuantizer::<f32>::new_with_dist(
+            num_subvectors,
+            ks_per_subvector,
+            dim_per_subvector,
+            enable_adc,
+            codebooks,
+            dist_calc_method,
         )?;
         let matrix_dim = pq.reconstruct_dim() as usize;
         let expected_mat_len = matrix_dim
@@ -176,14 +197,14 @@ impl<T: VectorElement> IQuantizer for OPQQuantizer<T> {
         self.pq.l2_distance(p_query_or_code, p_stored_code)
     }
 
-    fn cosine_distance_sdc(&self, _p_x: &[u8], _p_y: &[u8]) -> f32 {
-        tracing::error!("OPQQuantizer does not support CosineDistanceSDC");
-        0.0
+    #[inline]
+    fn cosine_distance_sdc(&self, p_x: &[u8], p_y: &[u8]) -> f32 {
+        self.pq.cosine_distance_sdc(p_x, p_y)
     }
 
-    fn cosine_distance(&self, _p_query_or_code: &[u8], _p_stored_code: &[u8]) -> f32 {
-        tracing::error!("OPQQuantizer does not support CosineDistance");
-        0.0
+    #[inline]
+    fn cosine_distance(&self, p_query_or_code: &[u8], p_stored_code: &[u8]) -> f32 {
+        self.pq.cosine_distance(p_query_or_code, p_stored_code)
     }
 
     fn quantize_vector(&self, raw_vec: &[u8], vec_out: &mut [u8], adc: bool) {

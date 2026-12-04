@@ -123,7 +123,7 @@ impl<T: VectorElement> SharedIndexState<T> {
     #[inline]
     pub fn base_square(&self) -> i32 {
         let method = self.options.read().dist_calc_method;
-        if method == DistCalcMethod::Cosine {
+        if method != DistCalcMethod::L2 {
             let b = self
                 .quantizer
                 .read()
@@ -143,6 +143,9 @@ impl<T: VectorElement> SharedIndexState<T> {
         }
         let base_sq = self.base_square() as f32;
         let xy = base_sq - self.compute_distance(p_x, p_y);
+        if method == DistCalcMethod::InnerProduct {
+            return 1.0 - xy;
+        }
         let xx = (base_sq - self.compute_distance(p_x, p_x)).max(1e-12);
         let yy = (base_sq - self.compute_distance(p_y, p_y)).max(1e-12);
         1.0 - xy / (xx.sqrt() * yy.sqrt())

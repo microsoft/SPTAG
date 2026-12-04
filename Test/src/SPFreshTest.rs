@@ -1799,6 +1799,7 @@ fn test_quantized_pq_adc_dynamic_spann_build_split_save_and_reload() {
             max_iters: 15,
             training_samples: 0,
             seed: 42,
+            ..Default::default()
         },
     )
     .expect("PQ training failed");
@@ -1851,5 +1852,105 @@ fn test_quantized_pq_adc_dynamic_spann_build_split_save_and_reload() {
     let mut qr2 = QueryResult::new(bytemuck::cast_slice(&queries[..dim]), 10, false);
     reloaded.search_index(&mut qr2, false).unwrap();
     assert_eq!(qr.results[0].vid, qr2.results[0].vid);
+}
+
+#[test]
+fn test_search_preserves_max_heap_after_version_filtering() {
+    use sptag::Core::Graph::{query_add_point, query_sort_result};
+    use sptag::Core::SPANN::{ExtraDynamicSearcher, ExtraWorkSpace, IExtraSearcher, SpannParentOps};
+    use std::time::Duration;
+
+    for is_tikv in [false, true] {
+        for deleted_id in [-1i32, 0, 31, 63, 64] {
+            let mut opts = Options::default();
+            opts.dim = 1;
+            opts.value_type = VectorValueType::UInt8;
+            opts.dist_calc_method = DistCalcMethod::L2;
+            opts.storage = if is_tikv {
+                Storage::TIKVIO
+            } else {
+                Storage::FILEIO
+            };
+            opts.share_db = false;
+            opts.async_merge_in_search = false;
+            opts.distributed_version_map = false;
+            opts.index_directory = ":memory:".to_string();
+
+            let parent = SpannIndex::<u8>::from_options(opts.clone());
+            let parent_ops: Arc<dyn SpannParentOps> = parent.shared_state().clone();
+            let db: Arc<dyn KeyValueIO> = Arc::new(MemoryKV::new());
+            let searcher = ExtraDynamicSearcher::<u8>::new(
+                &mut opts,
+                0,
+                parent_ops,
+                Some(db.clone()),
+            )
+            .unwrap();
+
+            for id in 0..128i32 {
+                searcher.reset_index(id).unwrap();
+            }
+
+            let rec_size = std::mem::size_of::<SizeType>() + 1 + 1;
+            let mut posting = vec![0u8; 64 * rec_size];
+            for id in 0..64i32 {
+                let off = (id as usize) * rec_size;
+                posting[off..off + 4].copy_from_slice(&id.to_le_bytes());
+                posting[off + 4] = VERSION_UNINIT;
+                posting[off + 5] = (id + 1) as u8;
+                if id == deleted_id || deleted_id == 64 {
+                    searcher.delete_index(id).unwrap();
+                }
+            }
+            db.put(100, &posting, Duration::from_secs(5)).unwrap();
+
+            let mut ws = ExtraWorkSpace::default();
+            ws.initialize(64, 2, 2, 4096, false, false);
+            ws.posting_ids = vec![100];
+
+            let target = [0u8];
+            let mut query = QueryResult::new(&target, 64, false);
+            let mut stats = SearchStats::default();
+            searcher
+                .search_index(&mut ws, &mut query, Some(&mut stats), None, None, true)
+                .unwrap();
+
+            // Verify max-heap invariant: root (`results[0]`) is >= every child in `(dist, vid)` order
+            for idx in 1..64usize {
+                let parent_idx = (idx - 1) / 2;
+                let p = &query.results[parent_idx];
+                let c = &query.results[idx];
+                assert!(
+                    p.dist > c.dist || (p.dist == c.dist && p.vid >= c.vid),
+                    "max-heap violated at parent={parent_idx} ({:?}) vs child={idx} ({:?}), is_tikv={is_tikv}, deleted_id={deleted_id}",
+                    (p.vid, p.dist),
+                    (c.vid, c.dist)
+                );
+            }
+
+            // Subsequent `query_add_point` + `query_sort_result` must keep exact top-64 order
+            assert!(query_add_point(&mut query, 1000, 0.25));
+            query_sort_result(&mut query);
+
+            let mut expected = vec![1000i32];
+            for id in 0..64i32 {
+                if expected.len() >= 64 {
+                    break;
+                }
+                if id != deleted_id && deleted_id != 64 {
+                    expected.push(id);
+                }
+            }
+            for (i, &exp_vid) in expected.iter().enumerate() {
+                assert_eq!(
+                    query.results[i].vid, exp_vid,
+                    "mismatch at i={i}, is_tikv={is_tikv}, deleted_id={deleted_id}"
+                );
+            }
+            for i in expected.len()..64 {
+                assert_eq!(query.results[i].vid, -1);
+            }
+        }
+    }
 }
 

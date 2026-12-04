@@ -6,13 +6,14 @@ use rand::Rng;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
-use crate::Core::{DimensionType, ErrorCode, SptagResult, VectorElement};
+use crate::Core::{DimensionType, DistCalcMethod, ErrorCode, SptagResult, VectorElement};
 
 #[derive(Debug, Clone)]
 pub struct PQTrainOptions {
     pub max_iters: usize,
     pub training_samples: usize,
     pub seed: u64,
+    pub dist_calc_method: DistCalcMethod,
 }
 
 impl Default for PQTrainOptions {
@@ -21,6 +22,7 @@ impl Default for PQTrainOptions {
             max_iters: 25,
             training_samples: 0, // 0 = use all provided vectors
             seed: 42,
+            dist_calc_method: DistCalcMethod::L2,
         }
     }
 }
@@ -31,6 +33,7 @@ pub struct OPQTrainOptions {
     pub kmeans_iters: usize,
     pub training_samples: usize,
     pub seed: u64,
+    pub dist_calc_method: DistCalcMethod,
 }
 
 impl Default for OPQTrainOptions {
@@ -40,6 +43,7 @@ impl Default for OPQTrainOptions {
             kmeans_iters: 15,
             training_samples: 0, // 0 = use all provided vectors
             seed: 42,
+            dist_calc_method: DistCalcMethod::L2,
         }
     }
 }
@@ -483,12 +487,13 @@ pub fn train_pq_with_options<T: VectorElement>(
         codebooks.extend_from_slice(&cb);
     }
 
-    PQQuantizer::<T>::new(
+    PQQuantizer::<T>::new_with_dist(
         num_subvectors,
         ks_per_subvector,
         d_sub as DimensionType,
         enable_adc,
         codebooks,
+        options.dist_calc_method,
     )
 }
 
@@ -634,13 +639,14 @@ pub fn train_opq_with_options<T: VectorElement>(
         codebooks.extend_from_slice(&cb);
     }
 
-    OPQQuantizer::<T>::new(
+    OPQQuantizer::<T>::new_with_dist(
         num_subvectors,
         ks_per_subvector,
         d_sub as DimensionType,
         enable_adc,
         codebooks,
         r_f32,
+        options.dist_calc_method,
     )
 }
 

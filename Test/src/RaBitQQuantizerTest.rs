@@ -311,6 +311,7 @@ fn test_pq_256_centroids_recall_and_distance_correlation() {
         max_iters: 20,
         training_samples: 0,
         seed: 77,
+        ..Default::default()
     };
     let pq = train_pq_with_options(
         &base,
@@ -413,6 +414,7 @@ fn check_opq_type_roundtrip<T: VectorElement + std::fmt::Debug>(
         kmeans_iters: 10,
         training_samples: 0,
         seed: 99,
+        ..Default::default()
     };
     let opq =
         train_opq_with_options(sample_values, num_vecs, dim, num_sub, ks, false, &opts).unwrap();

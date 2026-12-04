@@ -7,9 +7,9 @@
 use crate::Helper::arguments_parser::{parse_bool_token, preprocess_sptag_args};
 use clap::Parser;
 use crate::Core::{
-    create_vector_reader, BasicVectorSet, DimensionType, ErrorCode, IQuantizer, QuantizerType,
-    ReaderOptions, SizeType, SptagResult, VectorElement, VectorFileType, VectorSetReader,
-    VectorValueType,
+    create_vector_reader, BasicVectorSet, DimensionType, DistCalcMethod, ErrorCode, IQuantizer,
+    QuantizerType, ReaderOptions, SizeType, SptagResult, VectorElement, VectorFileType,
+    VectorSetReader, VectorValueType,
 };
 use crate::Quantizer::{
     load_quantizer_from_file, train_opq_with_options, train_pq_with_options, train_rabitq,
@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const LEGACY_QUANTIZER_FLAGS: &[(&str, &str)] = &[
+    ("-dd", "--dist"),
     ("-dl", "--delimiter"),
     ("-norm", "--normalized"),
     ("-om", "--outputmeta"),
@@ -91,6 +92,9 @@ struct QuantizerCliArgs {
 
     #[arg(short = 'o', long = "output")]
     output_file: String,
+
+    #[arg(long = "dist", default_value = "L2")]
+    dist_calc_method: String,
 
     #[arg(long = "outputmeta", default_value = "")]
     output_metadata_file: String,
@@ -174,6 +178,7 @@ pub struct QuantizerOptions {
     pub normalized: bool,
     pub input_files: String,
     pub output_file: String,
+    pub dist_calc_method: DistCalcMethod,
     pub output_full_vec_file: String,
     pub output_reconstruct_vec_file: String,
     pub output_metadata_file: String,
@@ -203,6 +208,7 @@ impl Default for QuantizerOptions {
             normalized: false,
             input_files: String::new(),
             output_file: String::new(),
+            dist_calc_method: DistCalcMethod::L2,
             output_full_vec_file: String::new(),
             output_reconstruct_vec_file: String::new(),
             output_metadata_file: String::new(),
@@ -240,6 +246,8 @@ impl QuantizerOptions {
             .map_err(|_| ErrorCode::FailedParseValue)?;
         let quantizer_type = QuantizerType::from_str(&parsed.quantizer_type)
             .map_err(|_| ErrorCode::FailedParseValue)?;
+        let dist_calc_method = DistCalcMethod::from_str(&parsed.dist_calc_method)
+            .map_err(|_| ErrorCode::FailedParseValue)?;
 
         Ok(Self {
             input_value_type,
@@ -250,6 +258,7 @@ impl QuantizerOptions {
             normalized: parsed.normalized,
             input_files: parsed.input_files,
             output_file: parsed.output_file,
+            dist_calc_method,
             output_full_vec_file: parsed.output_full_vec_file,
             output_reconstruct_vec_file: parsed.output_reconstruct_vec_file,
             output_metadata_file: parsed.output_metadata_file,
@@ -594,6 +603,7 @@ pub fn run(options: &QuantizerOptions) -> SptagResult<QuantizerRunReport> {
                     max_iters: options.max_iters,
                     training_samples: options.training_samples.max(0) as usize,
                     seed: options.seed,
+                    dist_calc_method: options.dist_calc_method,
                 };
                 let q = match train_set.value_type() {
                     VectorValueType::Int8 => {
@@ -666,6 +676,7 @@ pub fn run(options: &QuantizerOptions) -> SptagResult<QuantizerRunReport> {
                     kmeans_iters: options.max_iters,
                     training_samples: options.training_samples.max(0) as usize,
                     seed: options.seed,
+                    dist_calc_method: options.dist_calc_method,
                 };
                 let q = match train_set.value_type() {
                     VectorValueType::Int8 => train_opq_for_set::<i8>(

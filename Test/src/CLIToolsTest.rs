@@ -229,7 +229,7 @@ fn test_quantizer_pq_opq_and_rabitq_end_to_end() {
 
     let loaded_rbq = load_quantizer_from_file(&rabitq_model_path).unwrap().unwrap();
     assert_eq!(loaded_rbq.quantizer_type(), QuantizerType::RaBitQQuantizer);
-    let expected_code_dim = (64 * 4 / 8) + 20; // 52 bytes
+    let expected_code_dim = (64 * 4 / 8) + 24; // 56 bytes (6 float factors in v5 IP-capable model)
     assert_eq!(loaded_rbq.num_subvectors(), expected_code_dim);
 
     let rbq_codes = BasicVectorSet::load(&rabitq_codes_path, VectorValueType::UInt8).unwrap();
@@ -1487,6 +1487,7 @@ fn test_spfresh_helpers_and_all_update_modes_end_to_end() {
     {
         let mut opts = mock_ip.get_options();
         opts.update = true;
+        opts.disable_checkpoint = false;
         opts.in_place = true;
         opts.out_of_place = false;
         opts.steady_state = false;
@@ -1597,6 +1598,7 @@ fn test_spfresh_helpers_and_all_update_modes_end_to_end() {
     {
         let mut opts = mock_ss.get_options();
         opts.update = true;
+        opts.disable_checkpoint = false;
         opts.steady_state = true;
         opts.days = 2;
         opts.load_all_vectors = false;

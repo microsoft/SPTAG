@@ -1,43 +1,38 @@
-# SPTAG: A library for fast approximate nearest neighbor search
+# SPTAG: Scalable Vector Search with Dynamic Indexing (Rust Edition)
 
-[![MIT licensed](https://img.shields.io/badge/license-MIT-yellow.svg)](https://github.com/Microsoft/SPTAG/blob/master/LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 
-## **SPTAG**
+SPTAG (Space Partition Tree And Graph) is a vector search engine combining
+partition trees and neighborhood graphs for approximate nearest-neighbor search,
+with in-memory and disk-backed indexes, incremental index maintenance (`SPFresh`),
+vector compression (`PQ`, `OPQ`, `RaBitQ`), TiKV distributed posting storage,
+and distributed serving. Originally released by Microsoft Research and Microsoft Bing,
+this branch (`users/zhangt/main-rust`) provides the **1:1 Rust implementation**
+(`AnnService/` + `Test/src/`), maintaining full binary on-disk and wire-protocol
+compatibility with C++ SPTAG (`users/qiazh/pre-merge-tikv-bugfix`).
 
-SPTAG (Space Partition Tree And Graph) is a library for large scale vector approximate nearest neighbor search scenarios released by [Microsoft Research (MSR)](https://www.msra.cn/) and [Microsoft Bing](http://bing.com).
-
-This branch provides the **Rust implementation** of SPTAG (`AnnService/` + `Test/src/`), preserving **1:1 directory/filename structure, on-disk index formats, and network/TiKV wire protocols** with the C++ codebase.
+**Start with:** [choose a capability](#choose-a-capability) |
+[CLI quick start](docs/CLIQuickStart.md) |
+[build & verify](#build--verify) |
+[reproduce FILEIO/TiKV benchmarks](evaluation/2026-10-28-sift1m/Reproduce.md) |
+[documentation index](docs/README.md).
 
 <p align="center">
-<img src="docs/img/sptag.png" alt="architecture" width="500"/>
+  <img src="docs/img/sptag.png" alt="SPTAG tree and graph search architecture" width="500"/>
 </p>
 
-## **What's NEW**
-* Native Rust implementation of Core (`BKT`, `KDT`, `SPANN`), `SPFresh` (`FILEIO` + WAL & distributed `TIKVIO`), Global `PQ`/`OPQ`/`RaBitQ` (L2 & InnerProduct), and Distributed `Server`/`Aggregator`/`Client`
-* Result Iterator with Relaxed Monotonicity Signal Support
-* Research Paper [SPFresh: Incremental In-Place Update for Billion-Scale Vector Search](https://dl.acm.org/doi/10.1145/3600006.3613166) - _published in SOSP 2023_
-* Research Paper [VBASE: Unifying Online Vector Similarity Search and Relational Queries via Relaxed Monotonicity](https://www.usenix.org/system/files/osdi23-zhang-qianxi_1.pdf) - _published in OSDI 2023_
+## Choose a capability
 
-## **Introduction**
+| Your workload | Engine capability | Start here |
+| --- | --- | --- |
+| Search vectors in memory | `BKT` / `KDT` (`BktIndex<T>`, `KdtIndex<T>`) | [CLI quick start](docs/CLIQuickStart.md), [Parameters](docs/Parameters.md) |
+| Search disk-backed postings | `SPANN` (`STATIC` / `FILEIO`) | [SPANN configuration](docs/GettingStart.md#spann-index-build) |
+| Maintain a changing corpus | `SPFresh` incremental insert/delete, split/merge/reassign & WAL | [Dynamic indexing](docs/Architecture.md#dynamic-index-maintenance) |
+| Reduce vector storage cost | `PQ` / `OPQ` and Global `RaBitQ` (L2 & InnerProduct, auto-tuner) | [Quantization and tuning](docs/RaBitQ_Global_Quantizer.md) |
+| Put dynamic postings in a storage cluster | `TiKV` RawKV backend (`TIKVIO` + lazy `0xff` `TiKVVersionMap`) | [TiKV integration](docs/TiKV-Integration.md) |
+| Scale serving & construction across machines | `server`, `aggregator`, `client`, `balanceddatapartition`; SPIRE lineage | [Construction architecture](docs/Architecture.md#construction-and-multi-layer-indexes) |
 
-This library represents samples as vectors compared by L2, Cosine, or InnerProduct distances, returning the nearest neighbors with the smallest distance for each query vector.
-
-SPTAG provides in-memory tree-graph indexes (`BKT` — balanced k-means tree + relative neighborhood graph, and `KDT` — kd-tree + relative neighborhood graph) as well as disk- and KV-backed billion-scale cluster indexes (`SPANN` / `SPFresh`). `KDT` excels at fast index construction, `BKT` excels at high-dimensional search accuracy, and `SPANN` / `SPFresh` scale to billion-vector datasets on NVMe SSDs (`STATIC` / `FILEIO`) and distributed TiKV clusters (`TIKVIO`).
-
-## **How it works**
-
-SPTAG is inspired by the NGS approach [[WangL12](#References)]. It contains two basic modules: index builder and searcher.
-The RNG is built on the k-nearest neighborhood graph [[WangWZTGL12](#References), [WangWJLZZH14](#References)]
-for boosting connectivity. Balanced k-means trees replace kd-trees to avoid inaccurate distance bound estimation in very high-dimensional spaces.
-Search begins in the space partition trees to find seed nodes for the RNG, then iteratively explores the trees and neighborhood graph. In `SPANN` / `SPFresh`, an upper in-memory `BKT`/`KDT` routes queries and incremental updates to compressed/paged posting lists on SSD or TiKV with online split, merge, and reassignment.
-
-## **Highlights**
-* **Fresh update (`SPFresh`)**: Online concurrent vector insertion, deletion, split/merge reassignment, WAL crash recovery (`FILEIO`), and optimistic CAS updates (`TIKVIO`)
-* **Quantization**: `PQ`, `OPQ`, and Global `RaBitQ` (1–8 bit compact codes, AVX-512 / AVX2 asymmetric distance estimation for L2 & InnerProduct, optional local residual centroids)
-* **Distributed serving**: Multi-shard `server`, `aggregator`, and `client` binaries, plus distributed `TiKV` RawKV storage and lazy `0xff` distributed version map
-* **Cross-language binary compatibility**: Indexes, quantizer models, metadata files, TCP packets, and TiKV keys/postings are 100% interchangeable between C++ and Rust builds
-
-## **Directory Layout (1:1 Aligned with C++ SPTAG)**
+## Directory layout (1:1 aligned with C++ `AnnService` & `Test`)
 
 | Path | Responsibility |
 | --- | --- |
@@ -46,163 +41,60 @@ Search begins in the space partition trees to find seed nodes for the RNG, then 
 | `AnnService/Core/BKT/` & `KDT/` | `BKT/Index.rs` (`BktIndex<T>`), `KDT/Index.rs` (`KdtIndex<T>`) |
 | `AnnService/Core/SPANN/` | `Index.rs` (`SpannIndex<T>`), `Options.rs`, `IExtraSearcher.rs`, `ExtraStaticSearcher.rs`, `ExtraDynamicSearcher.rs`, `ExtraFileController.rs` (`FileIO`), `ExtraTiKVController.rs` (`TikvIo`), `PostingCountCache.rs`, `Compressor.rs`, `PersistentBuffer.rs`, `SPANNResultIterator.rs`, `SharedIndexState.rs`, `IdMetaAllocator.rs`, `Stats.rs` |
 | `AnnService/Helper/` | `ArgumentsParser.rs`, `Base64Encode.rs`, `KeyValueIO.rs`, `SimpleIniReader.rs`, `VectorSetReaders.rs` |
-| `AnnService/SSDServing/` & `SPFresh/` & `Quantizer/` | `ssdserving`, `spfresh`, and `quantizer` standalone workflows |
-| `AnnService/IndexBuilder/` & `IndexSearcher/` & `BalancedDataPartition/` | `indexbuilder`, `indexsearcher`, and `balanceddatapartition` CLI tools |
+| `AnnService/SSDServing/`, `SPFresh/`, `Quantizer/` | `ssdserving`, `spfresh`, and `quantizer` standalone executables |
+| `AnnService/IndexBuilder/`, `IndexSearcher/`, `BalancedDataPartition/` | `indexbuilder`, `indexsearcher`, and `balanceddatapartition` CLI tools |
 | `AnnService/Socket/`, `Server/`, `Client/`, `Aggregator/` | Distributed ANN serving (`server`, `client`, `aggregator`) |
 | `ThirdParty/kvproto/proto/` | PingCAP `kvproto` definitions compiled automatically via `AnnService/build.rs` |
-| `Test/src/` | 14 integration and unit test suites (`AlgoTest`, `SIMDTest`, `RaBitQQuantizerTest`, `KVTest`, `TiKVTest`, `SSDServingTest`, `SPFreshTest`, etc.) |
-| `docs/`, `Tools/`, `Script_AE/`, `evaluation/` | Design docs, parameter guides, NNI/OPQ helper scripts, and SPFresh/TiKV benchmark artifacts |
+| `Test/src/` | 14 test suites (`AlgoTest`, `SIMDTest`, `RaBitQQuantizerTest`, `KVTest`, `TiKVTest`, `SSDServingTest`, `SPFreshTest`, etc.) |
 
-## **Build**
+> Note on `ThirdParty/`: C/C++ submodules (`zstd`, `spdk`, `isal-l_crypto`, `RocksDB`, `RaBitQOfficial`, `folly`) are replaced by pure Rust implementations and Cargo crates, avoiding multi-GB submodule checkouts and Windows `xNVMe` path issues while keeping `ThirdParty/kvproto/proto/` in-tree.
 
-### **Requirements**
+## Build & verify
 
-* Rust toolchain (`rustc` / `cargo` >= 1.80, Rust 2021 edition) via [rustup](https://rustup.rs/)
-* No external CMake, Boost, SWIG, or system `protoc` installation is required (`protoc` is vendored automatically at build time)
-
-### **Fast clone**
+Only a standard Rust toolchain (`rustup`, `cargo >= 1.80`) and system C/C++ linker (`build-essential` on Linux or MSVC Build Tools on Windows) are needed; `protoc` is vendored automatically.
 
 ```bash
-GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/microsoft/SPTAG
-```
+GIT_LFS_SKIP_SMUDGE=1 git clone --branch users/zhangt/main-rust https://github.com/microsoft/SPTAG.git
+cd SPTAG
 
-### **Compile**
-
-> Linux & macOS:
-```bash
-# Build SPTAG library and all 9 binaries in release mode
+# Build SPTAG library and all 9 binaries into target/release/
 cargo build --release
 
-# Optional: enable native host SIMD target features (e.g. AVX-512 / AVX2)
-RUSTFLAGS="-C target-cpu=native" cargo build --release
-```
-
-> Windows (PowerShell):
-```powershell
-cargo build --release
-```
-Compiled executables are placed in `target/release/` (`target\release\*.exe` on Windows):
-`indexbuilder`, `indexsearcher`, `quantizer`, `ssdserving`, `spfresh`, `balanceddatapartition`, `server`, `client`, and `aggregator`.
-
-For detailed OS setup instructions, see [Linux Installation](docs/LinuxInstallation.md) and [Windows Installation](docs/WindowsInstallation.md).
-
-> Using Docker:
-```bash
-docker build -t sptag .
-```
-Builds a container image with all release binaries in `/app/target/release/` (and linked under `/app/Release/`).
-
-### **Verify**
-
-```bash
-# Run the complete test suite
+# Run the full unit, concurrency, mock-TiKV, distributed serving, and E2E test suite
 cargo test --release
 
-# Run a specific test suite
-cargo test --release --test SPFreshTest
-cargo test --release --test RaBitQQuantizerTest
+# Optional: run the self-checking CLI smoke test (Node.js 20+)
+node Tools/quickstart.mjs target/release
 ```
 
-### **Usage**
+Compiled binaries in `target/release/`: `indexbuilder`, `indexsearcher`, `quantizer`, `ssdserving`, `spfresh`, `balanceddatapartition`, `server`, `client`, and `aggregator`.
 
-* Quickstart CLI & configuration guide: [Get started](docs/GettingStart.md)
-* Parameter tuning reference: [Parameters](docs/Parameters.md)
-* Global RaBitQ quantization (L2 & InnerProduct): [RaBitQ Global Quantizer](docs/RaBitQ_Global_Quantizer.md)
-* TiKV storage backend & distributed version map: [TiKV Integration](docs/TiKV-Integration.md) and [TiKV Distributed Version Map Design](docs/TiKVDistributedVersionMapDesign.md)
-* Large-scale TiKV benchmark reproduction: [Benchmark Guide](BENCHMARK_GUIDE.md)
+## Documentation
 
-## **References**
-Please cite SPTAG in your publications if it helps your research:
-```bibtex
-@inproceedings{xu2023spfresh,
-  title={SPFresh: Incremental In-Place Update for Billion-Scale Vector Search},
-  author={Xu, Yuming and Liang, Hengyu and Li, Jin and Xu, Shuotao and Chen, Qi and Zhang, Qianxi and Li, Cheng and Yang, Ziyue and Yang, Fan and Yang, Yuqing and others},
-  booktitle={Proceedings of the 29th Symposium on Operating Systems Principles},
-  pages={545--561},
-  year={2023}
-}
+- [Documentation index](docs/README.md), [Linux installation](docs/LinuxInstallation.md), and [Windows installation](docs/WindowsInstallation.md).
+- [CLI quick start](docs/CLIQuickStart.md) and [SPANN & CLI reference](docs/GettingStart.md).
+- [Parameters](docs/Parameters.md), [Architecture](docs/Architecture.md), and [RaBitQ global quantizer](docs/RaBitQ_Global_Quantizer.md).
+- [TiKV integration](docs/TiKV-Integration.md), [TiKV distributed version map](docs/TiKVDistributedVersionMapDesign.md), and [Benchmark methodology](docs/Benchmarking.md).
+- [SIFT1M & SIFT10M evaluation index](evaluation/README.md), [changelog](CHANGELOG.md), and [contributing](CONTRIBUTING.md).
 
-@inproceedings{zhang2023vbase,
-  title={$\{$VBASE$\}$: Unifying Online Vector Similarity Search and Relational Queries via Relaxed Monotonicity},
-  author={Zhang, Qianxi and Xu, Shuotao and Chen, Qi and Sui, Guoxin and Xie, Jiadong and Cai, Zhizhen and Chen, Yaoqi and He, Yinxuan and Yang, Yuqing and Yang, Fan and others},
-  booktitle={17th USENIX Symposium on Operating Systems Design and Implementation (OSDI 23)},
-  year={2023}
-}
+## Research and citation
 
-@inproceedings{ChenW21,
-  author = {Qi Chen and
-            Bing Zhao and
-            Haidong Wang and
-            Mingqin Li and
-            Chuanjie Liu and
-            Zengzhong Li and
-            Mao Yang and
-            Jingdong Wang},
-  title = {SPANN: Highly-efficient Billion-scale Approximate Nearest Neighbor Search},
-  booktitle = {35th Conference on Neural Information Processing Systems (NeurIPS 2021)},
-  year = {2021}
-}
+SPTAG hosts research associated with SPANN, SPFresh, VBASE, and **SPIRE**:
 
-@manual{ChenW18,
-  author    = {Qi Chen and
-               Haidong Wang and
-               Mingqin Li and
-               Gang Ren and
-               Scarlett Li and
-               Jeffery Zhu and
-               Jason Li and
-               Chuanjie Liu and
-               Lintao Zhang and
-               Jingdong Wang},
-  title     = {SPTAG: A library for fast approximate nearest neighbor search},
-  url       = {https://github.com/Microsoft/SPTAG},
-  year      = {2018}
-}
+- [SPIRE: Scalable Distributed Vector Search via Accuracy Preserving Index Construction (arXiv, 2025)](https://arxiv.org/abs/2512.17264).
+- [SPFresh: Incremental In-Place Update for Billion-Scale Vector Search (SOSP 2023)](https://dl.acm.org/doi/10.1145/3600006.3613166).
+- [VBASE: Unifying Online Vector Similarity Search and Relational Queries via Relaxed Monotonicity (OSDI 2023)](https://www.usenix.org/system/files/osdi23-zhang-qianxi_1.pdf).
+- [SPANN: Highly-efficient Billion-scale Approximate Nearest Neighbor Search (NeurIPS 2021)](https://proceedings.neurips.cc/paper_files/paper/2021/file/299dc35e747eb77177d9cea10a802da2-Paper.pdf).
 
-@inproceedings{WangL12,
-  author    = {Jingdong Wang and
-               Shipeng Li},
-  title     = {Query-driven iterated neighborhood graph search for large scale indexing},
-  booktitle = {ACM Multimedia 2012},
-  pages     = {179--188},
-  year      = {2012}
-}
+Citation entries and earlier references are in [References](docs/References.md).
 
-@inproceedings{WangWZTGL12,
-  author    = {Jing Wang and
-               Jingdong Wang and
-               Gang Zeng and
-               Zhuowen Tu and
-               Rui Gan and
-               Shipeng Li},
-  title     = {Scalable k-NN graph construction for visual descriptors},
-  booktitle = {CVPR 2012},
-  pages     = {1106--1113},
-  year      = {2012}
-}
+## Contributing and reporting issues
 
-@article{WangWJLZZH14,
-  author    = {Jingdong Wang and
-               Naiyan Wang and
-               You Jia and
-               Jian Li and
-               Gang Zeng and
-               Hongbin Zha and
-               Xian{-}Sheng Hua},
-  title     = {Trinary-Projection Trees for Approximate Nearest Neighbor Search},
-  journal   = {{IEEE} Trans. Pattern Anal. Mach. Intell.},
-  volume    = {36},
-  number    = {2},
-  pages     = {388--403},
-  year      = {2014}
-}
-```
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting changes. Report
+reproducible bugs and feature requests through
+[GitHub issues](https://github.com/microsoft/SPTAG/issues).
+Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
-## **Contribute**
+## License
 
-This project welcomes contributions and suggestions from all users.
-
-We use [GitHub issues](https://github.com/Microsoft/SPTAG/issues) for tracking suggestions and bugs.
-
-## **License**
-The entire codebase is under [MIT license](https://github.com/Microsoft/SPTAG/blob/master/LICENSE).
+SPTAG is available under the [MIT license](LICENSE).

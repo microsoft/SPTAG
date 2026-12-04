@@ -299,7 +299,8 @@ impl BKTree {
 
                     if num_clusters <= 1 {
                         let end = (item.last + 1).min(n_total);
-                        if are_all_identical(data, &local_indices[item.first as usize..end as usize])
+                        if dist_method == DistCalcMethod::L2
+                            && are_all_identical(data, &local_indices[item.first as usize..end as usize])
                         {
                             local_indices[item.first as usize..end as usize].sort_unstable();
                             let rep = map_id(local_indices[item.first as usize]);
@@ -511,7 +512,9 @@ impl BKTree {
                                     abort,
                                 );
                                 if num_clusters <= 1 {
-                                    if are_all_identical(data, &sub_slice) {
+                                    if dist_method == DistCalcMethod::L2
+                                        && are_all_identical(data, &sub_slice)
+                                    {
                                         res.single_cluster = true;
                                         sub_slice.sort_unstable();
                                         res.single_cluster_center = map_id(sub_slice[0]);

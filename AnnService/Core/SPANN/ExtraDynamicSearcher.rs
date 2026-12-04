@@ -2249,44 +2249,45 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                     }
                 }
 
-                // Backfill if deleted candidates evicted live candidates out of the top-K heap.
-                if had_deleted && tikv_overflow_candidates.len() > candidate_vids.len() {
-                    let checked_set: HashSet<SizeType> = candidate_vids.into_iter().collect();
-                    let mut remaining: Vec<(SizeType, f32)> = tikv_overflow_candidates
-                        .into_iter()
-                        .filter(|&(v, _)| !checked_set.contains(&v))
-                        .collect();
-                    remaining.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                if had_deleted {
+                    if tikv_overflow_candidates.len() > candidate_vids.len() {
+                        let checked_set: HashSet<SizeType> = candidate_vids.into_iter().collect();
+                        let mut remaining: Vec<(SizeType, f32)> = tikv_overflow_candidates
+                            .into_iter()
+                            .filter(|&(v, _)| !checked_set.contains(&v))
+                            .collect();
+                        remaining.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
 
-                    let mut cursor = 0usize;
-                    let batch_sz = fetch_count.max(16);
-                    while survived_pairs.len() < fetch_count && cursor < remaining.len() {
-                        let end = (cursor + batch_sz).min(remaining.len());
-                        let next_ids: Vec<SizeType> =
-                            remaining[cursor..end].iter().map(|&(v, _)| v).collect();
-                        let vm_b_start = Instant::now();
-                        let next_ok = self.contain_samples(&next_ids, ws.version_read_policy);
-                        vm_us += vm_b_start.elapsed().as_secs_f64() * 1_000_000.0;
-                        vm_check_count += next_ids.len() as i32;
-                        for (&(v, d), &ok) in
-                            remaining[cursor..end].iter().zip(next_ok.iter())
-                        {
-                            if ok != 0 {
-                                survived_pairs.push((v, d));
-                                if survived_pairs.len() >= fetch_count {
-                                    break;
+                        let mut cursor = 0usize;
+                        let batch_sz = fetch_count.max(16);
+                        while survived_pairs.len() < fetch_count && cursor < remaining.len() {
+                            let end = (cursor + batch_sz).min(remaining.len());
+                            let next_ids: Vec<SizeType> =
+                                remaining[cursor..end].iter().map(|&(v, _)| v).collect();
+                            let vm_b_start = Instant::now();
+                            let next_ok = self.contain_samples(&next_ids, ws.version_read_policy);
+                            vm_us += vm_b_start.elapsed().as_secs_f64() * 1_000_000.0;
+                            vm_check_count += next_ids.len() as i32;
+                            for (&(v, d), &ok) in
+                                remaining[cursor..end].iter().zip(next_ok.iter())
+                            {
+                                if ok != 0 {
+                                    survived_pairs.push((v, d));
+                                    if survived_pairs.len() >= fetch_count {
+                                        break;
+                                    }
                                 }
                             }
+                            cursor = end;
                         }
-                        cursor = end;
                     }
 
+                    // Filtering changes heap keys; rebuild max-heap so callers (`SearchDiskIndex`, `AddPoint`) retain max-heap order.
                     query_results.reset();
                     for (v, d) in survived_pairs {
                         query_add_point(query_results, v, d);
                     }
                 }
-                query_sort_result(query_results);
             }
         }
 
@@ -3434,7 +3435,9 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             self.inner.version_map.save_to_file(Path::new(""))?;
         }
 
-        self.inner.db.checkpoint(prefix)?;
+        if !opts.share_db {
+            self.inner.db.checkpoint(prefix)?;
+        }
 
         if opts.enable_wal {
             if let Some(wal) = self.inner.wal.read().clone() {

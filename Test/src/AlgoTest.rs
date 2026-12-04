@@ -1272,3 +1272,104 @@ fn test_concurrent_bkt_and_kdt() {
     run_concurrent_stress(IndexAlgoType::BKT);
     run_concurrent_stress(IndexAlgoType::KDT);
 }
+
+#[test]
+fn test_pq_and_opq_inner_product_and_accurate_distance() {
+    use sptag::Core::Common::{load_quantizer_from_bytes, OPQQuantizer, PQQuantizer};
+    use sptag::Quantizer::{train_opq_with_options, train_pq_with_options, OPQTrainOptions, PQTrainOptions};
+
+    let n = 64usize;
+    let dim = 16usize;
+    let m = 4i32;
+    let ks = 16usize;
+    let mut data = vec![0.0_f32; n * dim];
+    for i in 0..n {
+        let mut norm_sq = 0.0_f32;
+        for d in 0..dim {
+            let val = (((i * 13 + d * 7) % 29) as f32 - 14.0) / 14.0;
+            data[i * dim + d] = val;
+            norm_sq += val * val;
+        }
+        let inv = 1.0 / norm_sq.sqrt().max(1e-6);
+        for d in 0..dim {
+            data[i * dim + d] *= inv;
+        }
+    }
+
+    // 1. PQ with InnerProduct: verify 1-byte DistCalcMethod persistence + ADC/SDC agreement
+    let pq_opts = PQTrainOptions {
+        max_iters: 15,
+        training_samples: n,
+        seed: 7,
+        dist_calc_method: DistCalcMethod::InnerProduct,
+    };
+    let pq: PQQuantizer<f32> =
+        train_pq_with_options(&data, n, dim as i32, m, ks, true, &pq_opts).unwrap();
+    assert_eq!(pq.dist_calc_method(), DistCalcMethod::InnerProduct);
+
+    let mut serialized = Vec::new();
+    pq.save_quantizer(&mut serialized).unwrap();
+    assert_eq!(serialized.len() as u64, pq.buffer_size());
+    let loaded_pq = load_quantizer_from_bytes(&serialized).unwrap().unwrap();
+
+    let mut code0 = vec![0u8; m as usize];
+    let mut code1 = vec![0u8; m as usize];
+    loaded_pq.set_enable_adc(false);
+    loaded_pq.quantize_vector(bytemuck::cast_slice(&data[0..dim]), &mut code0, false);
+    loaded_pq.quantize_vector(bytemuck::cast_slice(&data[dim..2 * dim]), &mut code1, false);
+    let sdc_dist = loaded_pq.cosine_distance_sdc(&code0, &code1);
+
+    let mut rec0 = vec![0.0_f32; dim];
+    loaded_pq.reconstruct_vector(&code0, bytemuck::cast_slice_mut(&mut rec0));
+    loaded_pq.set_enable_adc(true);
+    let mut adc_q = vec![0u8; loaded_pq.quantize_size()];
+    loaded_pq.quantize_vector(bytemuck::cast_slice(&rec0), &mut adc_q, true);
+    let adc_dist = loaded_pq.cosine_distance(&adc_q, &code1);
+    assert!(
+        (adc_dist - sdc_dist).abs() < 1e-4,
+        "PQ IP ADC ({adc_dist}) != SDC ({sdc_dist})"
+    );
+
+    // 2. OPQ with InnerProduct: verify binary roundtrip + ADC/SDC agreement
+    let opq_opts = OPQTrainOptions {
+        opq_iters: 4,
+        kmeans_iters: 10,
+        training_samples: n,
+        seed: 11,
+        dist_calc_method: DistCalcMethod::InnerProduct,
+    };
+    let opq: OPQQuantizer<f32> =
+        train_opq_with_options(&data, n, dim as i32, m, ks, true, &opq_opts).unwrap();
+    let mut opq_bytes = Vec::new();
+    opq.save_quantizer(&mut opq_bytes).unwrap();
+    assert_eq!(opq_bytes.len() as u64, opq.buffer_size());
+    let loaded_opq = load_quantizer_from_bytes(&opq_bytes).unwrap().unwrap();
+    loaded_opq.set_enable_adc(false);
+    loaded_opq.quantize_vector(bytemuck::cast_slice(&data[0..dim]), &mut code0, false);
+    loaded_opq.quantize_vector(bytemuck::cast_slice(&data[dim..2 * dim]), &mut code1, false);
+    let opq_sdc = loaded_opq.cosine_distance_sdc(&code0, &code1);
+    loaded_opq.reconstruct_vector(&code0, bytemuck::cast_slice_mut(&mut rec0));
+    loaded_opq.set_enable_adc(true);
+    let mut opq_adc_q = vec![0u8; loaded_opq.quantize_size()];
+    loaded_opq.quantize_vector(bytemuck::cast_slice(&rec0), &mut opq_adc_q, true);
+    let opq_adc = loaded_opq.cosine_distance(&opq_adc_q, &code1);
+    assert!(
+        (opq_adc - opq_sdc).abs() < 1e-4,
+        "OPQ IP ADC ({opq_adc}) != SDC ({opq_sdc})"
+    );
+
+    // 3. BKT & KDT `accurate_distance` under InnerProduct returns `1 - <x, y>` without Cosine norm scaling
+    let x = [0.5_f32, 0.5_f32, 0.0_f32, 0.0_f32]; // ||x||^2 = 0.5 != 1.0
+    let y = [1.0_f32, 0.0_f32, 0.0_f32, 0.0_f32]; // <x, y> = 0.5 -> IP distance = 0.5
+    let bkt = BktIndex::<f32>::new();
+    bkt.set_parameter("DistCalcMethod", "InnerProduct", None).unwrap();
+    bkt.build_index(bytemuck::cast_slice(&data[..4 * 4]), 4, 4, false).unwrap();
+    let acc_bkt = bkt.accurate_distance(bytemuck::cast_slice(&x), bytemuck::cast_slice(&y));
+    assert!((acc_bkt - 0.5).abs() < 1e-5, "BKT IP accurate_distance={acc_bkt}");
+
+    let kdt = KdtIndex::<f32>::new();
+    kdt.set_parameter("DistCalcMethod", "InnerProduct", None).unwrap();
+    kdt.build_index(bytemuck::cast_slice(&data[..4 * 4]), 4, 4, false).unwrap();
+    let acc_kdt = kdt.accurate_distance(bytemuck::cast_slice(&x), bytemuck::cast_slice(&y));
+    assert!((acc_kdt - 0.5).abs() < 1e-5, "KDT IP accurate_distance={acc_kdt}");
+}

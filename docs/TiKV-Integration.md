@@ -1,182 +1,157 @@
-# SPANN TiKV Storage Backend
+# TiKV distributed posting storage
 
-This document explains how to build and test the TiKV storage backend for SPANN. This feature allows SPANN posting data to be stored in a TiKV distributed KV cluster, replacing local files (FILEIO) or RocksDB (ROCKSDBIO).
+[Documentation index](README.md) | [Architecture](Architecture.md) |
+[Benchmark methodology](Benchmarking.md)
 
-## Architecture Overview
+Use this backend when SPANN dynamic postings should reside in a TiKV storage
+cluster rather than a local posting store. Applications continue to use the
+SPTAG index interfaces; this is a storage integration, not a separate search SDK.
+It is implemented but remains an experimental deployment profile until a
+specific cluster/version/workload combination is validated.
 
-```
-SPANN Index
-    │
-    ▼
-ExtraDynamicSearcher (KeyValueIO interface)
-    │
-    ├── ExtraFileController     (FILEIO - local files)
-    ├── ExtraRocksDBController  (ROCKSDBIO - RocksDB)
-    └── ExtraTiKVController     (TIKVIO - TiKV cluster)  ← NEW
-            │
-            ├── PD (Placement Driver) ── Region/Store routing
-            └── TiKV Store ── RawPut / RawGet / RawDelete
-```
+**To reproduce the FILEIO/TiKV benchmark**, go directly to the
+[SIFT1M setup and run guide](../evaluation/2026-10-28-sift1m/Reproduce.md).
+It includes dependencies, the build, a pinned single-host cluster and workload
+commands; you do not need to execute this page's build steps first.
+The sections below explain the integration for other deployments.
 
-## Prerequisites
+## What changes with TiKV
 
-### System Dependencies
+| Component | Location / responsibility |
+| --- | --- |
+| Dynamic postings and configured backend/version state | TiKV RawKV, with SPTAG-specific operations where required |
+| Head index, ID mappings, and local index metadata | Still local to the index instance; coordinate their lifecycle and backups |
+| PD/TiKV availability, replicas, topology, and upgrades | Operated as a separate storage cluster |
+| Distributed partitioning and index construction | A different workflow; see [construction architecture](Architecture.md#construction-and-multi-layer-indexes) |
 
-* Rust toolchain (`rustc` / `cargo` >= 1.80 via `rustup`)
-* Standard C/C++ linker (`build-essential` on Linux or MSVC Build Tools on Windows)
-* Note: `ThirdParty/kvproto/proto/*.proto` is compiled automatically at build time via `AnnService/build.rs` and `protoc-bin-vendored` — no manual `protoc` or C++ gRPC installation is needed.
+TiKV storage does not by itself distribute all search computation, move the
+complete index into the cluster, or establish a highly available vector-serving
+system. Learn the [small STATIC SPANN path](QuickStart.md#spann-disk-backed-search)
+first, then validate the dynamic backend and update semantics separately.
 
-### TiKV Cluster
+## Requirements and scope
 
-A running TiKV cluster is required for real-cluster runs (built-in tests also include an in-process gRPC Mock PD + TiKV cluster). You can deploy a cluster quickly with Docker Compose:
+- Linux baseline dependencies and a C++20 compiler.
+- gRPC/Protobuf development libraries and code generators from a consistent
+  installation.
+- A separately deployed, compatible PD/TiKV cluster with reachable advertised
+  addresses. Record exact source commits or immutable image digests.
+- Separate local index/run directories and TiKV key prefixes for independent
+  experiments.
 
-```bash
-# Deploy 3 PD + 3 TiKV nodes using docker-compose.yml
-cd /path/to/tikv
-docker compose up -d
+This repository does not currently provide a certified TiKV/PD release pair.
+Historical personal forks or `nightly` tags are not stable compatibility pins.
+Native Windows and multi-host fault recovery are outside baseline validation.
 
-# Verify cluster health
-curl http://127.0.0.1:2379/pd/api/v1/stores
-```
+## Build
 
-Make sure at least one TiKV store has status `Up`.
-
-## Building
+On `users/zhangt/main-rust`, the TiKV RawKV backend (`ExtraTiKVController.rs` + `TiKVVersionMap.rs`) is compiled by default in Cargo (`ThirdParty/kvproto/proto/*.proto` is built automatically via `AnnService/build.rs`):
 
 ```bash
 cargo build --release
-```
-
-Build artifacts under `target/release/`:
-- `ssdserving` — Builds initial SPANN/SPFresh index (into local `FILEIO` or `TIKVIO`) and runs search evaluation
-- `spfresh` — Runs online incremental SPFresh updates (`InPlace`, `OutOfPlace`, `SearchDuringUpdate`, `SteadyState`, etc.) against an existing `indexloader.ini` store
-- `cargo test --release --test TiKVTest` & `cargo test --release --test SPFreshTest` — Automated TiKV & SPFresh test suites
-
-## Running Tests & TiKV Workflows
-
-### Option 1: Built-in TiKV & SPFresh Test Suites (zero external setup)
-
-These tests start an in-process gRPC Mock PD + TiKV cluster automatically and verify `TIKVIO` build, region-grouped `RawBatchGet` / `RawBatchPut`, `RawCompareAndSwap` (`MergeWithCAS`), `use_multi_chunk_posting`, and distributed `0xff` lazy `TiKVVersionMap`:
-
-```bash
 cargo test --release --test TiKVTest
 cargo test --release --test SPFreshTest
 ```
 
-### Option 2: Standalone `ssdserving` + `spfresh` against a Live TiKV Cluster
+Release binaries (`ssdserving`, `spfresh`, `indexbuilder`, `indexsearcher`, `quantizer`) are placed under `target/release/`.
 
-#### 1. Create `tikv_spfresh.ini`
+### Legacy C++ build reference
 
-```ini
-[Base]
-ValueType=UInt8
-DistCalcMethod=L2
-IndexAlgoType=BKT
-Dim=128
-VectorPath=sift1m/base.u8bin
-VectorType=DEFAULT
-QueryPath=sift1m/query.u8bin
-QueryType=DEFAULT
-TruthPath=sift1m/truth.ibin
-TruthType=DEFAULT
-IndexDirectory=proidx/spann_index
-
-[SelectHead]
-isExecute=true
-TreeNumber=1
-BKTKmeansK=32
-BKTLeafSize=8
-SamplesNumber=1000
-SelectThreshold=50
-SplitFactor=6
-SplitThreshold=100
-Ratio=0.10
-NumberOfThreads=32
-
-[BuildHead]
-isExecute=true
-NeighborhoodSize=32
-TPTNumber=32
-TPTLeafSize=2000
-MaxCheck=8192
-MaxCheckForRefineGraph=8192
-RefineIterations=3
-NumberOfThreads=32
-
-[BuildSSDIndex]
-isExecute=true
-BuildSsdIndex=true
-Storage=TIKVIO
-TiKVPDAddresses=127.0.0.1:2379
-TiKVKeyPrefix=spann_test
-DistributedVersionMap=true
-SearchCheckVersionMapOnlyLayer0=true
-PostingPageLimit=12
-InternalResultNum=64
-ReplicaCount=8
-NumberOfThreads=32
-Update=true
-InPlace=true
-SteadyState=false
-FullVectorPath=sift1m/base_plus_insert.u8bin
-EndVectorNum=120000
-Step=5000
-InsertThreadNum=8
-AppendThreadNum=4
-ReassignThreadNum=4
-
-[SearchSSDIndex]
-isExecute=true
-BuildSsdIndex=false
-InternalResultNum=64
-SearchPostingPageLimit=12
-ResultNum=10
-MaxCheck=4096
-SearchThreadNum=16
-```
-
-**Key TiKV Parameters:**
-
-| Parameter | Description |
-|-----------|-------------|
-| `Storage` | Set to `TIKVIO` to enable the TiKV backend |
-| `TiKVPDAddresses` | PD node addresses, comma-separated (e.g., `127.0.0.1:2379,127.0.0.1:2380`) |
-| `TiKVKeyPrefix` | Key namespace prefix to isolate runs (`TiKVKeyPrefix` prefixes both posting keys and `TiKVVersionMap` keys) |
-| `DistributedVersionMap` | `true` (default) uses `TiKVVersionMap` with lazy `0xff` layer-0 version semantics |
-| `SearchCheckVersionMapOnlyLayer0` | Check distributed version map only on the leaf layer (`layer 0`) |
-
-#### 2. Build Initial Index & Run Incremental Updates
+From the repository root on Ubuntu:
 
 ```bash
-mkdir -p proidx/spann_index
+sudo apt-get install -y protobuf-compiler libprotobuf-dev libgrpc++-dev \
+  protobuf-compiler-grpc pkg-config libabsl-dev
 
-# Build initial SPANN index into TiKV and evaluate baseline search
-./target/release/ssdserving tikv_spfresh.ini
-
-# Run online SPFresh incremental insertions/splits/reassignments on TiKV
-./target/release/spfresh proidx/spann_index
+bash ThirdParty/kvproto/generate_cpp.sh
+cmake -S . -B build-tikv -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DTIKV=ON -DGPU=OFF -DRABITQ=OFF
+cmake --build build-tikv --target SPTAGTest spfresh --parallel 2
 ```
 
-## Notes
+Regenerate the vendored kvproto sources using the same Protobuf installation
+used by CMake; headers generated by another Protobuf version can be incompatible.
+The generation script refreshes all gRPC stubs, including empty service files.
+The TiKV test executable also links Abseil synchronization directly.
+Review generated changes rather than committing unrelated regeneration.
+Linux artifacts are under the source-root `Release` directory.
 
-1. **Key Prefix Isolation**: Use a different `TiKVKeyPrefix` for each fresh test run; otherwise stale data may affect results.
+## Connect a cluster
 
-2. **TiKV API Version**: The current implementation uses the RawKV API V1, compatible with the TiKV default configuration (`api-version: 1`).
+Confirm both PD health and that TiKV stores are Up, for example:
 
-3. **Region Routing**: The client automatically discovers Region Leaders via PD and caches routing information. When regions split or migrate, it retries with cache invalidation (up to 3 attempts).
+```bash
+curl --fail http://127.0.0.1:2379/pd/api/v1/health
+curl --fail http://127.0.0.1:2379/pd/api/v1/stores
+```
 
-4. **Concurrency Safety**: The Merge operation (read-modify-write) is not atomic. The SPANN framework itself guarantees posting concurrency safety through upper-level locking.
+Use the actual PD address, not necessarily localhost. Every TiKV store address
+returned by PD must be reachable from the SPTAG client. Choose API-version
+settings compatible with the client's RawKV requests and test the exact
+deployment; a reachable PD endpoint is not sufficient validation.
 
-5. **Data Durability**: Posting data stored in TiKV is durably replicated via Raft. Index metadata (head index, posting sizes, etc.) is still stored on the local filesystem.
+Deployment topology, resource limits, Raft replication, and data lifecycle are
+the cluster operator's responsibility. For the benchmark's isolated local
+cluster, use the [current setup recipe](../evaluation/2026-10-28-sift1m/Reproduce.md#6-create-an-isolated-local-tikv-cluster).
+Other [evaluation records](../evaluation/README.md) include historical,
+machine-specific deployments.
 
-## Key Source Files (Rust 1:1 Layout)
+## Configure and run
 
-| File | Description |
-|------|-------------|
-| `AnnService/Core/SPANN/ExtraTiKVController.rs` | TiKV RawKV gRPC backend (`multi_get`, `multi_put`, `merge_with_cas`, region routing cache) |
-| `AnnService/Core/Common/TiKVVersionMap.rs` | Distributed per-VID version map with lazy `0xff` layer-0 semantics |
-| `AnnService/Core/DefinitionList.rs` | `Storage::TIKVIO` storage enum definition |
-| `AnnService/Core/SPANN/Options.rs` | `tikv_pd_addresses`, `tikv_key_prefix`, `distributed_version_map`, and multi-chunk options |
-| `AnnService/Core/SPANN/ExtraDynamicSearcher.rs` | `TIKVIO` initialization, batched `MultiPut` build, and CAS split/merge/append paths |
-| `ThirdParty/kvproto/proto/` & `AnnService/build.rs` | PingCAP `kvproto` definitions compiled automatically via `tonic-build` |
-| `Test/src/TiKVTest.rs` & `Test/src/SPFreshTest.rs` | Automated unit and end-to-end mock-cluster TiKV tests |
+Use the full harness configuration in [the benchmark guide](Benchmarking.md).
+The [SIFT1M report](../evaluation/2026-10-28-sift1m/README.md) describes the
+available measurements and their limits. Follow its
+[step-by-step instructions](../evaluation/2026-10-28-sift1m/Reproduce.md)
+to build and evaluate a new FILEIO/TiKV index.
+Storage settings belong in `[BuildSSDIndex]`:
+
+```ini
+[BuildSSDIndex]
+Storage=TIKVIO
+TiKVPDAddresses=127.0.0.1:2379
+TiKVKeyPrefix=unique_run_identifier
+```
+
+The harness thread keys are `NumSearchThreads` and `NumInsertThreads` in
+`[Benchmark]`, not `NumThreads`. Supply real existing vector/query files.
+Use `TruthPath=none` only for a functional experiment without recall claims.
+
+From your run directory, after setting `SPTAG_ROOT` to the source checkout:
+
+```bash
+BENCHMARK_CONFIG="$PWD/benchmark.ini" \
+BENCHMARK_OUTPUT="$PWD/output.json" \
+  "$SPTAG_ROOT/Release/SPTAGTest" \
+  --run_test=SPFreshTest/BenchmarkFromConfig --log_level=message
+```
+
+Verify the actual backend in startup logs, the input counts, completed phases,
+and output JSON. An unset `BENCHMARK_CONFIG` skips the test.
+
+## Operational constraints
+
+- **Isolation:** fresh key prefixes prevent experiments from sharing a namespace;
+  they do not automatically delete old data.
+- **Initial counts:** dynamic index construction initializes TiKV version-map
+  counts and upper-layer membership before writing postings. Validate save/load
+  and the reported vector count before treating a build as complete. Insertions
+  also extend the version-map count, including implicitly alive leaf-layer IDs.
+- **Persistence:** TiKV durability covers the data stored there, not missing
+  local head/index files. Coordinate backups and compatible restore points.
+- **Concurrency:** the implementation includes ordinary merge and CAS-specific
+  paths. Do not generalize one path's atomicity to every posting mode; in
+  particular, CAS support is restricted for multi-chunk posting operations.
+- **Client lifecycle:** thread-local stub-cache entries are weak references;
+  each client owns its connection pools. Reloading an index must not retain
+  an old client's pools or reuse them when a new client occupies the same
+  address. The `TiKVIOTest` regression covers repeated asynchronous reads and
+  pool release across client destruction/reconstruction without a TiKV cluster.
+- **Routing:** PD/Region/store discovery, retry, and cache invalidation exist,
+  but retry limits and failure behavior depend on the operation. Test faults
+  against your chosen revision rather than assuming a universal retry count.
+- **Validation:** include build, read/write/update, restart/save/load,
+  concurrent access, and relevant failure/retry tests before promoting a setup.
+
+For developer context, see the
+[distributed version-map design](TiKVDistributedVersionMapDesign.md). It is a
+design record, not a guarantee that every proposal is implemented.

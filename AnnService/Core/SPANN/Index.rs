@@ -1405,6 +1405,11 @@ impl<T: VectorElement> SpannIndex<T> {
         for searcher in &searchers {
             searcher.checkpoint(&pb_path)?;
         }
+        if self.state.options.read().share_db {
+            if let Some(db) = self.state.shared_db.read().clone() {
+                db.checkpoint(&pb_path)?;
+            }
+        }
 
         if pb_path != ":memory:" {
             let pb_dir = Path::new(&pb_path);
@@ -2019,6 +2024,11 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
         let searchers = self.state.extra_searchers.read().clone();
         for searcher in &searchers {
             searcher.checkpoint(folder_str)?;
+        }
+        if opts.share_db {
+            if let Some(db) = self.state.shared_db.read().clone() {
+                db.checkpoint(folder_str)?;
+            }
         }
 
         // If saving to a new folder different from `orig_index_dir` under `FILEIO`, copy raw `_postings` files too.

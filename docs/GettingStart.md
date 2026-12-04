@@ -1,18 +1,25 @@
-## **Quick start**
+# Command-line and SPANN reference
 
-First build the release binaries (`cargo build --release`), which outputs executables under `target/release/` (`target\release\*.exe` on Windows).
+[Documentation index](README.md) | [Minimal runnable example](QuickStart.md)
+
+These are advanced parameter and dataset examples, not the baseline quick start.
+Linux CMake executable names are lowercase (`indexbuilder`, `indexsearcher`,
+`ssdserving`); the older `IndexBuilder.exe` / `SSDServing.exe` names below refer
+to historical Visual Studio workflows. On Windows CMake builds, use the
+lowercase target name with `.exe` under `build\Release`.
+Replace dataset paths and resource settings for your own environment.
 
 ### **Memory SPTAG Index Build**
  ```bash
  Usage:
- ./target/release/indexbuilder [options]
+ ./indexbuilder [options]
  Options:
   -d, --dimension <value>       Dimension of vector, required.
-  -v, --vectortype <value>      Input vector data type (e.g. Float, Int8, UInt8, Int16), required.
-  -f, --filetype <value>        Input file type (DEFAULT, TXT, XVEC). Default is DEFAULT.
+  -v, --vectortype <value>      Input vector data type (e.g. Float, Int8, Int16), required.
+  -f, --filetype <value>        Input file type (DEFAULT, TXT, XVEC). Default is TXT; specify it explicitly.
   -i, --input <value>           Input raw data, required.
   -o, --outputfolder <value>    Output folder, required.
-  -a, --algo <value>            Index Algorithm type (e.g. BKT, KDT, SPANN), required.
+  -a, --algo <value>            Index Algorithm type (e.g. BKT, KDT), required.
 
   -t, --thread <value>          Thread Number.
   -dl, --delimiter <value>      Vector delimiter.
@@ -26,12 +33,12 @@ First build the release binaries (`cargo build --release`), which outputs execut
   ### **Memory SPTAG Index Search**
   ```bash
   Usage:
-  ./target/release/indexsearcher [options]
+  ./indexsearcher [options]
   Options:
   -d, --dimension <value>       Dimension of vector.
   -v, --vectortype <value>      Input vector data type. Default is float.
   -i, --input <value>           Input query data.
-  -f, --filetype <value>        Input file type (DEFAULT, TXT, XVEC). Default is DEFAULT.
+  -f, --filetype <value>        Input file type (DEFAULT, TXT, XVEC). Default is TXT; specify it explicitly.
   -x, --index <value>           Index folder.
 
   -t, --thread <value>          Thread Number.
@@ -108,11 +115,11 @@ SearchResult=result.txt
 ResultNum=10
 MaxDistRatio=8.0
    ```
-Then run `./target/release/indexbuilder -c buildconfig.ini -d 128 -v UInt8 -f DEFAULT -i FromFile -o sift1b -a SPANN` to build the index.
+Then run ".\IndexBuilder.exe -c buildconfig.ini -d 128 -v UInt8 -f DEFAULT -i FromFile -o sift1b -a SPANN" to build the index.
 
-Another build and search combined executable is `ssdserving` (`./target/release/ssdserving`), which is used in the SPANN paper experiments (and `./target/release/spfresh <storePath>` for incremental SPFresh updates).
+Another build and search combined executable is SSDServing.exe which is used in the paper experiments.
 
-For sift1b dataset, use the default configuration below (buildconfig.ini) and run `./target/release/ssdserving buildconfig.ini`:
+For sift1b dataset, use the default configuration below (buildconfig.ini) and run .\SSDServing.exe buildconfig.ini:
 ```
 [Base]
 ValueType=UInt8
@@ -121,11 +128,11 @@ IndexAlgoType=BKT
 Dim=128
 VectorPath=sift1b/base.1B.u8bin
 VectorType=DEFAULT
-QueryPath==sift1b/query.public.10K.u8bin
+QueryPath=sift1b/query.public.10K.u8bin
 QueryType=DEFAULT
-WarmupPath==sift1b/query.public.10K.u8bin
+WarmupPath=sift1b/query.public.10K.u8bin
 WarmupType=DEFAULT
-TruthPath==sift1b/public_query_gt100.bin
+TruthPath=sift1b/public_query_gt100.bin
 TruthType=DEFAULT
 IndexDirectory=sift1b
 
@@ -177,7 +184,7 @@ SearchPostingPageLimit=3
 
 ```
 
-For sift1m dataset, use the default configuration below (buildconfig.ini) and run `./target/release/ssdserving buildconfig.ini`:
+For sift1m dataset, use the default configuration below (buildconfig.ini) and run .\SSDServing.exe buildconfig.ini:
 ```
 [Base]
 ValueType=Float
@@ -243,22 +250,8 @@ SearchPostingPageLimit=12
 
 ### **Local SPFresh version tracking**
 
-Non-TiKV dynamic storage uses `LocalVersionMap` with the same serialized ID and
-version format as before. In non-MSVC builds with TBB enabled, version reads,
-updates, and erases use concurrent-hash-map accessors. Membership checks use a
-segmented atomic bitmap for nonnegative 32-bit IDs; negative and wider IDs use
-the concurrent map. Lazy 8 KiB pages each cover 65,536 IDs, with a 512 KiB
-directory on 64-bit platforms.
-
-The bitmap tracks presence, not version values. Same-key accessors synchronize
-map and bitmap updates; striped operation gates protect whole-table maintenance
-and page reclamation. This is not a globally lock-free map. Other builds retain
-the locked fallback. Existing version-map files need no conversion: loading
-reconstructs the bitmap.
-
-Dynamic search skips already accepted duplicate candidates before local
-membership checks without inserting unseen IDs into the deduper. The existing
-TiKV visibility path and merge accounting remain unchanged.
+Implementation details and validation limits are in the
+[local version-map developer note](development/LocalVersionMap.md).
 
 ### **Global RaBitQ Quantizer**
 
@@ -271,7 +264,7 @@ workflow. For 128-dimensional SIFT vectors, the encoded `UInt8` vectors use
 Train and encode SIFT1M:
 
 ```bash
-./target/release/quantizer \
+Release/quantizer \
   -d 128 -v Float -f XVEC \
   -i sift1m/sift_base.fvecs \
   -o sift1m/sift_base.rabitq3.u8bin \
@@ -371,11 +364,11 @@ See [`RaBitQ_Global_Quantizer.md`](RaBitQ_Global_Quantizer.md) and
 `Script_AE/iniFile/build_SPANN_sift1m_rabitq3_global.ini`.
 
 ### **Quantizer Training and Quantizing Vectors**
-> Use `./target/release/quantizer` to train `PQQuantizer`, `OPQQuantizer`, or `RaBitQQuantizer` and output quantizer models & quantized vectors:
+> Use Quantizer.exe to train PQQuantizer and output quantizer & quantized vectors:
 
   ```bash
   Usage:
-  ./target/release/quantizer [options]
+  ./Quantizer [options]
   Options:
   -d, --dimension <value>                 Dimension of vector.
   -v, --vectortype <value>                Input vector data type. Default is float.
@@ -455,7 +448,7 @@ Note that `num_codebooks*codebook_dim=full_dim`. The current PQ implementation o
 ### **Server**
 ```bash
 Usage:
-./target/release/server [options]
+./Server [options]
 Options: 
   -m, --mode <value>              Service mode, interactive or socket.
   -c, --config <value>            Configure file of the index
@@ -482,7 +475,7 @@ IndexFolder=BKT_gist
 ### **Client**
 ```bash
 Usage:
-./target/release/client [options]
+./Client [options]
 Options:
 -s, --server                       Server address
 -p, --port                         Server port
@@ -494,7 +487,7 @@ Options:
 ### **Aggregator**
 ```bash
 Usage:
-./target/release/aggregator [-c Aggregator.ini]
+./Aggregator
 
 Write Aggregator.ini as follows:
 

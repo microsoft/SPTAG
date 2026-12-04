@@ -518,6 +518,7 @@ fn test_w3_real_spfresh_fileio_inplace_steadystate_and_wal_recovery_e2e() {
         opts.build_ssd_index = true;
         opts.update = true;
         opts.enable_wal = true;
+        opts.disable_checkpoint = false;
         opts.persistent_buffer_path = wal_dir.to_string_lossy().into_owned();
         opts.ratio = 0.15;
         opts.replica_count = 4;

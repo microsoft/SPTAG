@@ -1,12 +1,22 @@
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use crate::Core::{
-    DimensionType, ErrorCode, IQuantizer, QuantizerType, SptagResult, VectorElement,
-    VectorValueType,
+    DimensionType, DistCalcMethod, ErrorCode, IQuantizer, QuantizerType, SptagResult,
+    VectorElement, VectorValueType,
 };
-use crate::Core::Common::compute_l2_distance;
+use crate::Core::Common::{compute_distance, compute_l2_distance};
 use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+#[inline]
+fn decode_dist_calc_method(raw: u8) -> SptagResult<DistCalcMethod> {
+    match raw {
+        0 => Ok(DistCalcMethod::L2),
+        1 => Ok(DistCalcMethod::Cosine),
+        2 => Ok(DistCalcMethod::InnerProduct),
+        _ => Err(ErrorCode::FailedParseValue),
+    }
+}
 
 #[inline]
 pub(crate) fn slice_as_elements<T: VectorElement>(bytes: &[u8], count: usize) -> Cow<'_, [T]> {
@@ -49,8 +59,9 @@ pub struct PQQuantizer<T: VectorElement> {
     dim_per_subvector: DimensionType,
     block_size: usize,
     enable_adc: AtomicBool,
+    dist_calc_method: DistCalcMethod,
     codebooks: Vec<T>,
-    l2_distance_tables: Vec<f32>,
+    distance_tables: Vec<f32>,
 }
 
 impl<T: VectorElement> PQQuantizer<T> {
@@ -60,6 +71,24 @@ impl<T: VectorElement> PQQuantizer<T> {
         dim_per_subvector: DimensionType,
         enable_adc: bool,
         codebooks: Vec<T>,
+    ) -> SptagResult<Self> {
+        Self::new_with_dist(
+            num_subvectors,
+            ks_per_subvector,
+            dim_per_subvector,
+            enable_adc,
+            codebooks,
+            DistCalcMethod::L2,
+        )
+    }
+
+    pub fn new_with_dist(
+        num_subvectors: DimensionType,
+        ks_per_subvector: usize,
+        dim_per_subvector: DimensionType,
+        enable_adc: bool,
+        codebooks: Vec<T>,
+        dist_calc_method: DistCalcMethod,
     ) -> SptagResult<Self> {
         if num_subvectors <= 0
             || ks_per_subvector == 0
@@ -93,8 +122,9 @@ impl<T: VectorElement> PQQuantizer<T> {
             dim_per_subvector,
             block_size,
             enable_adc: AtomicBool::new(enable_adc),
+            dist_calc_method,
             codebooks,
-            l2_distance_tables: vec![0.0_f32; table_len],
+            distance_tables: vec![0.0_f32; table_len],
         };
         quantizer.initialize_distance_tables();
         Ok(quantizer)
@@ -105,18 +135,34 @@ impl<T: VectorElement> PQQuantizer<T> {
         let ks = self.ks_per_subvector;
         let d_sub = self.dim_per_subvector as usize;
         let blk = self.block_size;
+        let base_sq = (T::base_value() as f32) * (T::base_value() as f32);
 
         for i in 0..m {
             let cb_base = i * ks * d_sub;
             let tbl_base = i * blk;
-            for j in 0..ks {
-                let row_j = &self.codebooks[cb_base + j * d_sub..cb_base + (j + 1) * d_sub];
-                self.l2_distance_tables[tbl_base + j * ks + j] = 0.0;
-                for k in (j + 1)..ks {
-                    let row_k = &self.codebooks[cb_base + k * d_sub..cb_base + (k + 1) * d_sub];
-                    let dist = compute_l2_distance(row_j, row_k);
-                    self.l2_distance_tables[tbl_base + j * ks + k] = dist;
-                    self.l2_distance_tables[tbl_base + k * ks + j] = dist;
+            if self.dist_calc_method == DistCalcMethod::L2 {
+                for j in 0..ks {
+                    let row_j = &self.codebooks[cb_base + j * d_sub..cb_base + (j + 1) * d_sub];
+                    self.distance_tables[tbl_base + j * ks + j] = 0.0;
+                    for k in (j + 1)..ks {
+                        let row_k =
+                            &self.codebooks[cb_base + k * d_sub..cb_base + (k + 1) * d_sub];
+                        let dist = compute_l2_distance(row_j, row_k);
+                        self.distance_tables[tbl_base + j * ks + k] = dist;
+                        self.distance_tables[tbl_base + k * ks + j] = dist;
+                    }
+                }
+            } else {
+                for j in 0..ks {
+                    let row_j = &self.codebooks[cb_base + j * d_sub..cb_base + (j + 1) * d_sub];
+                    for k in j..ks {
+                        let row_k =
+                            &self.codebooks[cb_base + k * d_sub..cb_base + (k + 1) * d_sub];
+                        let val =
+                            base_sq - compute_distance(row_j, row_k, self.dist_calc_method);
+                        self.distance_tables[tbl_base + j * ks + k] = val;
+                        self.distance_tables[tbl_base + k * ks + j] = val;
+                    }
                 }
             }
         }
@@ -149,7 +195,12 @@ impl<T: VectorElement> PQQuantizer<T> {
 
     #[inline]
     pub fn l2_distance_tables(&self) -> &[f32] {
-        &self.l2_distance_tables
+        &self.distance_tables
+    }
+
+    #[inline]
+    pub fn dist_calc_method(&self) -> DistCalcMethod {
+        self.dist_calc_method
     }
 
     /// Writes the inner PQ body (without the 2-byte `QuantizerType` + `VectorValueType` prefix).
@@ -158,6 +209,7 @@ impl<T: VectorElement> PQQuantizer<T> {
         writer.write_i32::<LittleEndian>(self.ks_per_subvector as i32)?;
         writer.write_i32::<LittleEndian>(self.dim_per_subvector)?;
         writer.write_all(bytemuck::cast_slice(&self.codebooks))?;
+        writer.write_u8(self.dist_calc_method as u8)?;
         Ok(())
     }
 
@@ -179,8 +231,17 @@ impl<T: VectorElement> PQQuantizer<T> {
 
         let mut codebooks = vec![T::zeroed(); total_elems];
         reader.read_exact(bytemuck::cast_slice_mut(&mut codebooks))?;
+        let dist_raw = reader.read_u8()?;
+        let dist_calc_method = decode_dist_calc_method(dist_raw)?;
 
-        Self::new(num_subvectors, ks, dim_per_subvector, false, codebooks)
+        Self::new_with_dist(
+            num_subvectors,
+            ks,
+            dim_per_subvector,
+            false,
+            codebooks,
+            dist_calc_method,
+        )
     }
 
     /// Loads the PQ body from a byte slice (after the 2-byte header) and returns `(Self, bytes_read)`.
@@ -206,8 +267,11 @@ impl<T: VectorElement> PQQuantizer<T> {
         let cb_bytes = total_elems
             .checked_mul(std::mem::size_of::<T>())
             .ok_or(ErrorCode::MemoryOverFlow)?;
-        let total_bytes = HEADER_BYTES
+        let cb_end = HEADER_BYTES
             .checked_add(cb_bytes)
+            .ok_or(ErrorCode::MemoryOverFlow)?;
+        let total_bytes = cb_end
+            .checked_add(std::mem::size_of::<DistCalcMethod>())
             .ok_or(ErrorCode::MemoryOverFlow)?;
 
         if bytes.len() < total_bytes {
@@ -216,9 +280,17 @@ impl<T: VectorElement> PQQuantizer<T> {
 
         let mut codebooks = vec![T::zeroed(); total_elems];
         bytemuck::cast_slice_mut::<T, u8>(&mut codebooks)
-            .copy_from_slice(&bytes[HEADER_BYTES..total_bytes]);
+            .copy_from_slice(&bytes[HEADER_BYTES..cb_end]);
+        let dist_calc_method = decode_dist_calc_method(bytes[cb_end])?;
 
-        let quantizer = Self::new(num_subvectors, ks, dim_per_subvector, false, codebooks)?;
+        let quantizer = Self::new_with_dist(
+            num_subvectors,
+            ks,
+            dim_per_subvector,
+            false,
+            codebooks,
+            dist_calc_method,
+        )?;
         Ok((quantizer, total_bytes))
     }
 }
@@ -236,7 +308,7 @@ impl<T: VectorElement> IQuantizer for PQQuantizer<T> {
             let j = p_x[i] as usize;
             let k = p_y[i] as usize;
             debug_assert!(j < self.ks_per_subvector && k < self.ks_per_subvector);
-            out += self.l2_distance_tables[self.dist_index_calc(i, j, k)];
+            out += self.distance_tables[self.dist_index_calc(i, j, k)];
         }
         out
     }
@@ -263,14 +335,45 @@ impl<T: VectorElement> IQuantizer for PQQuantizer<T> {
         }
     }
 
-    fn cosine_distance_sdc(&self, _p_x: &[u8], _p_y: &[u8]) -> f32 {
-        tracing::error!("PQQuantizer does not support CosineDistanceSDC");
-        0.0
+    #[inline]
+    fn cosine_distance_sdc(&self, p_x: &[u8], p_y: &[u8]) -> f32 {
+        let m = self.num_subvectors as usize;
+        assert!(
+            p_x.len() >= m && p_y.len() >= m,
+            "PQ SDC code buffer shorter than num_subvectors"
+        );
+        let mut out = 0.0_f32;
+        for i in 0..m {
+            let j = p_x[i] as usize;
+            let k = p_y[i] as usize;
+            debug_assert!(j < self.ks_per_subvector && k < self.ks_per_subvector);
+            out += self.distance_tables[self.dist_index_calc(i, j, k)];
+        }
+        let base_sq = (T::base_value() as f32) * (T::base_value() as f32);
+        base_sq - out
     }
 
-    fn cosine_distance(&self, _p_query_or_code: &[u8], _p_stored_code: &[u8]) -> f32 {
-        tracing::error!("PQQuantizer does not support CosineDistance");
-        0.0
+    #[inline]
+    fn cosine_distance(&self, p_query_or_code: &[u8], p_stored_code: &[u8]) -> f32 {
+        if self.get_enable_adc() {
+            let m = self.num_subvectors as usize;
+            let ks = self.ks_per_subvector;
+            assert!(
+                p_query_or_code.len() >= m * ks * std::mem::size_of::<f32>()
+                    && p_stored_code.len() >= m,
+                "PQ ADC buffer size mismatch"
+            );
+            let mut out = 0.0_f32;
+            for (i, &code_byte) in p_stored_code.iter().take(m).enumerate() {
+                let code = code_byte as usize;
+                debug_assert!(code < ks);
+                out += read_f32_le_at(p_query_or_code, i * ks + code);
+            }
+            let base_sq = (T::base_value() as f32) * (T::base_value() as f32);
+            base_sq - out
+        } else {
+            self.cosine_distance_sdc(p_query_or_code, p_stored_code)
+        }
     }
 
     fn quantize_vector(&self, raw_vec: &[u8], vec_out: &mut [u8], adc: bool) {
@@ -289,14 +392,19 @@ impl<T: VectorElement> IQuantizer for PQQuantizer<T> {
                 vec_out.len() >= m * ks * std::mem::size_of::<f32>(),
                 "PQ ADC vec_out buffer too small"
             );
+            let base_sq = (T::base_value() as f32) * (T::base_value() as f32);
             let mut tbl_idx = 0usize;
             for i in 0..m {
                 let subvec = &vec_elems[i * d_sub..(i + 1) * d_sub];
                 let cb_sub_base = i * ks * d_sub;
                 for j in 0..ks {
                     let cb = &self.codebooks[cb_sub_base + j * d_sub..cb_sub_base + (j + 1) * d_sub];
-                    let dist = compute_l2_distance(subvec, cb);
-                    write_f32_le_at(vec_out, tbl_idx, dist);
+                    let val = if self.dist_calc_method == DistCalcMethod::L2 {
+                        compute_l2_distance(subvec, cb)
+                    } else {
+                        base_sq - compute_distance(subvec, cb, self.dist_calc_method)
+                    };
+                    write_f32_le_at(vec_out, tbl_idx, val);
                     tbl_idx += 1;
                 }
             }
@@ -372,7 +480,8 @@ impl<T: VectorElement> IQuantizer for PQQuantizer<T> {
             + std::mem::size_of::<VectorValueType>()
             + std::mem::size_of::<DimensionType>()
             + std::mem::size_of::<i32>()
-            + std::mem::size_of::<DimensionType>();
+            + std::mem::size_of::<DimensionType>()
+            + std::mem::size_of::<DistCalcMethod>();
         (header_bytes + cb_bytes) as u64
     }
 
