@@ -13,8 +13,10 @@
       "linux-feature-matrix",
       "pr-ab-perf-gate"
     ],
-    "default_model": "openai/gpt-4.1-mini",
-    "fallback_models": ["openai/gpt-4o-mini"],
+    "backend": "auto",
+    "copilot_model": "",
+    "default_model": "gpt-4.1-mini",
+    "fallback_models": ["gpt-4o-mini"],
     "llm_unavailable_policy": "fail"
   },
   "default_ab_rules": [

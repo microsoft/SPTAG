@@ -278,7 +278,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-      models: read
+      copilot-requests: write
     env:
       NEEDS_JSON: ${{ toJSON(needs) }}
     steps:
@@ -293,6 +293,16 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: base-policy
+
+      - name: Set up Node.js and GitHub Copilot CLI
+        if: ${{ vars.AI_MERGE_API_URL == '' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install GitHub Copilot CLI
+        if: ${{ vars.AI_MERGE_API_URL == '' }}
+        run: npm install -g @github/copilot
 
       - name: Download benchmark artifacts
         uses: actions/download-artifact@v4
@@ -317,6 +327,7 @@ jobs:
       - name: Run instruction-driven AI audit and unattended auto-merge
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
           AUTOMERGE_TOKEN: ${{ secrets.AUTOMERGE_TOKEN }}
           AI_MERGE_API_URL: ${{ vars.AI_MERGE_API_URL }}
           AI_MERGE_API_KEY: ${{ secrets.AI_MERGE_API_KEY }}

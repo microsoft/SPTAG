@@ -361,6 +361,21 @@ SiftLifecycleTest
             self.assertFalse(held_verdict["can_automerge"])
             self.assertIn("hold", held_verdict["skip_merge_reason"])
 
+            # 4. Copilot CLI backend runs in pure text mode (-s --no-ask-user, no --allow-tool)
+            #    and strips empty COPILOT_GITHUB_TOKEN so GITHUB_TOKEN is used cleanly.
+            completed_fake = mock.Mock(returncode=0, stdout=mock_approve, stderr="")
+            with mock.patch("shutil.which", return_value="/usr/bin/copilot"), \
+                 mock.patch("subprocess.run", return_value=completed_fake) as sub_mock, \
+                 mock.patch.dict("os.environ", {"GITHUB_TOKEN": "gh-tok", "COPILOT_GITHUB_TOKEN": ""}):
+                parsed_cli = ai_merge_gate.call_copilot_cli([
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": "usr"},
+                ])
+            self.assertEqual(parsed_cli["verdict"], "APPROVE")
+            called_cmd = sub_mock.call_args[0][0]
+            self.assertEqual(called_cmd, ["/usr/bin/copilot", "-s", "--no-ask-user"])
+            self.assertNotIn("COPILOT_GITHUB_TOKEN", sub_mock.call_args[1]["env"])
+
 
 if __name__ == "__main__":
     unittest.main()

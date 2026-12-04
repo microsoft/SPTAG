@@ -21,7 +21,7 @@ external infrastructure:
 | `linux-asan` | AddressSanitizer (`USE_ASAN=ON`) build and execution across concurrent map, helper, and dynamic-layer `FILEIO` grow/shrink/merge workloads to catch heap/stack overflows and use-after-free bugs |
 | `linux-feature-matrix` | Parallel feature builds and tests for **`TIKV=ON`** (`TiKVIOTest` + `DynamicLayerTest` mock cluster/routing suite with regenerated `kvproto`) and **`RABITQ=ON`** (`RaBitQQuantizerTest`) |
 | `pr-ab-perf-gate` | Checks out both PR `base` and `head` on the same VM, runs interleaved `SPFreshTest/BenchmarkFromConfig` trials across **FILEIO Layer 1** and **FILEIO Layer 2**, enforces Recall@5 and telemetry invariants, checks QPS / P95 latency / insert throughput ratios, and publishes a Base-vs-PR Markdown table to the GitHub Actions Summary |
-| `ai-merge-gate` | Audits all CI job results and benchmark JSON artifacts against [`.github/ci-merge-instructions.md`](../.github/ci-merge-instructions.md) and [`Tools/ci/gate-policy.json`](../Tools/ci/gate-policy.json) via GitHub Models (or custom OpenAI/Azure endpoints), posts a sticky PR review report, and **automatically merges passing PRs** pinned to `head_sha` |
+| `ai-merge-gate` | Audits all CI job results and benchmark JSON artifacts against [`.github/ci-merge-instructions.md`](../.github/ci-merge-instructions.md) and [`Tools/ci/gate-policy.json`](../Tools/ci/gate-policy.json) via **GitHub Copilot CLI** (`copilot-requests: write`) or custom OpenAI/Azure AI Foundry endpoints, posts a sticky PR review report, and **automatically merges passing PRs** pinned to `head_sha` |
 
 ## 2. Tier 2: Self-Hosted Real SIFT Performance Gate (`sift-benchmark.yml`)
 
@@ -153,10 +153,12 @@ Unattended PR review and auto-merge is controlled by two human-editable files:
 ### LLM & GitHub Permissions Setup
 
 - **Zero-config default**: `ai-merge-gate` uses GitHub Actions' built-in
-  `GITHUB_TOKEN` with `permissions: models: read` to call **GitHub Models**
-  (`https://models.github.ai/inference/chat/completions`).
-- **Custom OpenAI / Azure OpenAI override (optional)**: set repository variables
-  `AI_MERGE_API_URL`, `AI_MERGE_MODEL` and secret `AI_MERGE_API_KEY`.
+  `GITHUB_TOKEN` with `permissions: copilot-requests: write` to invoke
+  **GitHub Copilot CLI** (`@github/copilot` in non-interactive `-s --no-ask-user`
+  mode with zero tool permissions). If org policy requires a user-billed token,
+  set secret `COPILOT_GITHUB_TOKEN` (fine-grained PAT with `Copilot Requests`).
+- **Custom OpenAI / Azure AI Foundry override (optional)**: set repository
+  variables `AI_MERGE_API_URL`, `AI_MERGE_MODEL` and secret `AI_MERGE_API_KEY`.
 - **Enabling unattended PR merge**:
   1. In **`Settings -> General`**, enable **`Allow auto-merge`**.
   2. In **`Settings -> Actions -> General -> Workflow permissions`**, select

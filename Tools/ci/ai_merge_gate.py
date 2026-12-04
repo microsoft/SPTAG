@@ -9,9 +9,11 @@ Combines:
    + benchmark report failure lists) so an LLM can NEVER approve a broken build,
    ASAN failure, or recall violation.
 2. Customizable natural-language AI audit (`.github/ci-merge-instructions.md`)
-   via GitHub Models (`GITHUB_TOKEN` with `models: read`, zero external secrets)
-   or any OpenAI / Azure OpenAI compatible endpoint (`AI_MERGE_API_URL`,
-   `AI_MERGE_API_KEY`, `AI_MERGE_MODEL`).
+   via **GitHub Copilot CLI** (`@github/copilot` with built-in `GITHUB_TOKEN`
+   and `permissions: copilot-requests: write`, or `COPILOT_GITHUB_TOKEN`,
+   executed with zero tool permissions for sandbox safety) OR any OpenAI /
+   Azure AI Foundry compatible HTTP endpoint (`AI_MERGE_API_URL` +
+   `AI_MERGE_API_KEY`).
 3. Sticky PR audit comment (`<!-- sptag-ai-merge-gate -->`) and unattended
    commit-pinned squash/merge (`sha=head_sha`) when all hard & AI checks pass.
 """
@@ -21,6 +23,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -29,7 +33,6 @@ import urllib.request
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_INSTRUCTIONS = REPO_ROOT / ".github/ci-merge-instructions.md"
 DEFAULT_POLICY = REPO_ROOT / "Tools/ci/gate-policy.json"
-GITHUB_MODELS_URL = "https://models.github.ai/inference/chat/completions"
 GITHUB_API_URL = "https://api.github.com"
 STICKY_MARKER = "<!-- sptag-ai-merge-gate -->"
 SENSITIVE_POLICY_PATHS = (
@@ -159,8 +162,48 @@ def build_llm_messages(instructions_text, audit_payload):
     ]
 
 
+def call_copilot_cli(messages, *, copilot_bin="copilot", model="", timeout_seconds=180):
+    """Run GitHub Copilot CLI programmatically in pure text-only mode (no tool access)."""
+    exe = shutil.which(copilot_bin)
+    if not exe:
+        raise RuntimeError(
+            f"Copilot CLI executable '{copilot_bin}' not found in PATH. "
+            "Install with `npm install -g @github/copilot` or configure AI_MERGE_API_URL + AI_MERGE_API_KEY."
+        )
+    combined_prompt = (
+        f"{messages[0]['content']}\n\n"
+        f"{messages[1]['content']}\n\n"
+        "IMPORTANT: Do NOT call any tools or read any files; all required evidence is inline above. "
+        "Output ONLY the raw JSON object."
+    )
+    cmd = [exe, "-s", "--no-ask-user"]
+    if model:
+        cmd.extend(["--model", model])
+
+    env = os.environ.copy()
+    # Remove empty COPILOT_GITHUB_TOKEN so Copilot CLI falls back cleanly to GITHUB_TOKEN
+    if not env.get("COPILOT_GITHUB_TOKEN", "").strip():
+        env.pop("COPILOT_GITHUB_TOKEN", None)
+
+    proc = subprocess.run(
+        cmd,
+        input=combined_prompt,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=timeout_seconds,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[:600]
+        raise RuntimeError(f"copilot CLI exited with {proc.returncode}: {detail}")
+    parsed = extract_json_object(proc.stdout)
+    parsed["model"] = f"github-copilot-cli{f' ({model})' if model else ''}"
+    return parsed
+
+
 def call_chat_completion(messages, *, api_url, api_key, models, timeout_seconds=90):
-    """Call GitHub Models or OpenAI/Azure OpenAI chat completions endpoint."""
+    """Call OpenAI / Azure AI Foundry / Azure OpenAI chat completions endpoint."""
     last_error = None
     for model_name in models:
         payload = {
@@ -173,12 +216,10 @@ def call_chat_completion(messages, *, api_url, api_key, models, timeout_seconds=
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
-        if ".openai.azure.com" in api_url:
+        if ".openai.azure.com" in api_url or ".services.ai.azure.com" in api_url:
             headers["api-key"] = api_key
         else:
             headers["Authorization"] = f"Bearer {api_key}"
-        if "models.github.ai" in api_url:
-            headers["X-GitHub-Api-Version"] = "2022-11-28"
 
         req = urllib.request.Request(
             api_url,
@@ -196,7 +237,6 @@ def call_chat_completion(messages, *, api_url, api_key, models, timeout_seconds=
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:500]
             last_error = f"HTTP {exc.code} from {api_url} (model={model_name}): {detail}"
-            # Do not retry other models on auth/permission errors unless 404/429/400 model name
             if exc.code in (401, 403):
                 break
         except Exception as exc:  # pylint: disable=broad-except
@@ -517,24 +557,23 @@ def main(argv=None):
         ai_result = extract_json_object(args.mock_llm_response)
         ai_result["model"] = "mock-llm"
     else:
-        api_url = os.environ.get("AI_MERGE_API_URL") or GITHUB_MODELS_URL
-        api_key = (
-            os.environ.get("AI_MERGE_API_KEY")
-            or os.environ.get("MODELS_TOKEN")
-            or os.environ.get("GITHUB_TOKEN")
-            or ""
-        )
-        primary_model = os.environ.get("AI_MERGE_MODEL") or automerge_cfg.get("default_model", "openai/gpt-4.1-mini")
-        models = [primary_model] + [
-            m for m in automerge_cfg.get("fallback_models", ["openai/gpt-4o-mini"])
-            if m != primary_model
-        ]
-        if not api_key:
-            llm_error = "No AI_MERGE_API_KEY or GITHUB_TOKEN available for LLM audit."
-        else:
+        messages = build_llm_messages(instructions_text, audit_payload)
+        api_url = (os.environ.get("AI_MERGE_API_URL") or "").strip()
+        api_key = (os.environ.get("AI_MERGE_API_KEY") or "").strip()
+        if api_url and api_key:
+            primary_model = os.environ.get("AI_MERGE_MODEL") or automerge_cfg.get("default_model", "gpt-4.1-mini")
+            models = [primary_model] + [
+                m for m in automerge_cfg.get("fallback_models", ["gpt-4o-mini"])
+                if m != primary_model
+            ]
             try:
-                messages = build_llm_messages(instructions_text, audit_payload)
                 ai_result = call_chat_completion(messages, api_url=api_url, api_key=api_key, models=models)
+            except Exception as exc:  # pylint: disable=broad-except
+                llm_error = str(exc)
+        else:
+            copilot_model = (os.environ.get("AI_MERGE_MODEL") or automerge_cfg.get("copilot_model") or "").strip()
+            try:
+                ai_result = call_copilot_cli(messages, model=copilot_model)
             except Exception as exc:  # pylint: disable=broad-except
                 llm_error = str(exc)
 
@@ -544,8 +583,9 @@ def main(argv=None):
             hard_warnings.append(f"AI model unavailable ({llm_error}); used deterministic gate-policy fallback.")
         else:
             hard_blocking.append(
-                f"AI model audit unavailable ({llm_error}). Configure GitHub Models (`models: read`) "
-                "or set secret `AI_MERGE_API_KEY` (or set `llm_unavailable_policy` to `fallback-deterministic`)."
+                f"AI model audit unavailable ({llm_error}). Ensure org policy allows Copilot CLI with "
+                "`copilot-requests: write` (or set secret `COPILOT_GITHUB_TOKEN` or `AI_MERGE_API_URL` + `AI_MERGE_API_KEY`, "
+                "or set `llm_unavailable_policy` to `fallback-deterministic`)."
             )
 
     decision = combine_final_decision(hard_blocking, hard_warnings, ai_result, policy, pr_meta)
