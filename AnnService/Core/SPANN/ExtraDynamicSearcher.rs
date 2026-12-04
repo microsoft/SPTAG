@@ -298,7 +298,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
 
     #[inline]
     fn io_timeout(&self) -> Duration {
-        let opts = self.parent.get_options_snapshot();
+        let opts = self.parent.options_ref();
         if opts.io_timeout > 0 {
             Duration::from_secs(opts.io_timeout as u64)
         } else {
@@ -308,7 +308,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
 
     #[inline]
     fn db_key(&self, posting_id: SizeType) -> SizeType {
-        let opts = self.parent.get_options_snapshot();
+        let opts = self.parent.options_ref();
         if !opts.share_db || self.layer == 0 {
             return posting_id;
         }
@@ -319,7 +319,17 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
 
     #[inline]
     fn db_keys(&self, posting_ids: &[SizeType]) -> Vec<SizeType> {
-        posting_ids.iter().map(|&pid| self.db_key(pid)).collect()
+        let opts = self.parent.options_ref();
+        if !opts.share_db || self.layer == 0 {
+            return posting_ids.to_vec();
+        }
+        let layers_cap = opts.layers.max(1) as i64;
+        let max_id_safe = (opts.max_id.max(1) as i64).min((SizeType::MAX as i64) / layers_cap);
+        let offset = max_id_safe * (self.layer as i64);
+        posting_ids
+            .iter()
+            .map(|&pid| (offset + (pid as i64)) as SizeType)
+            .collect()
     }
 
     fn refresh_limits_from_options(&self, opts: &mut Options) {
@@ -379,7 +389,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         if *self.pool_initialized.lock() {
             return;
         }
-        let opts = self.parent.get_options_snapshot();
+        let opts = self.parent.options_ref();
         self.ensure_workers(opts.append_thread_num, opts.reassign_thread_num);
     }
 
@@ -401,7 +411,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
 
     #[inline]
     fn should_check_version_map_in_search(&self, check_version_map: bool) -> bool {
-        let opts = self.parent.get_options_snapshot();
+        let opts = self.parent.options_ref();
         if !(opts.storage == Storage::TIKVIO
             && opts.distributed_version_map
             && opts.search_check_version_map_only_layer0)
@@ -488,16 +498,16 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         stored_query_vec: &[u8],
         check_head_id: SizeType,
     ) -> SptagResult<(bool, Vec<BasicResult>)> {
-        let opts = self.parent.get_options_snapshot();
+        let opts = self.parent.options_ref();
         let cand_num = opts.internal_result_num.max(1) as usize;
         let max_replicas = opts.replica_count.max(1) as usize;
         let rng_factor = opts.rng_factor;
 
-        let mut qr = if let Some(q) = self.parent.quantizer() {
+        let mut qr = if let Some(q) = self.parent.quantizer_ref() {
             let mut rec = vec![0u8; q.reconstruct_size()];
             q.reconstruct_vector(stored_query_vec, &mut rec);
             let mut query = QueryResult::new(&rec, cand_num, false);
-            prepare_query_quantized_target(&mut query, &q);
+            prepare_query_quantized_target(&mut query, q);
             query
         } else {
             QueryResult::new(stored_query_vec, cand_num, false)
@@ -715,7 +725,9 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             return Ok(());
         }
 
-        let opts = self.parent.get_options_snapshot();
+        let opts = self.parent.options_ref();
+        let storage = opts.storage;
+        let use_multi_chunk = opts.use_multi_chunk_posting;
         let timeout = self.io_timeout();
         let posting_limit = self.posting_limit();
         let buffer_limit = self.buffer_limit();
@@ -733,9 +745,8 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 return Ok(());
             }
 
-            let lock_arc = self.rw_locks.get(head_id);
             let lock_wait_start = Instant::now();
-            let write_guard = lock_arc.write();
+            let write_guard = self.rw_locks.write(head_id);
             let lock_wait_us = lock_wait_start.elapsed().as_micros() as u64;
             IndexStats::hist_add(&self.stats.append_lock_wait_us, lock_wait_us);
             self.stats
@@ -749,7 +760,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
 
             let db_k = self.db_key(head_id);
             let io_start = Instant::now();
-            let merge_res = if opts.storage == Storage::TIKVIO && !opts.use_multi_chunk_posting {
+            let merge_res = if storage == Storage::TIKVIO && !use_multi_chunk {
                 self.db.merge_with_cas(db_k, append_posting, timeout)
             } else {
                 match self.db.merge(db_k, append_posting, timeout) {
@@ -794,7 +805,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             let posting_bytes = match merge_res {
                 Ok(sz) => {
                     let io_us = io_start.elapsed().as_micros() as u64;
-                    if opts.storage == Storage::TIKVIO && opts.use_multi_chunk_posting {
+                    if storage == Storage::TIKVIO && use_multi_chunk {
                         IndexStats::hist_add(&self.stats.mc_append_us, io_us);
                         self.stats
                             .mc_append_total_us
@@ -835,7 +846,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                         }
                         let sub_bytes = &append_posting[..cand_fill * vec_info_size];
                         let sub_ok =
-                            if opts.storage == Storage::TIKVIO && !opts.use_multi_chunk_posting {
+                            if storage == Storage::TIKVIO && !use_multi_chunk {
                                 self.db.merge_with_cas(db_k, sub_bytes, timeout).is_ok()
                             } else {
                                 self.db.merge(db_k, sub_bytes, timeout).is_ok()
@@ -910,50 +921,58 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         let posting_limit = self.posting_limit();
         let timeout = self.io_timeout();
 
-        let mut sorted_head_ids: Vec<SizeType> = head_appends.keys().copied().collect();
+        let mut sorted_head_ids: Vec<SizeType> = head_appends
+            .iter()
+            .filter_map(|(&hid, payload)| (!payload.is_empty()).then_some(hid))
+            .collect();
+        if sorted_head_ids.is_empty() {
+            return Ok(());
+        }
         sorted_head_ids.sort_unstable();
 
-        let mut lock_arcs = Vec::with_capacity(sorted_head_ids.len());
+        // Acquire write locks in canonical ascending deduplicated stripe order (deadlock-free & collision-safe).
+        let guards = self.rw_locks.write_many_ordered(&sorted_head_ids);
+
+        let mut keys: Vec<SizeType> = Vec::with_capacity(sorted_head_ids.len());
+        let mut values: Vec<Vec<u8>> = Vec::with_capacity(sorted_head_ids.len());
+        let mut missed_entries: Vec<(SizeType, Vec<u8>)> = Vec::new();
+
         for &hid in &sorted_head_ids {
-            lock_arcs.push((hid, self.rw_locks.get(hid)));
-        }
-
-        let mut keys: Vec<SizeType> = Vec::with_capacity(lock_arcs.len());
-        let mut values: Vec<Vec<u8>> = Vec::with_capacity(lock_arcs.len());
-        let mut guards: Vec<RwLockWriteGuard<'_, ()>> = Vec::with_capacity(lock_arcs.len());
-
-        for (hid, arc_lock) in &lock_arcs {
-            let Some(payload) = head_appends.get(hid) else {
+            let Some(payload) = head_appends.get(&hid) else {
                 continue;
             };
-            if payload.is_empty() {
-                continue;
-            }
-            let guard = arc_lock.write();
-            if !self.parent.contain_sample_in_layer(*hid, self.layer + 1) {
-                drop(guard);
+            if !self.parent.contain_sample_in_layer(hid, self.layer + 1) {
                 for entry in payload.chunks_exact(vec_info_size) {
                     let (vid, ver, _) = parse_entry(entry, vec_data_size);
                     if vid >= 0 && self.version_map.get_version(vid) == ver {
                         self.stats.head_miss.fetch_add(1, Ordering::Relaxed);
-                        self.reassign_async(entry.to_vec(), *hid, true);
+                        missed_entries.push((hid, entry.to_vec()));
                     }
                 }
                 continue;
             }
-            keys.push(*hid);
+            keys.push(hid);
             values.push(payload.clone());
-            guards.push(guard);
         }
 
         if keys.is_empty() {
+            drop(guards);
+            for (hid, entry) in missed_entries {
+                self.reassign_async(entry, hid, true);
+            }
             return Ok(());
         }
 
         let db_ks = self.db_keys(&keys);
-        match self.db.multi_merge(&db_ks, &values, timeout) {
+        let merge_outcome = self.db.multi_merge(&db_ks, &values, timeout);
+        drop(guards);
+
+        for (hid, entry) in missed_entries {
+            self.reassign_async(entry, hid, true);
+        }
+
+        match merge_outcome {
             Ok(posting_sizes) => {
-                drop(guards);
                 for (&hid, &pbytes) in keys.iter().zip(posting_sizes.iter()) {
                     IndexStats::hist_add(&self.stats.append_posting_bytes, pbytes as u64);
                     self.stats
@@ -975,8 +994,6 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 Ok(())
             }
             Err(ErrorCode::PostingOverFlow) => {
-                // Release batch locks and route each head through single-key CAS + overflow Split.
-                drop(guards);
                 for (hid, payload) in keys.into_iter().zip(values.into_iter()) {
                     let append_num = payload.len() / vec_info_size;
                     self.append(ws, hid, append_num, &payload, 0, disable_split)?;
@@ -1073,7 +1090,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         let vec_data_size = self.vec_data_size();
         let vec_info_size = self.vec_info_size();
         let head_vector = &head_entry[META_BYTES..META_BYTES + vec_data_size];
-        let opts = self.parent.get_options_snapshot();
+        let opts = self.parent.options_ref();
 
         let mut batch_reassign: HashMap<SizeType, Vec<u8>> = HashMap::new();
         let mut batch_reassign_count = 0usize;
@@ -1309,7 +1326,10 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         let posting_limit = self.posting_limit();
         let buffer_limit = self.buffer_limit();
         let timeout = self.io_timeout();
-        let opts = self.parent.get_options_snapshot();
+        let opts = self.parent.options_ref();
+        let one_cluster_cut_max = opts.one_cluster_cut_max;
+        let storage = opts.storage;
+        let disable_reassign = opts.disable_reassign;
 
         let mut new_heads_id: [SizeType; 2] = [-1, -1];
         let mut new_heads_vec: [Option<Vec<u8>>; 2] = [None, None];
@@ -1318,10 +1338,9 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
 
         {
             let _caller_guard = caller_guard;
-            let lock_arc = self.rw_locks.get(head_id);
             let _head_guard = if require_lock {
                 let wait_start = Instant::now();
-                let g = lock_arc.write();
+                let g = self.rw_locks.write(head_id);
                 let wait_us = wait_start.elapsed().as_micros() as u64;
                 IndexStats::hist_add(&self.stats.split_lock_wait_us, wait_us);
                 self.stats
@@ -1394,9 +1413,6 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             head_entry = resolved_head_entry;
 
             // Garbage collection fast path: live count shrunk below limit without splitting!
-            // When invoked synchronously from a hard backend `PostingOverFlow` where zero dead
-            // entries were reclaimed (`live_entries.len() >= raw_vec_count`), proceed with split
-            // so a backend byte cap tighter than `posting_limit` never spins in futile GC.
             if live_entries.len() < posting_limit
                 && (!force_on_overflow || live_entries.len() < raw_vec_count || live_entries.len() < 2)
             {
@@ -1413,11 +1429,11 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 return Ok(());
             }
 
-            let (num_clusters, counts, medoids, centers, local_indices) =
+            let (num_clusters, mut counts, medoids, centers, local_indices) =
                 self.run_two_means_on_live(&live_entries);
 
             if num_clusters <= 1 {
-                let cut = if opts.one_cluster_cut_max {
+                let cut = if one_cluster_cut_max {
                     posting_limit.min(live_entries.len())
                 } else {
                     1
@@ -1448,13 +1464,11 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 .compute_stored_distance(head_vec_slice, &centers[1]);
             let ks: [usize; 2] = if dist_c0 < dist_c1 { [1, 0] } else { [0, 1] };
 
-            // Pre-identify whether either cluster reuses `head_id` (`the_same_head`) and pre-acquire
-            // secondary posting write locks BEFORE mutating `db`, preventing partial split writes on contention!
             let mut same_head_cluster: Option<usize> = None;
             let mut candidate_head_vids: [SizeType; 2] = [-1, -1];
             let mut candidate_head_vers: [u8; 2] = [0, 0];
 
-            let (stored_vt, stored_dim) = if self.parent.quantizer().is_some() {
+            let (stored_vt, stored_dim) = if self.parent.quantizer_ref().is_some() {
                 (VectorValueType::UInt8, vec_data_size)
             } else {
                 (T::VALUE_TYPE, self.parent.feature_dim() as usize)
@@ -1482,37 +1496,135 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 }
             }
 
-            // Acquire secondary write locks for any `new_head_vid != head_id` in sorted order to avoid deadlock.
-            let mut other_vids: Vec<SizeType> = candidate_head_vids
-                .iter()
-                .copied()
-                .filter(|&v| v >= 0 && v != head_id)
-                .collect();
-            other_vids.sort_unstable();
-            other_vids.dedup();
+            let mut snapshot_vids: HashSet<SizeType> = HashSet::with_capacity(live_entries.len());
+            let mut built_plists: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+            let mut cluster_has_orig_head: [bool; 2] = [false, false];
 
-            let other_lock_arcs: Vec<(SizeType, Arc<RwLock<()>>)> = other_vids
-                .iter()
-                .map(|&v| (v, self.rw_locks.get(v)))
-                .collect();
-            let mut other_guards: Vec<RwLockWriteGuard<'_, ()>> =
-                Vec::with_capacity(other_lock_arcs.len());
-
-            for (_vid, arc_l) in &other_lock_arcs {
-                let mut acquired = None;
-                for attempt in 0..20 {
-                    if let Some(g) = arc_l.try_write() {
-                        acquired = Some(g);
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(2 * (attempt + 1)));
+            for &k in &ks {
+                if counts[k] == 0 {
+                    continue;
                 }
-                if let Some(g) = acquired {
-                    other_guards.push(g);
-                } else {
-                    drop(other_guards);
-                    self.split_async(head_id, raw_vec_count as i32);
-                    return Ok(());
+                let first = if k == 0 { 0 } else { counts[0] };
+                let mut plist = Vec::with_capacity((counts[k] + 1) * vec_info_size);
+                for j in 0..counts[k] {
+                    let entry = &live_entries[local_indices[first + j] as usize];
+                    let (vid, _, _) = parse_entry(entry, vec_data_size);
+                    snapshot_vids.insert(vid);
+                    if vid == head_id {
+                        cluster_has_orig_head[k] = true;
+                    }
+                    plist.extend_from_slice(entry);
+                }
+                built_plists[k] = plist;
+            }
+
+            // Phase-2 Lock Protocol:
+            // 1. Release Layer-L `head_id` lock BEFORE calling upper-layer `parent.add_head_index`
+            //    so Layer-L posting locks NEVER nest inside Layer-(L+1) locks (`m_data_add_lock` / upper postings).
+            // 2. Pre-write any brand-new child posting under its single stripe lock, then publish the new head
+            //    into `layer + 1` with ZERO Layer-L locks held (preserving zero visibility gap!).
+            // 3. Acquire `{head_id, candidate_head_vids}` in canonical ascending stripe order (`write_many_ordered`
+            //    — 0 `try_write` sleep-retry loops, 100% deadlock-free), forward any delta entries appended to
+            //    `head_id` during the unlocked window, and atomically commit/retire `head_id`.
+            drop(_head_guard);
+            drop(_caller_guard);
+
+            let mut pre_created: [bool; 2] = [false, false];
+            let dim = self.parent.feature_dim();
+            for &k in &ks {
+                if counts[k] == 0 || same_head_cluster == Some(k) {
+                    continue;
+                }
+                let new_head_vid = candidate_head_vids[k];
+                let new_head_ver = candidate_head_vers[k];
+                if new_head_vid < 0 || new_head_vid == head_id {
+                    continue;
+                }
+
+                let should_publish = {
+                    let _new_g = self.rw_locks.write(new_head_vid);
+                    if !self
+                        .parent
+                        .contain_sample_in_layer(new_head_vid, self.layer + 1)
+                    {
+                        if !posting_contains_head(&built_plists[k], new_head_vid, vec_info_size) {
+                            built_plists[k].extend_from_slice(&live_entries[medoids[k]]);
+                        }
+                        self.db
+                            .put(self.db_key(new_head_vid), &built_plists[k], timeout)?;
+                        self.head_vectors.insert(new_head_vid, centers[k].clone());
+                        true
+                    } else {
+                        false
+                    }
+                };
+
+                if should_publish {
+                    if let Err(err) = self.parent.add_head_index(
+                        &centers[k],
+                        new_head_vid,
+                        new_head_ver,
+                        dim,
+                        self.layer + 1,
+                        ws,
+                    ) {
+                        {
+                            let _cleanup_g = self.rw_locks.write(new_head_vid);
+                            self.head_vectors.remove(&new_head_vid);
+                            let _ = self.delete_posting_ignore_missing(new_head_vid);
+                        }
+                        for prev_k in 0..2 {
+                            if pre_created[prev_k] {
+                                let prev_vid = candidate_head_vids[prev_k];
+                                let _ = self.parent.delete_in_layer(prev_vid, self.layer + 1);
+                                let _cleanup_prev = self.rw_locks.write(prev_vid);
+                                self.head_vectors.remove(&prev_vid);
+                                let _ = self.delete_posting_ignore_missing(prev_vid);
+                            }
+                        }
+                        return Err(err);
+                    }
+                    pre_created[k] = true;
+                }
+            }
+
+            let mut commit_vids: Vec<SizeType> = Vec::with_capacity(3);
+            commit_vids.push(head_id);
+            for &v in &candidate_head_vids {
+                if v >= 0 && v != head_id {
+                    commit_vids.push(v);
+                }
+            }
+            let _commit_guards = self.rw_locks.write_many_ordered(&commit_vids);
+
+            if !self.parent.contain_sample_in_layer(head_id, self.layer + 1) {
+                return Ok(());
+            }
+
+            // Capture any live entries appended to `head_id` while `head_id` was unlocked during `add_head_index`.
+            let mut delta_entries: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+            if let Some(latest_bytes) = self.db.get(self.db_key(head_id), timeout)? {
+                for chunk in latest_bytes.chunks_exact(vec_info_size) {
+                    let (vid, ver, vec_slice) = parse_entry(chunk, vec_data_size);
+                    if vid < 0
+                        || snapshot_vids.contains(&vid)
+                        || self.version_map.deleted(vid)
+                        || self.version_map.get_version(vid) != ver
+                    {
+                        continue;
+                    }
+                    snapshot_vids.insert(vid);
+                    let best_k = match (counts[0] > 0, counts[1] > 0) {
+                        (true, true) => {
+                            let d0 = self.parent.compute_stored_distance(vec_slice, &centers[0]);
+                            let d1 = self.parent.compute_stored_distance(vec_slice, &centers[1]);
+                            if d0 <= d1 { 0 } else { 1 }
+                        }
+                        (true, false) => 0,
+                        _ => 1,
+                    };
+                    delta_entries[best_k].extend_from_slice(chunk);
+                    counts[best_k] += 1;
                 }
             }
 
@@ -1521,119 +1633,125 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 if counts[k] == 0 {
                     continue;
                 }
-                let first = if k == 0 { 0 } else { counts[0] };
-                let mut plist = Vec::with_capacity((counts[k] + 1) * vec_info_size);
-                let mut cluster_has_orig_head = false;
-                for j in 0..counts[k] {
-                    let entry = &live_entries[local_indices[first + j] as usize];
-                    let (vid, _, _) = parse_entry(entry, vec_data_size);
-                    if vid == head_id {
-                        cluster_has_orig_head = true;
-                    }
-                    plist.extend_from_slice(entry);
+                if !delta_entries[k].is_empty() {
+                    built_plists[k].extend_from_slice(&delta_entries[k]);
                 }
 
                 if same_head_cluster == Some(k) {
                     the_same_head = true;
                     new_heads_id[k] = head_id;
                     new_heads_vec[k] = Some(head_vec_slice.to_vec());
-                    if !cluster_has_orig_head {
-                        plist.extend_from_slice(&head_entry);
+                    if !cluster_has_orig_head[k]
+                        && !posting_contains_head(&built_plists[k], head_id, vec_info_size)
+                    {
+                        built_plists[k].extend_from_slice(&head_entry);
                     }
-                    self.db.put(self.db_key(head_id), &plist, timeout)?;
+                    self.db
+                        .put(self.db_key(head_id), &built_plists[k], timeout)?;
                     self.head_vectors.insert(head_id, head_vec_slice.to_vec());
                     self.stats.the_same_head_num.fetch_add(1, Ordering::Relaxed);
-                    new_posting_lists[k] = plist;
-                } else {
+                    new_posting_lists[k] = std::mem::take(&mut built_plists[k]);
+                } else if pre_created[k] {
                     let new_head_vid = candidate_head_vids[k];
-                    let new_head_ver = candidate_head_vers[k];
                     new_heads_id[k] = new_head_vid;
                     new_heads_vec[k] = Some(centers[k].clone());
 
-                    if self
-                        .parent
-                        .contain_sample_in_layer(new_head_vid, self.layer + 1)
-                    {
-                        // Existing head merge path
-                        let current_posting = self
-                            .db
-                            .get(self.db_key(new_head_vid), timeout)?
-                            .unwrap_or_default();
+                    // Re-read current posting of `new_head_vid` in case concurrent appends arrived after `add_head_index`.
+                    let cur_new = self
+                        .db
+                        .get(self.db_key(new_head_vid), timeout)?
+                        .unwrap_or_default();
+                    if !delta_entries[k].is_empty() || cur_new.len() != built_plists[k].len() {
                         let mut vid_set: HashSet<SizeType> = HashSet::new();
-                        let mut merged = Vec::new();
-                        let mut current_len = 0usize;
-                        let mut has_new_head = false;
-
-                        for entry in plist.chunks_exact(vec_info_size) {
+                        let mut merged =
+                            Vec::with_capacity(cur_new.len() + delta_entries[k].len());
+                        for entry in cur_new.chunks_exact(vec_info_size) {
+                            let (vid, ver, _) = parse_entry(entry, vec_data_size);
+                            if vid >= 0
+                                && !self.version_map.deleted(vid)
+                                && self.version_map.get_version(vid) == ver
+                                && vid_set.insert(vid)
+                            {
+                                merged.extend_from_slice(entry);
+                            }
+                        }
+                        for entry in delta_entries[k].chunks_exact(vec_info_size) {
                             let (vid, _, _) = parse_entry(entry, vec_data_size);
                             if vid_set.insert(vid) {
                                 merged.extend_from_slice(entry);
-                                current_len += 1;
-                                if vid == new_head_vid {
-                                    has_new_head = true;
-                                }
                             }
                         }
+                        let max_allowed = posting_limit + buffer_limit;
+                        let mut cur_len = merged.len() / vec_info_size;
+                        if cur_len > max_allowed && storage == Storage::FILEIO {
+                            merged.truncate(max_allowed * vec_info_size);
+                            cur_len = max_allowed;
+                        }
+                        self.db.put(self.db_key(new_head_vid), &merged, timeout)?;
+                        counts[k] = cur_len;
+                    }
+                    new_posting_lists[k] = std::mem::take(&mut built_plists[k]);
+                } else {
+                    // Existing head merge path
+                    let new_head_vid = candidate_head_vids[k];
+                    new_heads_id[k] = new_head_vid;
+                    new_heads_vec[k] = Some(centers[k].clone());
 
-                        if !has_new_head {
-                            let medoid_entry = &live_entries[medoids[k]];
-                            let mut prefixed =
-                                Vec::with_capacity(vec_info_size + merged.len());
-                            prefixed.extend_from_slice(medoid_entry);
-                            prefixed.extend_from_slice(&merged);
-                            merged = prefixed;
-                            vid_set.insert(new_head_vid);
+                    let current_posting = self
+                        .db
+                        .get(self.db_key(new_head_vid), timeout)?
+                        .unwrap_or_default();
+                    let mut vid_set: HashSet<SizeType> = HashSet::new();
+                    let mut merged = Vec::new();
+                    let mut current_len = 0usize;
+                    let mut has_new_head = false;
+
+                    for entry in built_plists[k].chunks_exact(vec_info_size) {
+                        let (vid, _, _) = parse_entry(entry, vec_data_size);
+                        if vid_set.insert(vid) {
+                            merged.extend_from_slice(entry);
+                            current_len += 1;
+                            if vid == new_head_vid {
+                                has_new_head = true;
+                            }
+                        }
+                    }
+
+                    if !has_new_head {
+                        let medoid_entry = &live_entries[medoids[k]];
+                        let mut prefixed = Vec::with_capacity(vec_info_size + merged.len());
+                        prefixed.extend_from_slice(medoid_entry);
+                        prefixed.extend_from_slice(&merged);
+                        merged = prefixed;
+                        vid_set.insert(new_head_vid);
+                        current_len += 1;
+                    }
+
+                    for entry in current_posting.chunks_exact(vec_info_size) {
+                        let (vid, ver, _) = parse_entry(entry, vec_data_size);
+                        if self.version_map.deleted(vid)
+                            || self.version_map.get_version(vid) != ver
+                        {
+                            continue;
+                        }
+                        if vid_set.insert(vid) {
+                            merged.extend_from_slice(entry);
                             current_len += 1;
                         }
-
-                        for entry in current_posting.chunks_exact(vec_info_size) {
-                            let (vid, ver, _) = parse_entry(entry, vec_data_size);
-                            if self.version_map.deleted(vid)
-                                || self.version_map.get_version(vid) != ver
-                            {
-                                continue;
-                            }
-                            if vid_set.insert(vid) {
-                                merged.extend_from_slice(entry);
-                                current_len += 1;
-                            }
-                        }
-
-                        let max_allowed = posting_limit + buffer_limit;
-                        if current_len > max_allowed && opts.storage == Storage::FILEIO {
-                            merged.truncate(max_allowed * vec_info_size);
-                            current_len = max_allowed;
-                        }
-
-                        self.db.put(self.db_key(new_head_vid), &merged, timeout)?;
-                        self.head_vectors.insert(new_head_vid, centers[k].clone());
-                        if current_len > posting_limit {
-                            self.split_async(new_head_vid, current_len as i32);
-                        }
-                        new_posting_lists[k] = plist;
-                    } else {
-                        // Ensure centroid is inside new posting
-                        if !posting_contains_head(&plist, new_head_vid, vec_info_size) {
-                            plist.extend_from_slice(&live_entries[medoids[k]]);
-                        }
-                        self.db.put(self.db_key(new_head_vid), &plist, timeout)?;
-                        self.head_vectors.insert(new_head_vid, centers[k].clone());
-
-                        let dim = self.parent.feature_dim();
-                        if let Err(err) = self.parent.add_head_index(
-                            &centers[k],
-                            new_head_vid,
-                            new_head_ver,
-                            dim,
-                            self.layer + 1,
-                            ws,
-                        ) {
-                            self.head_vectors.remove(&new_head_vid);
-                            let _ = self.delete_posting_ignore_missing(new_head_vid);
-                            return Err(err);
-                        }
-                        new_posting_lists[k] = plist;
                     }
+
+                    let max_allowed = posting_limit + buffer_limit;
+                    if current_len > max_allowed && storage == Storage::FILEIO {
+                        merged.truncate(max_allowed * vec_info_size);
+                        current_len = max_allowed;
+                    }
+
+                    self.db.put(self.db_key(new_head_vid), &merged, timeout)?;
+                    self.head_vectors.insert(new_head_vid, centers[k].clone());
+                    if current_len > posting_limit {
+                        self.split_async(new_head_vid, current_len as i32);
+                    }
+                    new_posting_lists[k] = std::mem::take(&mut built_plists[k]);
                 }
             }
 
@@ -1643,7 +1761,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 self.delete_posting_ignore_missing(head_id)?;
             }
 
-            drop(other_guards);
+            drop(_commit_guards);
 
             for k in 0..2 {
                 if counts[k] > posting_limit && new_heads_id[k] >= 0 {
@@ -1654,7 +1772,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
 
         self.stats.split_num.fetch_add(1, Ordering::Relaxed);
 
-        if !opts.disable_reassign {
+        if !disable_reassign {
             self.collect_reassign(
                 ws,
                 &head_entry,
@@ -1678,10 +1796,12 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         let posting_limit = self.posting_limit();
         let merge_thresh = self.merge_threshold.load(Ordering::Acquire).max(0) as usize;
         let timeout = self.io_timeout();
-        let opts = self.parent.get_options_snapshot();
+        let opts = self.parent.options_ref();
+        let cand_num = opts.internal_result_num.max(2) as usize;
+        let disable_reassign = opts.disable_reassign;
 
-        let lock_arc = self.rw_locks.get(head_id);
-        let head_guard = lock_arc.write();
+        let slot_h = FineGrainedRWLock::slot_of(head_id);
+        let mut head_guard = self.rw_locks.write_slot(slot_h);
 
         if !self.parent.contain_sample_in_layer(head_id, self.layer + 1) {
             self.merge_list.remove(&head_id);
@@ -1691,42 +1811,55 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             return Ok(());
         }
 
-        let Some(current_posting) = self.db.get(self.db_key(head_id), timeout)? else {
-            self.merge_list.remove(&head_id);
-            return Ok(());
+        let load_head_live = |me: &Self| -> SptagResult<Option<(HashSet<SizeType>, Vec<u8>, usize, Vec<u8>)>> {
+            let Some(current_posting) = me.db.get(me.db_key(head_id), timeout)? else {
+                return Ok(None);
+            };
+            let mut vset: HashSet<SizeType> = HashSet::new();
+            let mut mposting = Vec::with_capacity(current_posting.len());
+            let mut clen = 0usize;
+            let mut hentry_opt: Option<Vec<u8>> = None;
+
+            for entry in current_posting.chunks_exact(vec_info_size) {
+                let (vid, ver, _) = parse_entry(entry, vec_data_size);
+                if vid == head_id {
+                    hentry_opt = Some(entry.to_vec());
+                }
+                if me.version_map.deleted(vid) || me.version_map.get_version(vid) != ver {
+                    continue;
+                }
+                if vset.insert(vid) {
+                    mposting.extend_from_slice(entry);
+                    clen += 1;
+                }
+            }
+
+            if hentry_opt.is_none() {
+                if let Some(hvec) = me.get_head_stored_vector(head_id) {
+                    let mut buf = vec![0u8; vec_info_size];
+                    serialize_entry(&mut buf, head_id, me.version_map.get_version(head_id), &hvec);
+                    hentry_opt = Some(buf);
+                }
+            }
+            let Some(mut hentry) = hentry_opt else {
+                return Err(ErrorCode::Fail);
+            };
+            hentry[VID_BYTES] = me.version_map.get_version(head_id);
+            Ok(Some((vset, mposting, clen, hentry)))
         };
 
-        let mut vid_set: HashSet<SizeType> = HashSet::new();
-        let mut merged_posting = Vec::with_capacity(current_posting.len());
-        let mut current_len = 0usize;
-        let mut head_entry_opt: Option<Vec<u8>> = None;
-
-        for entry in current_posting.chunks_exact(vec_info_size) {
-            let (vid, ver, _) = parse_entry(entry, vec_data_size);
-            if vid == head_id {
-                head_entry_opt = Some(entry.to_vec());
-            }
-            if self.version_map.deleted(vid) || self.version_map.get_version(vid) != ver {
-                continue;
-            }
-            if vid_set.insert(vid) {
-                merged_posting.extend_from_slice(entry);
-                current_len += 1;
-            }
-        }
-
-        if head_entry_opt.is_none() {
-            if let Some(hvec) = self.get_head_stored_vector(head_id) {
-                let mut buf = vec![0u8; vec_info_size];
-                serialize_entry(&mut buf, head_id, self.version_map.get_version(head_id), &hvec);
-                head_entry_opt = Some(buf);
-            }
-        }
-        let Some(mut head_entry) = head_entry_opt else {
-            self.merge_list.remove(&head_id);
-            return Err(ErrorCode::Fail);
-        };
-        head_entry[VID_BYTES] = self.version_map.get_version(head_id);
+        let (mut vid_set, mut merged_posting, mut current_len, mut head_entry) =
+            match load_head_live(self) {
+                Ok(Some(state)) => state,
+                Ok(None) => {
+                    self.merge_list.remove(&head_id);
+                    return Ok(());
+                }
+                Err(err) => {
+                    self.merge_list.remove(&head_id);
+                    return Err(err);
+                }
+            };
 
         if current_len > merge_thresh {
             if !vid_set.contains(&head_id) {
@@ -1738,13 +1871,15 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             return Ok(());
         }
 
+        // Release `head_guard` while searching upper-layer head index so Layer-L lock never nests in Layer-(L+1)!
+        drop(head_guard);
+
         let head_vec_slice = &head_entry[META_BYTES..META_BYTES + vec_data_size];
-        let cand_num = opts.internal_result_num.max(2) as usize;
-        let mut qr = if let Some(q) = self.parent.quantizer() {
+        let mut qr = if let Some(q) = self.parent.quantizer_ref() {
             let mut rec = vec![0u8; q.reconstruct_size()];
             q.reconstruct_vector(head_vec_slice, &mut rec);
             let mut query = QueryResult::new(&rec, cand_num, false);
-            prepare_query_quantized_target(&mut query, &q);
+            prepare_query_quantized_target(&mut query, q);
             query
         } else {
             QueryResult::new(head_vec_slice, cand_num, false)
@@ -1752,7 +1887,40 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         self.parent
             .search_head_index(&mut qr, self.layer + 1, Some(ws))?;
 
-        let base_merged_bytes = merged_posting.len();
+        head_guard = self.rw_locks.write_slot(slot_h);
+        if !self.parent.contain_sample_in_layer(head_id, self.layer + 1)
+            || !self.merge_list.contains_key(&head_id)
+        {
+            self.merge_list.remove(&head_id);
+            return Ok(());
+        }
+        match load_head_live(self) {
+            Ok(Some((vset, mposting, clen, hentry))) => {
+                vid_set = vset;
+                merged_posting = mposting;
+                current_len = clen;
+                head_entry = hentry;
+            }
+            Ok(None) => {
+                self.merge_list.remove(&head_id);
+                return Ok(());
+            }
+            Err(err) => {
+                self.merge_list.remove(&head_id);
+                return Err(err);
+            }
+        }
+        if current_len > merge_thresh {
+            if !vid_set.contains(&head_id) {
+                merged_posting.extend_from_slice(&head_entry);
+            }
+            self.db
+                .put(self.db_key(head_id), &merged_posting, timeout)?;
+            self.merge_list.remove(&head_id);
+            return Ok(());
+        }
+
+        let mut base_merged_bytes = merged_posting.len();
 
         for cand in qr.results.iter().take(cand_num) {
             let cand_vid = cand.vid;
@@ -1760,12 +1928,55 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 continue;
             }
 
-            let another_arc = self.rw_locks.get(cand_vid);
-            let Some(another_guard) = another_arc.try_write() else {
-                // Contended neighbor head: release lock and re-queue merge job cleanly.
+            // Canonical stripe ordering: zero self-deadlock on stripe collision and zero re-queue storm!
+            let slot_c = FineGrainedRWLock::slot_of(cand_vid);
+            let another_guard = if slot_c == slot_h {
+                None
+            } else if slot_c > slot_h {
+                Some(self.rw_locks.write_slot(slot_c))
+            } else if let Some(g_c) = self.rw_locks.try_write_slot(slot_c) {
+                Some(g_c)
+            } else {
                 drop(head_guard);
-                self.enqueue_merge_job(head_id);
-                return Ok(());
+                let g_c = self.rw_locks.write_slot(slot_c);
+                head_guard = self.rw_locks.write_slot(slot_h);
+                if !self.parent.contain_sample_in_layer(head_id, self.layer + 1)
+                    || !self.merge_list.contains_key(&head_id)
+                {
+                    drop(g_c);
+                    self.merge_list.remove(&head_id);
+                    return Ok(());
+                }
+                match load_head_live(self) {
+                    Ok(Some((vset, mposting, clen, hentry))) => {
+                        vid_set = vset;
+                        merged_posting = mposting;
+                        current_len = clen;
+                        head_entry = hentry;
+                        base_merged_bytes = merged_posting.len();
+                    }
+                    Ok(None) => {
+                        drop(g_c);
+                        self.merge_list.remove(&head_id);
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        drop(g_c);
+                        self.merge_list.remove(&head_id);
+                        return Err(err);
+                    }
+                }
+                if current_len > merge_thresh {
+                    drop(g_c);
+                    if !vid_set.contains(&head_id) {
+                        merged_posting.extend_from_slice(&head_entry);
+                    }
+                    self.db
+                        .put(self.db_key(head_id), &merged_posting, timeout)?;
+                    self.merge_list.remove(&head_id);
+                    return Ok(());
+                }
+                Some(g_c)
             };
 
             if !self.parent.contain_sample_in_layer(cand_vid, self.layer + 1) {
@@ -1850,7 +2061,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             drop(another_guard);
             drop(head_guard);
 
-            if !opts.disable_reassign {
+            if !disable_reassign {
                 let deleted_head_vec = &deleted_head_entry[META_BYTES..META_BYTES + vec_data_size];
                 let surviving_head_vec =
                     &surviving_head_entry[META_BYTES..META_BYTES + vec_data_size];
@@ -2094,7 +2305,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         }
 
         let layer_start = Instant::now();
-        let opts = self.inner.parent.get_options_snapshot();
+        let opts = self.inner.parent.options_ref();
         let is_tikv = opts.storage == Storage::TIKVIO;
         let check_vm = self.inner.should_check_version_map_in_search(check_version_map);
         let vec_info_size = self.inner.vec_info_size();
@@ -2115,7 +2326,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             .clone()
             .unwrap_or_else(|| query_results.target.clone());
         let eval_target: &[u8] = &eval_target_buf;
-        let q_opt = self.inner.parent.quantizer();
+        let q_opt = self.inner.parent.quantizer_ref();
         let dist_method = opts.dist_calc_method;
         let feat_dim = opts.dim.max(0) as usize;
         let eval_dist = |px: &[u8], py: &[u8]| -> f32 {
@@ -2330,7 +2541,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             return Ok(());
         }
 
-        let opts = self.inner.parent.get_options_snapshot();
+        let opts = self.inner.parent.options_ref();
         let is_tikv = opts.storage == Storage::TIKVIO;
         let check_vm = self.inner.should_check_version_map_in_search(check_version_map);
         let vec_info_size = self.inner.vec_info_size();
@@ -2348,7 +2559,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             .quantized_target
             .as_deref()
             .unwrap_or(&query_results.target);
-        let q_opt = self.inner.parent.quantizer();
+        let q_opt = self.inner.parent.quantizer_ref();
         let dist_method = opts.dist_calc_method;
         let feat_dim = opts.dim.max(0) as usize;
         let eval_dist = |px: &[u8], py: &[u8]| -> f32 {
@@ -3188,7 +3399,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             return Ok(());
         }
 
-        let opts = self.inner.parent.get_options_snapshot();
+        let opts = self.inner.parent.options_ref();
         let vec_info_size = self.inner.vec_info_size();
         let def_ver = self.inner.version_map.default_version();
 
@@ -3210,6 +3421,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         };
 
         let mut head_appends: HashMap<SizeType, Vec<u8>> = HashMap::new();
+        let q_opt = self.inner.parent.quantizer_ref();
 
         for v in 0..count {
             let vid = begin + v;
@@ -3222,7 +3434,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                 .ok_or(ErrorCode::DimensionSizeMismatch)?;
 
             let encoded_buf;
-            let stored_vec: &[u8] = if let Some(q) = self.inner.parent.quantizer() {
+            let stored_vec: &[u8] = if let Some(q) = q_opt {
                 let sub_u = q.num_subvectors().max(1) as usize;
                 if raw_vec.len() == sub_u {
                     raw_vec
@@ -3276,7 +3488,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
     }
 
     fn delete_index(&self, id: SizeType) -> SptagResult<()> {
-        let opts = self.inner.parent.get_options_snapshot();
+        let opts = self.inner.parent.options_ref();
         if opts.enable_wal {
             if let Some(wal) = self.inner.wal.read().clone() {
                 wal.put_assignment(&id.to_le_bytes())?;
@@ -3425,7 +3637,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         }
         self.inner.async_status.store(0, Ordering::Relaxed);
 
-        let opts = self.inner.parent.get_options_snapshot();
+        let opts = self.inner.parent.options_ref();
         if !prefix.is_empty() && prefix != ":memory:" {
             let dir = Path::new(prefix);
             fs::create_dir_all(dir).map_err(|_| ErrorCode::FailedCreateFile)?;

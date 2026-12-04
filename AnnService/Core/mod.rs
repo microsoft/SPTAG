@@ -26,7 +26,9 @@ pub use crate::Core::Common::checksum::{
     crc32_checksum, crc32_checksum_with_seed, verify_crc32, Checksum, ChecksumType, Crc32Checksum,
 };
 pub use crate::Core::Common::dataset::Dataset;
-pub use crate::Core::Common::fine_grained_lock::{FineGrainedLock, FineGrainedRWLock};
+pub use crate::Core::Common::fine_grained_lock::{
+    CachePadded, FineGrainedLock, FineGrainedRWLock, ReadMostly,
+};
 pub use crate::Core::Common::truth_set::{
     calculate_recall, compute_scalar_distance, generate_truth, RecallStats, TruthSet,
 };

@@ -14,8 +14,8 @@ use crate::Core::Common::workspace::{
 use parking_lot::{Mutex, RwLock};
 use crate::Core::{
     Dataset, DimensionType, DistCalcMethod, ErrorCode, IQuantizer, IndexAlgoType, MetadataSet,
-    QueryResult, SizeType, SptagResult, VectorElement, VectorIndex, VectorValueType, MAX_DIST,
-    MAX_SIZE,
+    QueryResult, ReadMostly, SizeType, SptagResult, VectorElement, VectorIndex, VectorValueType,
+    MAX_DIST, MAX_SIZE,
 };
 use crate::Quantizer::load_quantizer;
 use crate::Core::Common::compute_distance;
@@ -81,22 +81,22 @@ impl Default for BktParams {
 
 pub(crate) struct BktInner<T: VectorElement> {
     samples: Arc<Dataset<T>>,
-    trees: Arc<RwLock<BKTree>>,
+    trees: Arc<ReadMostly<BKTree>>,
     graph: Arc<NeighborhoodGraph>,
     deleted_id: LabelSet,
 
-    /// Phase 1 1:1 lock semantics matching `BKTIndex.h`:
-    /// Global lock order: `m_data_add_lock` -> `m_data_delete_lock` -> `trees` -> `graph.data_update_lock`.
+    /// Write/refine serialization: `m_data_add_lock` -> `m_data_delete_lock`.
+    /// Read-only searches read lock-free atomic snapshots (`samples`, `trees`, `graph`, `deleted_id`, `params`).
     m_data_add_lock: Mutex<()>,
     m_data_delete_lock: RwLock<()>,
 
-    params: RwLock<BktParams>,
+    params: ReadMostly<BktParams>,
     dist_method_atomic: std::sync::atomic::AtomicU8,
     has_quantizer: AtomicBool,
     quantizer_fast: std::sync::atomic::AtomicPtr<Arc<dyn IQuantizer>>,
     quantizer_retired: Mutex<Vec<Box<Arc<dyn IQuantizer>>>>,
     quantizer: RwLock<Option<Arc<dyn IQuantizer>>>,
-    metadata: RwLock<Option<Arc<dyn MetadataSet>>>,
+    metadata: ReadMostly<Option<Arc<dyn MetadataSet>>>,
     meta_to_vec: RwLock<Option<HashMap<Vec<u8>, SizeType>>>,
     workspace_pool: WorkSpacePool,
     ready: AtomicBool,
@@ -112,22 +112,22 @@ impl<T: VectorElement> BktInner<T> {
         tree.balance_factor = 100.0;
         tree.parallel_build = true;
         let graph = NeighborhoodGraph::default();
-        graph.config.write().max_check_for_refine_graph = 8192;
+        graph.config.update(|c| c.max_check_for_refine_graph = 8192);
 
         Self {
             samples: Arc::new(samples),
-            trees: Arc::new(RwLock::new(tree)),
+            trees: Arc::new(ReadMostly::new(tree)),
             graph: Arc::new(graph),
             deleted_id: LabelSet::new(),
             m_data_add_lock: Mutex::new(()),
             m_data_delete_lock: RwLock::new(()),
-            params: RwLock::new(BktParams::default()),
+            params: ReadMostly::new(BktParams::default()),
             dist_method_atomic: std::sync::atomic::AtomicU8::new(DistCalcMethod::Cosine as u8),
             has_quantizer: AtomicBool::new(false),
             quantizer_fast: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             quantizer_retired: Mutex::new(Vec::new()),
             quantizer: RwLock::new(None),
-            metadata: RwLock::new(None),
+            metadata: ReadMostly::new(None),
             meta_to_vec: RwLock::new(None),
             workspace_pool: WorkSpacePool::new(),
             ready: AtomicBool::new(false),
@@ -352,9 +352,8 @@ impl<T: VectorElement> BktInner<T> {
         let handle = std::thread::spawn(move || {
             new_trees.build_trees(&samples, dist_method, 1, None, None, false, None);
             {
-                let mut tree_guard = trees.write();
                 let nb_last = graph.neighborhood_size() - 1;
-                for (&k, _) in tree_guard.sample_map() {
+                for (&k, _) in trees.load().sample_map() {
                     if k < 0 {
                         let rep = -1 - k;
                         if rep >= 0 && rep < graph.rows() {
@@ -362,8 +361,13 @@ impl<T: VectorElement> BktInner<T> {
                         }
                     }
                 }
-                tree_guard.swap_tree(&mut new_trees);
-                for (&k, &v) in tree_guard.sample_map() {
+                let sample_map_pairs: Vec<(SizeType, SizeType)> = new_trees
+                    .sample_map()
+                    .iter()
+                    .map(|(&k, &v)| (k, v))
+                    .collect();
+                trees.store(new_trees);
+                for (k, v) in sample_map_pairs {
                     if k < 0 {
                         let rep = -1 - k;
                         if rep >= 0 && rep < graph.rows() {
@@ -408,7 +412,9 @@ impl<T: VectorElement> BktInner<T> {
                 p.dist_calc_method,
             )
         };
-        self.graph.config.write().thread_num = num_threads as i32;
+        self.graph
+            .config
+            .update(|c| c.thread_num = num_threads as i32);
 
         self.samples
             .initialize(vector_num, stored_dim, block_size, capacity, Some(&vecs));
@@ -420,9 +426,9 @@ impl<T: VectorElement> BktInner<T> {
         );
 
         let sample_map = {
-            let mut tree_guard = self.trees.write();
-            tree_guard.quantizer = self.quantizer.read().clone();
-            tree_guard.build_trees(
+            let mut next_tree = self.trees.load().clone_config();
+            next_tree.quantizer = self.quantizer.read().clone();
+            next_tree.build_trees(
                 &self.samples,
                 dist_method,
                 num_threads,
@@ -431,7 +437,9 @@ impl<T: VectorElement> BktInner<T> {
                 false,
                 None,
             );
-            tree_guard.sample_map().clone()
+            let sm = next_tree.sample_map().clone();
+            self.trees.store(next_tree);
+            sm
         };
 
         self.graph.build_graph(self, Some(&sample_map));
@@ -556,9 +564,10 @@ impl<T: VectorElement> BktInner<T> {
             if gnode.distance <= query_worst_dist(query) {
                 let check_node = neighbor_buf[check_pos];
                 if check_node < -1 {
+                    let latest_trees = self.trees.load();
                     let tnode_idx = (-2 - check_node) as usize;
-                    if tnode_idx < tree_guard.nodes().len() {
-                        let tnode = tree_guard[tnode_idx];
+                    if tnode_idx < latest_trees.nodes().len() {
+                        let tnode = latest_trees[tnode_idx];
                         let dup_start = -tnode.child_start;
                         let dup_end = tnode.child_end;
                         let mut stop_dup = false;
@@ -575,10 +584,10 @@ impl<T: VectorElement> BktInner<T> {
 
                         if !stop_dup && dup_start > 0 {
                             for idx in dup_start..dup_end {
-                                if (idx as usize) >= tree_guard.nodes().len() {
+                                if (idx as usize) >= latest_trees.nodes().len() {
                                     break;
                                 }
-                                let cand_id = tree_guard[idx as usize].centerid;
+                                let cand_id = latest_trees[idx as usize].centerid;
                                 if cand_id < 0 {
                                     break;
                                 }
@@ -727,15 +736,16 @@ impl<T: VectorElement> BktInner<T> {
 
             let check_node = neighbor_buf[check_pos];
             if check_node < -1 {
+                let latest_trees = self.trees.load();
                 let tnode_idx = (-2 - check_node) as usize;
-                if tnode_idx < tree_guard.nodes().len() {
-                    let tnode = tree_guard[tnode_idx];
+                if tnode_idx < latest_trees.nodes().len() {
+                    let tnode = latest_trees[tnode_idx];
                     let mut i = -tnode.child_start;
                     while i > 0 && i < tnode.child_end {
-                        if (i as usize) >= tree_guard.nodes().len() {
+                        if (i as usize) >= latest_trees.nodes().len() {
                             break;
                         }
-                        let dup_id = tree_guard[i as usize].centerid;
+                        let dup_id = latest_trees[i as usize].centerid;
                         if dup_id >= 0 && is_live(dup_id) && !space.check_and_set(dup_id) {
                             space.ng_queue.insert(NodeDistPair::new(dup_id, gnode.distance));
                         }
@@ -825,7 +835,7 @@ impl<T: VectorElement> BktInner<T> {
 
     fn write_config_ini(&self, writer: &mut dyn Write) -> SptagResult<()> {
         if let Some(exp) = self.workspace_pool.peek_hash_exp() {
-            self.params.write().hash_table_exp = exp;
+            self.params.update(|p| p.hash_table_exp = exp);
         }
         let p = self.params.read().clone();
         let has_meta = self.metadata.read().is_some();
@@ -924,64 +934,67 @@ impl<T: VectorElement> BktInner<T> {
     fn set_param_str(&self, param: &str, value: &str) -> SptagResult<()> {
         let v = value.trim();
         match param.trim().to_ascii_lowercase().as_str() {
-            "treefilepath" => self.params.write().bkt_filename = v.to_string(),
-            "graphfilepath" => self.params.write().graph_filename = v.to_string(),
-            "vectorfilepath" => self.params.write().data_points_filename = v.to_string(),
+            "treefilepath" => self.params.update(|p| p.bkt_filename = v.to_string()),
+            "graphfilepath" => self.params.update(|p| p.graph_filename = v.to_string()),
+            "vectorfilepath" => self.params.update(|p| p.data_points_filename = v.to_string()),
             "deletevectorfilepath" => {
-                self.params.write().delete_data_points_filename = v.to_string()
+                self.params
+                    .update(|p| p.delete_data_points_filename = v.to_string())
             }
-            "metadatafilepath" => self.params.write().metadata_file = v.to_string(),
-            "metadataindexpath" => self.params.write().metadata_index_file = v.to_string(),
-            "quantizerfilepath" => self.params.write().quantizer_file = v.to_string(),
+            "metadatafilepath" => self.params.update(|p| p.metadata_file = v.to_string()),
+            "metadataindexpath" => self.params.update(|p| p.metadata_index_file = v.to_string()),
+            "quantizerfilepath" => self.params.update(|p| p.quantizer_file = v.to_string()),
             "enablebfs" => {
                 if let Ok(x) = v.parse() {
-                    self.trees.write().bfs = x;
+                    self.trees.update(|t| t.bfs = x);
                 }
             }
             "bktnumber" => {
                 if let Ok(x) = v.parse() {
-                    self.trees.write().tree_number = x;
+                    self.trees.update(|t| t.tree_number = x);
                 }
             }
             "bktkmeansk" => {
                 if let Ok(x) = v.parse() {
-                    self.trees.write().bkt_kmeans_k = x;
+                    self.trees.update(|t| t.bkt_kmeans_k = x);
                 }
             }
             "bktleafsize" => {
                 if let Ok(x) = v.parse() {
-                    self.trees.write().bkt_leaf_size = x;
+                    self.trees.update(|t| t.bkt_leaf_size = x);
                 }
             }
             "samples" => {
                 if let Ok(x) = v.parse() {
-                    self.trees.write().samples = x;
-                    self.graph.config.write().samples = x;
+                    self.trees.update(|t| t.samples = x);
+                    self.graph.config.update(|c| c.samples = x);
                 }
             }
             "bktlambdafactor" => {
                 if let Ok(x) = v.parse() {
-                    self.trees.write().balance_factor = x;
+                    self.trees.update(|t| t.balance_factor = x);
                 }
             }
             "parallelbktbuild" => {
                 if let Ok(x) = parse_bool(v) {
-                    self.trees.write().parallel_build = x;
+                    self.trees.update(|t| t.parallel_build = x);
                 }
             }
             "tptnumber" => {
                 if let Ok(x) = v.parse() {
-                    self.graph.config.write().tpt_number = x;
+                    self.graph.config.update(|c| c.tpt_number = x);
                 }
             }
             "tptleafsize" => {
                 if let Ok(x) = v.parse() {
-                    self.graph.config.write().tpt_leaf_size = x;
+                    self.graph.config.update(|c| c.tpt_leaf_size = x);
                 }
             }
             "numtopdimensiontptreesplit" | "numtopdimensiontptsplit" => {
                 if let Ok(x) = v.parse() {
-                    self.graph.config.write().num_top_dimension_tpt_split = x;
+                    self.graph
+                        .config
+                        .update(|c| c.num_top_dimension_tpt_split = x);
                 }
             }
             "neighborhoodsize" => {
@@ -991,144 +1004,147 @@ impl<T: VectorElement> BktInner<T> {
             }
             "graphneighborhoodscale" => {
                 if let Ok(x) = v.parse() {
-                    self.graph.config.write().neighborhood_scale = x;
+                    self.graph.config.update(|c| c.neighborhood_scale = x);
                 }
             }
             "graphcefscale" => {
                 if let Ok(x) = v.parse() {
-                    self.graph.config.write().cef_scale = x;
+                    self.graph.config.update(|c| c.cef_scale = x);
                 }
             }
             "refineiterations" => {
                 if let Ok(x) = v.parse() {
-                    self.graph.config.write().refine_iter = x;
+                    self.graph.config.update(|c| c.refine_iter = x);
                 }
             }
             "enablerebuild" => {
                 if let Ok(x) = v.parse() {
-                    self.graph.config.write().rebuild = x;
+                    self.graph.config.update(|c| c.rebuild = x);
                 }
             }
             "cef" => {
                 if let Ok(x) = v.parse() {
-                    self.graph.config.write().cef = x;
+                    self.graph.config.update(|c| c.cef = x);
                 }
             }
             "addcef" => {
                 if let Ok(x) = v.parse() {
-                    self.graph.config.write().add_cef = x;
+                    self.graph.config.update(|c| c.add_cef = x);
                 }
             }
             "maxcheckforrefinegraph" => {
                 if let Ok(x) = v.parse() {
-                    self.graph.config.write().max_check_for_refine_graph = x;
+                    self.graph
+                        .config
+                        .update(|c| c.max_check_for_refine_graph = x);
                 }
             }
             "rngfactor" => {
                 if let Ok(x) = v.parse() {
-                    self.graph.config.write().rng_factor = x;
+                    self.graph.config.update(|c| c.rng_factor = x);
                 }
             }
             "gpugraphtype" => {
                 if let Ok(x) = v.parse() {
-                    self.graph.config.write().gpu_graph_type = x;
+                    self.graph.config.update(|c| c.gpu_graph_type = x);
                 }
             }
             "gpurefinesteps" => {
                 if let Ok(x) = v.parse() {
-                    self.graph.config.write().gpu_refine_steps = x;
+                    self.graph.config.update(|c| c.gpu_refine_steps = x);
                 }
             }
             "gpurefinedepth" => {
                 if let Ok(x) = v.parse() {
-                    self.graph.config.write().gpu_refine_depth = x;
+                    self.graph.config.update(|c| c.gpu_refine_depth = x);
                 }
             }
             "gpuleafsize" => {
                 if let Ok(x) = v.parse() {
-                    self.graph.config.write().gpu_leaf_size = x;
+                    self.graph.config.update(|c| c.gpu_leaf_size = x);
                 }
             }
             "headnumgpus" => {
                 if let Ok(x) = v.parse() {
-                    self.graph.config.write().head_num_gpus = x;
+                    self.graph.config.update(|c| c.head_num_gpus = x);
                 }
             }
             "tptbalancefactor" => {
                 if let Ok(x) = v.parse() {
-                    self.graph.config.write().tpt_balance_factor = x;
+                    self.graph.config.update(|c| c.tpt_balance_factor = x);
                 }
             }
             "paralleltptbuild" => {
                 if let Ok(x) = parse_bool(v) {
-                    self.graph.config.write().tpt_parallel_build = x;
+                    self.graph.config.update(|c| c.tpt_parallel_build = x);
                 }
             }
             "numberofthreads" => {
                 if let Ok(x) = v.parse() {
-                    self.params.write().number_of_threads = x;
-                    self.graph.config.write().thread_num = x;
+                    self.params.update(|p| p.number_of_threads = x);
+                    self.graph.config.update(|c| c.thread_num = x);
                 }
             }
             "distcalcmethod" => {
                 if let Ok(m) = DistCalcMethod::from_str(v) {
-                    self.params.write().dist_calc_method = m;
+                    self.params.update(|p| p.dist_calc_method = m);
                     self.dist_method_atomic.store(m as u8, Ordering::Release);
                 }
             }
             "deletepercentageforrefine" => {
                 if let Ok(x) = v.parse() {
-                    self.params.write().delete_percentage_for_refine = x;
+                    self.params.update(|p| p.delete_percentage_for_refine = x);
                 }
             }
             "addcountforrebuild" => {
                 if let Ok(x) = v.parse() {
-                    self.params.write().add_count_for_rebuild = x;
+                    self.params.update(|p| p.add_count_for_rebuild = x);
                 }
             }
             "maxcheck" => {
                 if let Ok(x) = v.parse() {
-                    self.params.write().max_check = x;
+                    self.params.update(|p| p.max_check = x);
                 }
             }
             "thresholdofnumberofcontinuousnobetterpropagation" => {
                 if let Ok(x) = v.parse() {
-                    self.params.write().threshold_no_better_propagation = x;
+                    self.params
+                        .update(|p| p.threshold_no_better_propagation = x);
                 }
             }
             "numberofinitialdynamicpivots" => {
                 if let Ok(x) = v.parse() {
-                    self.params.write().num_initial_dynamic_pivots = x;
+                    self.params.update(|p| p.num_initial_dynamic_pivots = x);
                 }
             }
             "numberofotherdynamicpivots" => {
                 if let Ok(x) = v.parse() {
-                    self.params.write().num_other_dynamic_pivots = x;
+                    self.params.update(|p| p.num_other_dynamic_pivots = x);
                 }
             }
             "hashtableexponent" => {
                 if let Ok(x) = v.parse() {
-                    self.params.write().hash_table_exp = x;
+                    self.params.update(|p| p.hash_table_exp = x);
                 }
             }
             "datablocksize" => {
                 if let Ok(x) = v.parse() {
-                    self.params.write().data_block_size = x;
+                    self.params.update(|p| p.data_block_size = x);
                 }
             }
             "datacapacity" => {
                 if let Ok(x) = v.parse() {
-                    self.params.write().data_capacity = x;
+                    self.params.update(|p| p.data_capacity = x);
                 }
             }
             "metarecordsize" => {
                 if let Ok(x) = v.parse() {
-                    self.params.write().meta_record_size = x;
+                    self.params.update(|p| p.meta_record_size = x);
                 }
             }
             "maxdistratio" => {
                 if let Ok(x) = v.parse() {
-                    self.params.write().max_dist_ratio = x;
+                    self.params.update(|p| p.max_dist_ratio = x);
                 }
             }
             _ => {}
@@ -1223,7 +1239,6 @@ impl<T: VectorElement> IterativeSearchBackend for BktInner<T> {
         if !self.ready.load(Ordering::Acquire) {
             return Err(ErrorCode::EmptyIndex);
         }
-        let _del_guard = self.m_data_delete_lock.read();
         if is_first {
             ws.reset_result(ws.max_check, batch);
         }
@@ -1345,7 +1360,7 @@ impl<T: VectorElement> BktIndex<T> {
     }
 
     #[inline]
-    pub fn trees(&self) -> &RwLock<BKTree> {
+    pub fn trees(&self) -> &ReadMostly<BKTree> {
         &self.inner.trees
     }
 
@@ -1383,7 +1398,7 @@ impl<T: VectorElement> BktIndex<T> {
         with_meta_index: bool,
         normalized: bool,
     ) -> SptagResult<()> {
-        *self.inner.metadata.write() = metadata;
+        self.inner.metadata.store(metadata);
         let res = VectorIndex::build_index(self, data, vector_num, dimension, normalized);
         if res.is_ok() && with_meta_index {
             self.inner.build_meta_mapping_unlocked(false);
@@ -1465,11 +1480,18 @@ impl<T: VectorElement> BktIndex<T> {
             .inner
             .dist_method_atomic
             .store(src_params.dist_calc_method as u8, Ordering::Release);
-        *refined.inner.params.write() = src_params;
+        refined.inner.params.store(src_params);
         let src_q = self.inner.quantizer.read().clone();
         refined.inner.set_quantizer_internal(src_q);
-        *refined.inner.trees.write() = self.inner.trees.read().clone_config();
-        *refined.inner.graph.config.write() = self.inner.graph.config.read().clone();
+        refined
+            .inner
+            .trees
+            .store(self.inner.trees.read().clone_config());
+        refined
+            .inner
+            .graph
+            .config
+            .store(self.inner.graph.config.read().clone());
         refined
             .inner
             .graph
@@ -1505,11 +1527,11 @@ impl<T: VectorElement> BktIndex<T> {
 
         if let Some(meta) = self.inner.metadata.read().as_ref() {
             let new_meta = MemMetadataSet::refine_from(meta.as_ref(), &indices);
-            *refined.inner.metadata.write() = Some(Arc::new(new_meta));
+            refined.inner.metadata.store(Some(Arc::new(new_meta)));
         }
 
         let sample_map = {
-            let mut new_tree = refined.inner.trees.write();
+            let mut new_tree = refined.inner.trees.read().clone_config();
             new_tree.quantizer = refined.inner.quantizer.read().clone();
             new_tree.build_trees(
                 &refined.inner.samples,
@@ -1520,7 +1542,9 @@ impl<T: VectorElement> BktIndex<T> {
                 false,
                 None,
             );
-            new_tree.sample_map().clone()
+            let sm = new_tree.sample_map().clone();
+            refined.inner.trees.store(new_tree);
+            sm
         };
 
         self.inner.graph.refine_graph_subset(
@@ -1573,7 +1597,6 @@ impl<T: VectorElement> BktIndex<T> {
         if !self.is_ready() {
             return false;
         }
-        let _del_guard = self.inner.m_data_delete_lock.read();
         if is_first {
             let mc = self.inner.params.read().max_check;
             space.reset_result(mc, query.result_num);
@@ -1659,7 +1682,6 @@ impl<T: VectorElement> BktIndex<T> {
         if !self.is_ready() {
             return Err(ErrorCode::EmptyIndex);
         }
-        let _del_guard = self.inner.m_data_delete_lock.read();
         if let Some(q) = self.inner.quantizer.read().as_ref() {
             prepare_query_quantized_target(query, q);
         }
@@ -1727,15 +1749,19 @@ impl<T: VectorElement> BktIndex<T> {
         let idx = Self::new();
         if ini.does_section_exist("MetaData") {
             if let Some(mf) = ini.get_parameter("MetaData", "MetaDataFilePath") {
-                idx.inner.params.write().metadata_file = mf.to_string();
+                idx.inner.params.update(|p| p.metadata_file = mf.to_string());
             }
             if let Some(mif) = ini.get_parameter("MetaData", "MetaDataIndexPath") {
-                idx.inner.params.write().metadata_index_file = mif.to_string();
+                idx.inner
+                    .params
+                    .update(|p| p.metadata_index_file = mif.to_string());
             }
         }
         if ini.does_section_exist("Quantizer") {
             if let Some(qf) = ini.get_parameter("Quantizer", "QuantizerFilePath") {
-                idx.inner.params.write().quantizer_file = qf.to_string();
+                idx.inner
+                    .params
+                    .update(|p| p.quantizer_file = qf.to_string());
             }
         }
 
@@ -1752,7 +1778,11 @@ impl<T: VectorElement> BktIndex<T> {
         idx.inner
             .samples
             .load_from_file(&vec_path, p.data_block_size, p.data_capacity)?;
-        idx.inner.trees.write().load_trees_from_file(&tree_path)?;
+        {
+            let mut loaded_tree = idx.inner.trees.read().clone_config();
+            loaded_tree.load_trees_from_file(&tree_path)?;
+            idx.inner.trees.store(loaded_tree);
+        }
         idx.inner
             .graph
             .load_graph_from_file(&graph_path, p.data_block_size, p.data_capacity)?;
@@ -1793,7 +1823,7 @@ impl<T: VectorElement> BktIndex<T> {
             let meta_path = folder.join(&p.metadata_file);
             let meta_idx_path = folder.join(&p.metadata_index_file);
             let mem_meta = MemMetadataSet::load_from_files(&meta_path, &meta_idx_path)?;
-            *idx.inner.metadata.write() = Some(Arc::new(mem_meta));
+            idx.inner.metadata.store(Some(Arc::new(mem_meta)));
             if ini
                 .get_parameter("MetaData", "MetaDataToVectorIndex")
                 .is_some_and(|v| v.eq_ignore_ascii_case("true"))
@@ -1854,7 +1884,7 @@ impl<T: VectorElement> VectorIndex for BktIndex<T> {
                 if let Some(meta_in) = metadata {
                     let mem_meta = MemMetadataSet::new();
                     mem_meta.add_batch(meta_in.as_ref());
-                    *self.inner.metadata.write() = Some(Arc::new(mem_meta));
+                    self.inner.metadata.store(Some(Arc::new(mem_meta)));
                 }
                 self.inner
                     .build_index_unlocked(data, vector_num, dimension, normalized)?;
@@ -1905,7 +1935,7 @@ impl<T: VectorElement> VectorIndex for BktIndex<T> {
                 }
                 mem_meta.add_batch(meta_in.as_ref());
                 let arc_meta: Arc<dyn MetadataSet> = Arc::new(mem_meta);
-                *self.inner.metadata.write() = Some(arc_meta);
+                self.inner.metadata.store(Some(arc_meta));
                 if with_meta_index {
                     self.inner.build_meta_mapping_unlocked(true);
                 }
@@ -2023,7 +2053,6 @@ impl<T: VectorElement> VectorIndex for BktIndex<T> {
         if !self.is_ready() {
             return Err(ErrorCode::EmptyIndex);
         }
-        let _del_guard = self.inner.m_data_delete_lock.read();
         let mut ws = self.inner.rent_ws(query.result_num, None, 0);
         self.inner
             .search_internal(query, &mut ws, search_deleted, true, None);
@@ -2043,7 +2072,6 @@ impl<T: VectorElement> VectorIndex for BktIndex<T> {
         if !self.is_ready() {
             return Err(ErrorCode::EmptyIndex);
         }
-        let _del_guard = self.inner.m_data_delete_lock.read();
         let mut ws = self.inner.rent_ws(query.result_num, None, max_check);
         self.inner
             .search_internal(query, &mut ws, search_deleted, true, Some(filter));
@@ -2148,7 +2176,7 @@ impl<T: VectorElement> VectorIndex for BktIndex<T> {
     }
 
     fn set_quantizer(&self, quantizer: Option<Arc<dyn IQuantizer>>) {
-        self.inner.trees.write().quantizer = quantizer.clone();
+        self.inner.trees.update(|t| t.quantizer = quantizer.clone());
         self.inner.set_quantizer_internal(quantizer);
     }
 
@@ -2157,7 +2185,7 @@ impl<T: VectorElement> VectorIndex for BktIndex<T> {
     }
 
     fn set_metadata(&self, metadata: Option<Arc<dyn MetadataSet>>) {
-        *self.inner.metadata.write() = metadata;
+        self.inner.metadata.store(metadata);
     }
 
     fn get_metadata(&self) -> Option<Arc<dyn MetadataSet>> {

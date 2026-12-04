@@ -99,7 +99,7 @@ impl<T: VectorElement> SpannIndex<T> {
         };
 
         {
-            let mut opts = self.state.options.write();
+            let mut opts = self.state.options.read().clone();
             opts.load_from_ini(&ini)?;
             opts.value_type = T::VALUE_TYPE;
             opts.index_directory = folder.to_string_lossy().into_owned();
@@ -112,6 +112,7 @@ impl<T: VectorElement> SpannIndex<T> {
             if !pre_pb_path.is_empty() {
                 opts.persistent_buffer_path = pre_pb_path;
             }
+            self.state.options.store(opts);
         }
 
         // Capture `[BuildHead]` custom parameters
@@ -146,7 +147,7 @@ impl<T: VectorElement> SpannIndex<T> {
             if let Some(qp) = resolved_q {
                 if let Some(q) = load_quantizer_from_file(&qp)? {
                     q.set_enable_adc(opts_snap.enable_adc);
-                    *self.state.quantizer.write() = Some(q);
+                    self.state.quantizer.store(Some(q));
                 }
             }
         }
@@ -179,7 +180,7 @@ impl<T: VectorElement> SpannIndex<T> {
                     }
                     *self.state.meta_to_vec.write() = Some(map);
                 }
-                *self.state.metadata.write() = Some(meta_arc);
+                self.state.metadata.store(Some(meta_arc));
             }
         }
 
@@ -236,7 +237,7 @@ impl<T: VectorElement> SpannIndex<T> {
         )?;
         self.state
             .rebuild_top_global_to_local(top_idx.get_num_samples());
-        *self.state.top_index.write() = Some(top_idx);
+        self.state.top_index.store(Some(top_idx));
 
         self.state.allocator.set_vector_size(opts_snap.vector_size);
 
@@ -254,7 +255,7 @@ impl<T: VectorElement> SpannIndex<T> {
         let parent_ops = self.state.parent_handle();
 
         // Initialize from top disk layer down to layer 0 so upper layers exist during WAL replay!
-        self.state.dynamic_searchers.write().clear();
+        self.state.dynamic_searchers.store(Vec::new());
         for layer_idx in (0..layers).rev() {
             let mut layer_opts = self.state.options.read().clone();
             let (searcher, dyn_opt): (
@@ -292,18 +293,16 @@ impl<T: VectorElement> SpannIndex<T> {
             // Publish upper layers into `state.extra_searchers` progressively so lower layer WAL replay
             // can search/split against `layer + 1`!
             built_layers[layer_idx] = Some(Arc::clone(&searcher));
-            {
-                let mut es_guard = self.state.extra_searchers.write();
+            self.state.extra_searchers.update(|es_guard| {
                 es_guard.resize_with(layers, || {
                     Arc::new(ExtraStaticSearcher::<T>::new(0, Arc::clone(&parent_ops)))
                 });
                 es_guard[layer_idx] = Arc::clone(&searcher);
-            }
-            {
-                let mut ds_guard = self.state.dynamic_searchers.write();
+            });
+            self.state.dynamic_searchers.update(|ds_guard| {
                 ds_guard.resize_with(layers, || None);
                 ds_guard[layer_idx] = dyn_opt.clone();
-            }
+            });
 
             if !searcher.load_index(&mut layer_opts) {
                 return Err(ErrorCode::Fail);
@@ -322,16 +321,17 @@ impl<T: VectorElement> SpannIndex<T> {
                     max_replayed = max_replayed.max((samples - 1) as i32);
                 }
             }
-            *self.state.options.write() = layer_opts;
+            self.state.options.store(layer_opts);
         }
 
         if max_replayed >= 0 {
             let min_vec_sz = (max_replayed as SizeType) + 1;
             self.state.allocator.bump_vector_size_at_least(min_vec_sz);
-            let mut og = self.state.options.write();
-            if og.vector_size < min_vec_sz {
-                og.vector_size = min_vec_sz;
-            }
+            self.state.options.update(|og| {
+                if og.vector_size < min_vec_sz {
+                    og.vector_size = min_vec_sz;
+                }
+            });
         }
 
         self.state.ready.store(true, Ordering::Release);
@@ -347,13 +347,14 @@ impl<T: VectorElement> SpannIndex<T> {
         if opts.vector_size > 0 {
             self.state.allocator.set_vector_size(opts.vector_size);
         }
-        *self.state.options.write() = opts;
+        self.state.options.store(opts);
     }
 
     pub fn update_options(&self, f: impl FnOnce(&mut Options)) {
-        let mut guard = self.state.options.write();
-        f(&mut guard);
-        guard.value_type = T::VALUE_TYPE;
+        self.state.options.update(|guard| {
+            f(guard);
+            guard.value_type = T::VALUE_TYPE;
+        });
     }
 
     pub fn memory_index(&self) -> Option<Arc<dyn VectorIndex>> {
@@ -415,7 +416,7 @@ impl<T: VectorElement> SpannIndex<T> {
                     let q_vs =
                         BasicVectorSet::from_bytes(codes, VectorValueType::UInt8, sub_dim, n as SizeType)?;
                     if let Ok(Some(meta)) = raw_reader.get_metadata_set() {
-                        *self.state.metadata.write() = Some(meta);
+                        self.state.metadata.store(Some(meta));
                     }
                     reader = Box::new(MemoryVectorReader::new(
                         ReaderOptions::new(VectorValueType::UInt8, sub_dim, VectorFileType::DEFAULT)
@@ -438,17 +439,16 @@ impl<T: VectorElement> SpannIndex<T> {
             } else {
                 vs.dimension()
             };
-            {
-                let mut og = self.state.options.write();
+            self.state.options.update(|og| {
                 og.vector_size = cnt;
                 if og.dim <= 0 {
                     og.dim = fdim;
                 }
-            }
+            });
             self.state.allocator.set_vector_size(cnt);
             if self.state.metadata.read().is_none() {
                 if let Ok(Some(meta)) = reader.get_metadata_set() {
-                    *self.state.metadata.write() = Some(meta);
+                    self.state.metadata.store(Some(meta));
                 }
             }
         }
@@ -503,9 +503,9 @@ impl<T: VectorElement> SpannIndex<T> {
             }
         };
 
-        self.state.extra_searchers.write().clear();
-        self.state.dynamic_searchers.write().clear();
-        *self.state.top_index.write() = None;
+        self.state.extra_searchers.store(Vec::new());
+        self.state.dynamic_searchers.store(Vec::new());
+        self.state.top_index.store(None);
 
         // Optional external global_id_path for layer 0
         let mut cur_local_to_global: Vec<SizeType> = Vec::new();
@@ -530,11 +530,10 @@ impl<T: VectorElement> SpannIndex<T> {
         let mut prev_head_vectors: Option<BasicVectorSet> = None;
 
         for layer in 0..layers {
-            {
-                let mut og = self.state.options.write();
-                set_layer_paths(&mut og, layer);
-            }
-            *self.state.top_index.write() = None;
+            self.state
+                .options
+                .update(|og| set_layer_paths(og, layer));
+            self.state.top_index.store(None);
 
             let build_res = if layer == 0 {
                 self.build_index_internal_layer(base_reader, &cur_local_to_global)
@@ -571,10 +570,11 @@ impl<T: VectorElement> SpannIndex<T> {
                     if let Some(q) = self.state.quantizer.read().as_ref() {
                         q.set_enable_adc(desired_adc);
                     }
-                    let mut og = self.state.options.write();
-                    og.head_id_file = orig_head_id_file;
-                    og.head_vector_file = orig_head_vec_file;
-                    og.head_index_folder = orig_head_idx_folder;
+                    self.state.options.update(|og| {
+                        og.head_id_file = orig_head_id_file.clone();
+                        og.head_vector_file = orig_head_vec_file.clone();
+                        og.head_index_folder = orig_head_idx_folder.clone();
+                    });
                     return Err(err);
                 }
             };
@@ -590,12 +590,11 @@ impl<T: VectorElement> SpannIndex<T> {
             top.set_quantizer_adc(desired_adc);
         }
 
-        {
-            let mut og = self.state.options.write();
+        self.state.options.update(|og| {
             og.head_id_file = orig_head_id_file;
             og.head_vector_file = orig_head_vec_file;
             og.head_index_folder = orig_head_idx_folder;
-        }
+        });
 
         // Remove last layer's temporary head vector file matching `SPANNIndex.cpp` line 1640,
         // and write `indexloader.ini` so `index_directory` is immediately loadable.
@@ -680,7 +679,7 @@ impl<T: VectorElement> SpannIndex<T> {
 
             in_mem_head_vs = Some(head_vs);
             in_mem_head_local_ids = Some(sorted_sel);
-            *self.state.options.write() = opts.clone();
+            self.state.options.store(opts.clone());
         }
 
         // Resolve head vectors (from memory if just selected, else from `head_vector_file` when needed)
@@ -762,9 +761,9 @@ impl<T: VectorElement> SpannIndex<T> {
                 top_idx.save_index_to_folder(&head_folder)?;
                 let reloaded = load_mem_index_from_folder(&head_folder)?;
                 reloaded.set_quantizer(quantizer.clone());
-                *self.state.top_index.write() = Some(reloaded);
+                self.state.top_index.store(Some(reloaded));
             } else {
-                *self.state.top_index.write() = Some(top_idx);
+                self.state.top_index.store(Some(top_idx));
             }
         }
 
@@ -774,7 +773,7 @@ impl<T: VectorElement> SpannIndex<T> {
             if self.state.top_index.read().is_none() {
                 let head_folder = Path::new(&opts.index_directory).join(&opts.head_index_folder);
                 let loaded_top = load_mem_index_from_folder(&head_folder)?;
-                *self.state.top_index.write() = Some(loaded_top);
+                self.state.top_index.store(Some(loaded_top));
             }
             let top_idx = self
                 .state
@@ -797,7 +796,7 @@ impl<T: VectorElement> SpannIndex<T> {
 
             // Populate initial `top_local_to_global_id` before calling `searcher.build_index`
             {
-                let _wg = self.state.top_local_to_global_lock.write();
+                let _wg = self.state.top_local_to_global_write_lock.lock();
                 self.state.top_local_to_global_id.initialize(
                     head_local_ids.len() as SizeType,
                     1,
@@ -891,7 +890,7 @@ impl<T: VectorElement> SpannIndex<T> {
             }
 
             {
-                let _wg = self.state.top_local_to_global_lock.write();
+                let _wg = self.state.top_local_to_global_write_lock.lock();
                 self.state.top_local_to_global_id.initialize(
                     mapped_global_head_ids.len() as SizeType,
                     1,
@@ -910,10 +909,14 @@ impl<T: VectorElement> SpannIndex<T> {
                     return Err(ErrorCode::Fail);
                 }
             } else {
-                self.state.extra_searchers.write().push(searcher);
-                self.state.dynamic_searchers.write().push(dyn_opt);
+                self.state
+                    .extra_searchers
+                    .update(|es| es.push(searcher));
+                self.state
+                    .dynamic_searchers
+                    .update(|ds| ds.push(dyn_opt));
             }
-            *self.state.options.write() = opts;
+            self.state.options.store(opts);
         }
 
         Ok((head_vs, mapped_global_head_ids))
@@ -931,11 +934,11 @@ impl<T: VectorElement> SpannIndex<T> {
         let top = self
             .state
             .top_index
-            .read()
-            .clone()
+            .load()
+            .as_ref()
             .ok_or(ErrorCode::EmptyIndex)?;
-        let internal_num = self.state.options.read().search_internal_result_num.max(1) as usize;
-        let quantizer = self.state.quantizer.read().clone();
+        let internal_num = self.state.options.load().search_internal_result_num.max(1) as usize;
+        let quantizer = self.state.quantizer.load();
 
         let search_start = Instant::now();
         if query.result_num >= internal_num {
@@ -948,7 +951,6 @@ impl<T: VectorElement> SpannIndex<T> {
                 st.total_latency = head_end.duration_since(search_start).as_secs_f64() * 1000.0;
             }
             {
-                let _rg = self.state.top_local_to_global_lock.read();
                 let n = query.result_num.min(query.results.len());
                 for res in &mut query.results[..n] {
                     if res.vid == -1 {
@@ -982,7 +984,6 @@ impl<T: VectorElement> SpannIndex<T> {
                 st.total_latency = head_end.duration_since(search_start).as_secs_f64() * 1000.0;
             }
             {
-                let _rg = self.state.top_local_to_global_lock.read();
                 for res in &mut internal_qr.results[..internal_num] {
                     if res.vid == -1 {
                         break;
@@ -1015,7 +1016,7 @@ impl<T: VectorElement> SpannIndex<T> {
         }
 
         if query.with_meta {
-            if let Some(meta) = self.state.metadata.read().clone() {
+            if let Some(ref meta) = self.state.metadata.load() {
                 let n = query.result_num.min(query.results.len());
                 for item in &mut query.results[..n] {
                     if item.vid >= 0 {
@@ -1069,7 +1070,6 @@ impl<T: VectorElement> SpannIndex<T> {
 
         let mut new_results = query.clone();
         {
-            let _rg = self.state.top_local_to_global_lock.read();
             let has_map = self.state.top_local_to_global_id.rows() > 0;
             for res in &mut new_results.results {
                 if res.vid == -1 {
@@ -1196,7 +1196,7 @@ impl<T: VectorElement> SpannIndex<T> {
             for _ in 0..existing_sz {
                 mem_meta.add(&[]);
             }
-            *self.state.metadata.write() = Some(Arc::new(mem_meta));
+            self.state.metadata.store(Some(Arc::new(mem_meta)));
         }
 
         let (begin, end) = {
@@ -1208,8 +1208,8 @@ impl<T: VectorElement> SpannIndex<T> {
                 idx_meta.as_ref(),
                 metadata.as_ref(),
                 m2v_guard.as_mut(),
-                |_b, e| {
-                    self.state.options.write().vector_size = e;
+                |_b, _e| {
+                    // `allocator.vector_size` tracks `e` atomically; avoid cloning/swapping `Options` on every AddIndex batch!
                     Ok((0, 0))
                 },
             )?
@@ -1382,11 +1382,11 @@ impl<T: VectorElement> SpannIndex<T> {
     }
 
     pub fn stop_merge(&self) {
-        self.state.options.write().in_place = true;
+        self.state.options.update(|o| o.in_place = true);
     }
 
     pub fn open_merge(&self) {
-        self.state.options.write().in_place = false;
+        self.state.options.update(|o| o.in_place = false);
     }
 
     pub fn checkpoint(&self) -> SptagResult<()> {
@@ -1418,7 +1418,6 @@ impl<T: VectorElement> SpannIndex<T> {
             if let Some(top) = self.state.top_index.read().clone() {
                 top.save_index_to_folder(&pb_dir.join(&opts.head_index_folder))?;
             }
-            let _rg = self.state.top_local_to_global_lock.read();
             self.state
                 .top_local_to_global_id
                 .save_to_file(&pb_dir.join(&opts.head_id_file))?;
@@ -1522,8 +1521,7 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
             return Err(ErrorCode::EmptyData);
         }
 
-        let (method, threads) = {
-            let mut g = self.state.options.write();
+        let (method, threads) = self.state.options.update(|g| {
             g.value_type = T::VALUE_TYPE;
             g.dim = dimension;
             g.vector_size = vector_num;
@@ -1535,7 +1533,7 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
                 g.build_ssd_index = true;
             }
             (g.dist_calc_method, g.ssd_number_of_threads.max(1) as usize)
-        };
+        });
         self.state.allocator.set_vector_size(vector_num);
 
         let quantizer = self.state.quantizer.read().clone();
@@ -1795,7 +1793,7 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
         let refined_top = top.refine_index(Some(&mut head_old_to_new))?;
 
         {
-            let _wg = self.state.top_local_to_global_lock.write();
+            let _wg = self.state.top_local_to_global_write_lock.lock();
             let old_rows = self.state.top_local_to_global_id.rows();
             let new_rows = refined_top.get_num_samples().max(0);
             let mut new_l2g = vec![-1 as SizeType; new_rows as usize];
@@ -1830,7 +1828,7 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
             }
         }
 
-        *self.state.top_index.write() = Some(refined_top);
+        self.state.top_index.store(Some(refined_top));
         if let Some(out_map) = old_to_new {
             *out_map = head_old_to_new;
         }
@@ -1878,6 +1876,16 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
     }
 
     fn get_parameter(&self, param: &str, section: Option<&str>) -> String {
+        if param.eq_ignore_ascii_case("VectorSize")
+            && section.is_none_or(|s| s.eq_ignore_ascii_case("Base"))
+        {
+            let cur = self
+                .state
+                .allocator
+                .vector_size()
+                .max(self.state.options.read().vector_size);
+            return cur.to_string();
+        }
         if let Some(sec) = section {
             if sec.eq_ignore_ascii_case("BuildHead") && !param.eq_ignore_ascii_case("isExecute") {
                 if let Some(top) = self.state.top_index.read().as_ref() {
@@ -1912,12 +1920,17 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
                 }
                 return Ok(());
             }
-            self.state.options.write().set_parameter(sec, param, value)?;
+            let mut res = Ok(());
+            self.state.options.update(|o| {
+                res = o.set_parameter(sec, param, value);
+            });
+            res?;
         } else {
-            let mut guard = self.state.options.write();
-            for sec in ["Base", "SelectHead", "BuildHead", "BuildSSDIndex"] {
-                let _ = guard.set_parameter(sec, param, value);
-            }
+            self.state.options.update(|guard| {
+                for sec in ["Base", "SelectHead", "BuildHead", "BuildSSDIndex"] {
+                    let _ = guard.set_parameter(sec, param, value);
+                }
+            });
         }
 
         if param.eq_ignore_ascii_case("EnableADC") {
@@ -1937,7 +1950,7 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
         if let Some(ref q) = quantizer {
             q.set_enable_adc(adc);
         }
-        *self.state.quantizer.write() = quantizer.clone();
+        self.state.quantizer.store(quantizer.clone());
         if let Some(top) = self.state.top_index.read().as_ref() {
             top.set_quantizer(quantizer);
         }
@@ -1948,7 +1961,7 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
     }
 
     fn set_quantizer_adc(&self, enable_adc: bool) {
-        self.state.options.write().enable_adc = enable_adc;
+        self.state.options.update(|o| o.enable_adc = enable_adc);
         if let Some(q) = self.state.quantizer.read().as_ref() {
             q.set_enable_adc(enable_adc);
         }
@@ -1958,7 +1971,7 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
     }
 
     fn set_metadata(&self, metadata: Option<Arc<dyn MetadataSet>>) {
-        *self.state.metadata.write() = metadata;
+        self.state.metadata.store(metadata);
     }
 
     fn get_metadata(&self) -> Option<Arc<dyn MetadataSet>> {
@@ -1980,24 +1993,20 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
         fs::create_dir_all(folder).map_err(|_| ErrorCode::FailedCreateFile)?;
         let orig_index_dir = self.state.options.read().index_directory.clone();
 
-        {
-            let mut og = self.state.options.write();
+        self.state.options.update(|og| {
             let cur_alloc = self.state.allocator.vector_size();
             if cur_alloc > og.vector_size {
                 og.vector_size = cur_alloc;
             }
             og.index_directory = folder.to_string_lossy().into_owned();
-        }
+        });
 
         let opts = self.state.options.read().clone();
         top.save_index_to_folder(&folder.join(&opts.head_index_folder))?;
 
-        {
-            let _rg = self.state.top_local_to_global_lock.read();
-            self.state
-                .top_local_to_global_id
-                .save_to_file(&folder.join(&opts.head_id_file))?;
-        }
+        self.state
+            .top_local_to_global_id
+            .save_to_file(&folder.join(&opts.head_id_file))?;
 
         if let Some(q) = self.state.quantizer.read().clone() {
             let q_name = if opts.quantizer_file_path.is_empty() {
@@ -2013,7 +2022,9 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
             let mut qw = BufWriter::new(q_file);
             q.save_quantizer(&mut qw)?;
             qw.flush().map_err(|_| ErrorCode::DiskIOFail)?;
-            self.state.options.write().quantizer_file_path = q_name;
+            self.state
+                .options
+                .update(|o| o.quantizer_file_path = q_name);
         }
 
         if let Some(meta) = self.state.metadata.read().clone() {

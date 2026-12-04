@@ -8,12 +8,12 @@ use crate::Core::SPANN::stats::SearchStats;
 use crate::Core::SPANN::iextra_searcher::{IExtraSearcher, SpannParentOps};
 use crate::Core::SPANN::extra_workspace::ExtraWorkSpace;
 use dashmap::DashMap;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use crate::Core::{
     BasicResult, BasicVectorSet, Dataset, DimensionType, DistCalcMethod, ErrorCode, IQuantizer,
-    KeyValueIO, MetadataSet, OptHashPosVector, QueryResult, SizeType, SptagResult, Storage,
-    VectorElement, VectorIndex, VectorValueType, VersionReadPolicy, WorkSpacePool, PAGE_SIZE,
-    PAGE_SIZE_EX,
+    KeyValueIO, MetadataSet, OptHashPosVector, QueryResult, ReadMostly, SizeType, SptagResult,
+    Storage, VectorElement, VectorIndex, VectorValueType, VersionReadPolicy, WorkSpacePool,
+    PAGE_SIZE, PAGE_SIZE_EX,
 };
 use crate::Core::Graph::{prepare_query_quantized_target, query_add_point, query_sort_result};
 use crate::Core::SPANN::{FileIO, FileIOOptions, MemoryKV};
@@ -28,31 +28,34 @@ use std::time::Instant;
 
 /// Shared state owned by `SpannIndex<T>` and exposed to `IExtraSearcher` layers via `WeakParentOps<T>`.
 ///
-/// Lock hierarchy (1:1 with `AnnService/inc/Core/SPANN/Index.h` & `SPANNIndex.cpp`):
+/// Phase-2 Lock Hierarchy:
 /// 1. `checkpoint_lock`: `AddIndex` acquires `.read()`, `Checkpoint` acquires `.write()` after `all_finished()`.
 /// 2. `allocator.add_lock` (`m_dataAddLock`): acquired inside `AddIndex` to allocate `[begin, end)` VIDs + metadata,
 ///    released BEFORE posting search/append; acquired BEFORE `data_delete_lock.write()` in `RefineIndex`.
 /// 3. `data_delete_lock` (`m_dataDeleteLock`): `.read()` in `DeleteIndex`/`ResetIndex`, `.write()` in `RefineIndex`.
-/// 4. `top_local_to_global_lock` (`m_topLocalToGlobalIDLock`): protects `top_local_to_global_id` + `top_global_to_local_id`.
+/// 4. `top_local_to_global_write_lock`: writer-only `Mutex` serializing `top_local_to_global_id` + `top_global_to_local_id`
+///    mutations; readers access `top_local_to_global_id` (`Dataset<SizeType>`) lock-free.
+/// 5. `options`, `quantizer`, `metadata`, `top_index`, `extra_searchers`, `dynamic_searchers`: `ReadMostly`
+///    lock-free atomic snapshots (`0` reader `LOCK XADD`s across NUMA sockets).
 pub struct SharedIndexState<T: VectorElement> {
     pub checkpoint_lock: RwLock<()>,
     pub allocator: IdMetaAllocator,
     pub data_delete_lock: RwLock<()>,
-    pub top_local_to_global_lock: RwLock<()>,
+    pub top_local_to_global_write_lock: Mutex<()>,
 
-    pub options: RwLock<Options>,
+    pub options: Arc<ReadMostly<Options>>,
     pub top_parameters: RwLock<Vec<(String, String)>>,
-    pub quantizer: RwLock<Option<Arc<dyn IQuantizer>>>,
-    pub metadata: RwLock<Option<Arc<dyn MetadataSet>>>,
+    pub quantizer: Arc<ReadMostly<Option<Arc<dyn IQuantizer>>>>,
+    pub metadata: ReadMostly<Option<Arc<dyn MetadataSet>>>,
     pub meta_to_vec: RwLock<Option<HashMap<Vec<u8>, SizeType>>>,
 
-    pub top_index: RwLock<Option<Arc<dyn VectorIndex>>>,
+    pub top_index: Arc<ReadMostly<Option<Arc<dyn VectorIndex>>>>,
     pub top_local_to_global_id: Dataset<SizeType>,
     pub top_global_to_local_id: DashMap<SizeType, SizeType>,
 
     pub shared_db: RwLock<Option<Arc<dyn KeyValueIO>>>,
-    pub extra_searchers: RwLock<Vec<Arc<dyn IExtraSearcher>>>,
-    pub dynamic_searchers: RwLock<Vec<Option<Arc<ExtraDynamicSearcher<T>>>>>,
+    pub extra_searchers: ReadMostly<Vec<Arc<dyn IExtraSearcher>>>,
+    pub dynamic_searchers: ReadMostly<Vec<Option<Arc<ExtraDynamicSearcher<T>>>>>,
     pub workspace_pool: WorkSpacePool<ExtraWorkSpace>,
     pub ready: AtomicBool,
 
@@ -60,15 +63,23 @@ pub struct SharedIndexState<T: VectorElement> {
 }
 
 /// Non-owning `SpannParentOps` adapter breaking any `Arc` cycle between `SharedIndexState<T>`
-/// (which holds `Vec<Arc<dyn IExtraSearcher>>`) and child `IExtraSearcher` instances.
+/// (which holds `Vec<Arc<dyn IExtraSearcher>>`) and child `IExtraSearcher` instances, while
+/// sharing cycle-free `options`, `quantizer`, and `top_index` directly so hot-path distance and
+/// configuration reads execute zero `Weak::upgrade()` atomic RMWs.
 pub struct WeakParentOps<T: VectorElement> {
     weak: Weak<SharedIndexState<T>>,
+    options: Arc<ReadMostly<Options>>,
+    quantizer: Arc<ReadMostly<Option<Arc<dyn IQuantizer>>>>,
+    top_index: Arc<ReadMostly<Option<Arc<dyn VectorIndex>>>>,
 }
 
 impl<T: VectorElement> WeakParentOps<T> {
     pub fn new(state: &Arc<SharedIndexState<T>>) -> Arc<dyn SpannParentOps> {
         Arc::new(Self {
             weak: Arc::downgrade(state),
+            options: Arc::clone(&state.options),
+            quantizer: Arc::clone(&state.quantizer),
+            top_index: Arc::clone(&state.top_index),
         })
     }
 
@@ -97,18 +108,18 @@ impl<T: VectorElement> SharedIndexState<T> {
             checkpoint_lock: RwLock::new(()),
             allocator: IdMetaAllocator::with_vector_size(vec_sz),
             data_delete_lock: RwLock::new(()),
-            top_local_to_global_lock: RwLock::new(()),
-            options: RwLock::new(opts),
+            top_local_to_global_write_lock: Mutex::new(()),
+            options: Arc::new(ReadMostly::new(opts)),
             top_parameters: RwLock::new(Vec::new()),
-            quantizer: RwLock::new(None),
-            metadata: RwLock::new(None),
+            quantizer: Arc::new(ReadMostly::new(None)),
+            metadata: ReadMostly::new(None),
             meta_to_vec: RwLock::new(None),
-            top_index: RwLock::new(None),
+            top_index: Arc::new(ReadMostly::new(None)),
             top_local_to_global_id: top_l2g,
             top_global_to_local_id: DashMap::new(),
             shared_db: RwLock::new(None),
-            extra_searchers: RwLock::new(Vec::new()),
-            dynamic_searchers: RwLock::new(Vec::new()),
+            extra_searchers: ReadMostly::new(Vec::new()),
+            dynamic_searchers: ReadMostly::new(Vec::new()),
             workspace_pool: WorkSpacePool::with_factory(0, ExtraWorkSpace::default),
             ready: AtomicBool::new(false),
             _marker: PhantomData,
@@ -168,19 +179,19 @@ impl<T: VectorElement> SharedIndexState<T> {
         self.workspace_pool.return_workspace(ws);
     }
 
-    /// Maps a `top_index` local VID to global VID under `top_local_to_global_lock.read()`.
+    /// Lock-free mapping from `top_index` local VID to global VID (`Dataset<SizeType>` uses atomic Acquire loads).
+    #[inline]
     pub fn map_top_local_to_global(&self, local_vid: SizeType) -> Option<SizeType> {
         if local_vid < 0 {
             return None;
         }
-        let _rg = self.top_local_to_global_lock.read();
         self.top_local_to_global_id
             .with_row(local_vid, |r| r[0])
     }
 
-    /// Rebuilds `top_global_to_local_id` from `top_local_to_global_id` under write lock.
+    /// Rebuilds `top_global_to_local_id` from `top_local_to_global_id` under writer lock.
     pub fn rebuild_top_global_to_local(&self, count: SizeType) {
-        let _wg = self.top_local_to_global_lock.write();
+        let _wg = self.top_local_to_global_write_lock.lock();
         self.top_global_to_local_id.clear();
         let rows = count.min(self.top_local_to_global_id.rows());
         for i in 0..rows {
@@ -197,19 +208,20 @@ impl<T: VectorElement> SharedIndexState<T> {
     pub fn ensure_posting_page_limits(&self) -> (usize, usize) {
         let stored_vec_bytes = self.stored_vector_bytes();
         let vec_info_size = std::mem::size_of::<SizeType>() + 1 + stored_vec_bytes.max(1);
-        let mut opts = self.options.write();
-        let min_pages = ((opts.posting_vector_limit.max(1) as usize) * vec_info_size)
-            .div_ceil(PAGE_SIZE) as i32;
-        if opts.posting_page_limit < min_pages {
-            opts.posting_page_limit = min_pages;
-        }
-        if opts.search_posting_page_limit < opts.posting_page_limit {
-            opts.search_posting_page_limit = opts.posting_page_limit;
-        }
-        (
-            opts.posting_page_limit.max(1) as usize,
-            opts.search_posting_page_limit.max(1) as usize,
-        )
+        self.options.update(|opts| {
+            let min_pages = ((opts.posting_vector_limit.max(1) as usize) * vec_info_size)
+                .div_ceil(PAGE_SIZE) as i32;
+            if opts.posting_page_limit < min_pages {
+                opts.posting_page_limit = min_pages;
+            }
+            if opts.search_posting_page_limit < opts.posting_page_limit {
+                opts.search_posting_page_limit = opts.posting_page_limit;
+            }
+            (
+                opts.posting_page_limit.max(1) as usize,
+                opts.search_posting_page_limit.max(1) as usize,
+            )
+        })
     }
 
     /// Exact port of `SPANNIndex::SearchDiskIndex` (`SPANNIndex.cpp`).
@@ -220,7 +232,7 @@ impl<T: VectorElement> SharedIndexState<T> {
         to_layer: usize,
         ws_opt: Option<&mut ExtraWorkSpace>,
     ) -> SptagResult<()> {
-        let searchers: Vec<Arc<dyn IExtraSearcher>> = self.extra_searchers.read().clone();
+        let searchers: &[Arc<dyn IExtraSearcher>] = self.extra_searchers.load();
         if searchers.is_empty() {
             return Err(ErrorCode::EmptyIndex);
         }
@@ -228,16 +240,12 @@ impl<T: VectorElement> SharedIndexState<T> {
             return Ok(());
         }
 
-        let (max_check, hash_exp, internal_num, storage) = {
-            let g = self.options.read();
-            (
-                g.max_check.max(16),
-                g.hash_exp.max(0) as usize,
-                g.search_internal_result_num.max(1) as usize,
-                g.storage,
-            )
-        };
-        let quantizer = self.quantizer.read().clone();
+        let g = self.options.load();
+        let max_check = g.max_check.max(16);
+        let hash_exp = g.hash_exp.max(0) as usize;
+        let internal_num = g.search_internal_result_num.max(1) as usize;
+        let storage = g.storage;
+        let quantizer = self.quantizer.load();
 
         let mut owned_ws: Option<ExtraWorkSpace> = None;
         let ex_ws: &mut ExtraWorkSpace = match ws_opt {
@@ -357,12 +365,12 @@ impl<T: VectorElement> SharedIndexState<T> {
     ) -> SptagResult<()> {
         let top = self
             .top_index
-            .read()
-            .clone()
+            .load()
+            .as_ref()
             .ok_or(ErrorCode::EmptyIndex)?;
-        let internal_num = self.options.read().search_internal_result_num.max(1) as usize;
-        let quantizer = self.quantizer.read().clone();
-        let num_extra_layers = self.extra_searchers.read().len();
+        let internal_num = self.options.load().search_internal_result_num.max(1) as usize;
+        let quantizer = self.quantizer.load();
+        let num_extra_layers = self.extra_searchers.load().len();
 
         if query.result_num >= internal_num {
             if let Some(ref q) = quantizer {
@@ -370,7 +378,6 @@ impl<T: VectorElement> SharedIndexState<T> {
             }
             top.search_index(query, false)?;
             {
-                let _rg = self.top_local_to_global_lock.read();
                 let n = query.result_num.min(query.results.len());
                 for res in &mut query.results[..n] {
                     if res.vid == -1 {
@@ -393,7 +400,6 @@ impl<T: VectorElement> SharedIndexState<T> {
             }
             top.search_index(&mut internal_qr, false)?;
             {
-                let _rg = self.top_local_to_global_lock.read();
                 for res in &mut internal_qr.results[..internal_num] {
                     if res.vid == -1 {
                         break;
@@ -418,12 +424,12 @@ impl<T: VectorElement> SharedIndexState<T> {
 }
 
 impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
+    #[inline]
     fn compute_distance(&self, p_x: &[u8], p_y: &[u8]) -> f32 {
-        let (method, dim) = {
-            let g = self.options.read();
-            (g.dist_calc_method, g.dim.max(0) as usize)
-        };
-        if let Some(q) = self.quantizer.read().as_ref() {
+        let g = self.options.load();
+        let method = g.dist_calc_method;
+        let dim = g.dim.max(0) as usize;
+        if let Some(q) = self.quantizer.load().as_ref() {
             match method {
                 DistCalcMethod::L2 => q.l2_distance(p_x, p_y),
                 _ => q.cosine_distance(p_x, p_y),
@@ -433,12 +439,12 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
         }
     }
 
+    #[inline]
     fn compute_stored_distance(&self, p_x: &[u8], p_y: &[u8]) -> f32 {
-        let (method, dim) = {
-            let g = self.options.read();
-            (g.dist_calc_method, g.dim.max(0) as usize)
-        };
-        if let Some(q) = self.quantizer.read().as_ref() {
+        let g = self.options.load();
+        let method = g.dist_calc_method;
+        let dim = g.dim.max(0) as usize;
+        if let Some(q) = self.quantizer.load().as_ref() {
             match method {
                 DistCalcMethod::L2 => q.l2_distance_sdc(p_x, p_y),
                 _ => q.cosine_distance_sdc(p_x, p_y),
@@ -448,60 +454,74 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
         }
     }
 
+    #[inline]
     fn quantizer(&self) -> Option<Arc<dyn IQuantizer>> {
-        self.quantizer.read().clone()
+        self.quantizer.load().clone()
     }
 
+    #[inline]
+    fn quantizer_ref(&self) -> Option<&Arc<dyn IQuantizer>> {
+        self.quantizer.load().as_ref()
+    }
+
+    #[inline]
+    fn options_ref(&self) -> &Options {
+        self.options.load()
+    }
+
+    #[inline]
     fn dist_calc_method(&self) -> DistCalcMethod {
-        self.options.read().dist_calc_method
+        self.options.load().dist_calc_method
     }
 
+    #[inline]
     fn value_type(&self) -> VectorValueType {
         T::VALUE_TYPE
     }
 
+    #[inline]
     fn feature_dim(&self) -> DimensionType {
-        if let Some(top) = self.top_index.read().as_ref() {
+        if let Some(top) = self.top_index.load().as_ref() {
             let d = top.get_feature_dim();
             if d > 0 {
                 return d;
             }
         }
-        self.options.read().dim
+        self.options.load().dim
     }
 
+    #[inline]
     fn stored_vector_bytes(&self) -> usize {
-        if let Some(q) = self.quantizer.read().as_ref() {
+        if let Some(q) = self.quantizer.load().as_ref() {
             q.num_subvectors().max(1) as usize
         } else {
-            let dim = self.options.read().dim.max(0) as usize;
+            let dim = self.options.load().dim.max(0) as usize;
             dim * std::mem::size_of::<T>()
         }
     }
 
+    #[inline]
     fn raw_vector_bytes(&self) -> usize {
-        if let Some(q) = self.quantizer.read().as_ref() {
+        if let Some(q) = self.quantizer.load().as_ref() {
             q.reconstruct_size()
         } else {
-            let dim = self.options.read().dim.max(0) as usize;
+            let dim = self.options.load().dim.max(0) as usize;
             dim * std::mem::size_of::<T>()
         }
     }
 
+    #[inline]
     fn data_block_size(&self) -> SizeType {
-        self.options.read().dataset_rows_in_block.max(1024)
+        self.options.load().dataset_rows_in_block.max(1024)
     }
 
+    #[inline]
     fn data_capacity(&self) -> SizeType {
-        self.options.read().dataset_capacity
-    }
-
-    fn get_options_snapshot(&self) -> Options {
-        self.options.read().clone()
+        self.options.load().dataset_capacity
     }
 
     fn get_metadata_bytes(&self, vid: SizeType) -> Option<Vec<u8>> {
-        self.metadata.read().as_ref()?.get_metadata(vid)
+        self.metadata.load().as_ref()?.get_metadata(vid)
     }
 
     fn init_workspace(&self, ws: &mut ExtraWorkSpace, clear: bool) {
@@ -667,7 +687,6 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
         if layer < searchers.len() {
             return searchers[layer].contain_sample(vid);
         }
-        drop(searchers);
 
         let Some(local_id) = self.top_global_to_local_id.get(&vid).map(|v| *v) else {
             return false;
@@ -686,10 +705,9 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
 
         let top = self
             .top_index
-            .read()
-            .clone()
+            .load()
+            .as_ref()
             .ok_or(ErrorCode::EmptyIndex)?;
-        let _rg = self.top_local_to_global_lock.read();
         let rows = self.top_local_to_global_id.rows();
         let mut gids = Vec::with_capacity(rows.max(0) as usize);
         for i in 0..rows {
@@ -711,9 +729,8 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
         to_layer: usize,
         ws: &mut ExtraWorkSpace,
     ) -> SptagResult<()> {
-        let searcher_opt = self.extra_searchers.read().get(to_layer).cloned();
-        if let Some(searcher) = searcher_opt {
-            let (vt, vdim) = if let Some(q) = self.quantizer.read().as_ref() {
+        if let Some(searcher) = self.extra_searchers.load().get(to_layer) {
+            let (vt, vdim) = if let Some(q) = self.quantizer.load().as_ref() {
                 (VectorValueType::UInt8, q.num_subvectors())
             } else {
                 (T::VALUE_TYPE, dim)
@@ -724,8 +741,8 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
 
         let top = self
             .top_index
-            .read()
-            .clone()
+            .load()
+            .as_ref()
             .ok_or(ErrorCode::EmptyIndex)?;
 
         if let Some(local_id) = self.top_global_to_local_id.get(&vid).map(|v| *v) {
@@ -733,14 +750,16 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
             return Ok(());
         }
 
-        let stored_dim = if let Some(q) = self.quantizer.read().as_ref() {
+        let stored_dim = if let Some(q) = self.quantizer.load().as_ref() {
             q.num_subvectors()
         } else {
             dim
         };
         let (begin, end) = top.add_index_id(vector_bytes, 1, stored_dim)?;
         {
-            let _wg = self.top_local_to_global_lock.write();
+            // Publish `top_local_to_global_id[begin] = vid` BEFORE `top.add_index_idx` links `begin`
+            // into the navigable BKT graph so lock-free readers always see a valid global VID.
+            let _wg = self.top_local_to_global_write_lock.lock();
             let cur_rows = self.top_local_to_global_id.rows();
             if cur_rows == 0 {
                 let blk = self.data_block_size();
@@ -761,8 +780,7 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
 
     fn delete_in_layer(&self, vid: SizeType, layer: usize) -> SptagResult<()> {
         let _dg = self.data_delete_lock.read();
-        let searcher_opt = self.extra_searchers.read().get(layer).cloned();
-        if let Some(searcher) = searcher_opt {
+        if let Some(searcher) = self.extra_searchers.load().get(layer) {
             return searcher.delete_index(vid);
         }
 
@@ -771,8 +789,8 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
         };
         let top = self
             .top_index
-            .read()
-            .clone()
+            .load()
+            .as_ref()
             .ok_or(ErrorCode::EmptyIndex)?;
         top.delete_index_by_id(local_id)
     }
@@ -788,54 +806,100 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
 }
 
 impl<T: VectorElement> SpannParentOps for WeakParentOps<T> {
+    #[inline]
     fn compute_distance(&self, p_x: &[u8], p_y: &[u8]) -> f32 {
-        self.upgrade()
-            .map_or(0.0, |s| s.compute_distance(p_x, p_y))
+        let g = self.options.load();
+        let method = g.dist_calc_method;
+        let dim = g.dim.max(0) as usize;
+        if let Some(q) = self.quantizer.load().as_ref() {
+            match method {
+                DistCalcMethod::L2 => q.l2_distance(p_x, p_y),
+                _ => q.cosine_distance(p_x, p_y),
+            }
+        } else {
+            compute_distance_bytes(T::VALUE_TYPE, method, p_x, p_y, dim)
+        }
     }
 
+    #[inline]
     fn compute_stored_distance(&self, p_x: &[u8], p_y: &[u8]) -> f32 {
-        self.upgrade()
-            .map_or(0.0, |s| s.compute_stored_distance(p_x, p_y))
+        let g = self.options.load();
+        let method = g.dist_calc_method;
+        let dim = g.dim.max(0) as usize;
+        if let Some(q) = self.quantizer.load().as_ref() {
+            match method {
+                DistCalcMethod::L2 => q.l2_distance_sdc(p_x, p_y),
+                _ => q.cosine_distance_sdc(p_x, p_y),
+            }
+        } else {
+            compute_distance_bytes(T::VALUE_TYPE, method, p_x, p_y, dim)
+        }
     }
 
+    #[inline]
     fn quantizer(&self) -> Option<Arc<dyn IQuantizer>> {
-        self.upgrade().and_then(|s| s.quantizer())
+        self.quantizer.load().clone()
     }
 
+    #[inline]
+    fn quantizer_ref(&self) -> Option<&Arc<dyn IQuantizer>> {
+        self.quantizer.load().as_ref()
+    }
+
+    #[inline]
+    fn options_ref(&self) -> &Options {
+        self.options.load()
+    }
+
+    #[inline]
     fn dist_calc_method(&self) -> DistCalcMethod {
-        self.upgrade()
-            .map_or(DistCalcMethod::Undefined, |s| s.dist_calc_method())
+        self.options.load().dist_calc_method
     }
 
+    #[inline]
     fn value_type(&self) -> VectorValueType {
         T::VALUE_TYPE
     }
 
+    #[inline]
     fn feature_dim(&self) -> DimensionType {
-        self.upgrade().map_or(-1, |s| s.feature_dim())
+        if let Some(top) = self.top_index.load().as_ref() {
+            let d = top.get_feature_dim();
+            if d > 0 {
+                return d;
+            }
+        }
+        self.options.load().dim
     }
 
+    #[inline]
     fn stored_vector_bytes(&self) -> usize {
-        self.upgrade().map_or(0, |s| s.stored_vector_bytes())
+        if let Some(q) = self.quantizer.load().as_ref() {
+            q.num_subvectors().max(1) as usize
+        } else {
+            let dim = self.options.load().dim.max(0) as usize;
+            dim * std::mem::size_of::<T>()
+        }
     }
 
+    #[inline]
     fn raw_vector_bytes(&self) -> usize {
-        self.upgrade().map_or(0, |s| s.raw_vector_bytes())
+        if let Some(q) = self.quantizer.load().as_ref() {
+            q.reconstruct_size()
+        } else {
+            let dim = self.options.load().dim.max(0) as usize;
+            dim * std::mem::size_of::<T>()
+        }
     }
 
+    #[inline]
     fn data_block_size(&self) -> SizeType {
-        self.upgrade().map_or(1024 * 1024, |s| s.data_block_size())
+        self.options.load().dataset_rows_in_block.max(1024)
     }
 
+    #[inline]
     fn data_capacity(&self) -> SizeType {
-        self.upgrade()
-            .map_or(crate::Core::MAX_SIZE, |s| s.data_capacity())
-    }
-
-    fn get_options_snapshot(&self) -> Options {
-        self.upgrade()
-            .map(|s| s.get_options_snapshot())
-            .unwrap_or_default()
+        self.options.load().dataset_capacity
     }
 
     fn get_metadata_bytes(&self, vid: SizeType) -> Option<Vec<u8>> {
@@ -843,8 +907,27 @@ impl<T: VectorElement> SpannParentOps for WeakParentOps<T> {
     }
 
     fn init_workspace(&self, ws: &mut ExtraWorkSpace, clear: bool) {
-        if let Some(s) = self.upgrade() {
-            s.init_workspace(ws, clear);
+        let g = self.options.load();
+        let block_io = g.storage != Storage::STATIC;
+        let max_pages = (g.posting_page_limit.max(g.search_posting_page_limit) + g.buffer_length)
+            .max(1) as usize;
+        let max_page_bytes = max_pages << PAGE_SIZE_EX;
+        if clear {
+            ws.clear(
+                g.search_internal_result_num.max(1) as usize,
+                max_page_bytes,
+                block_io,
+                g.enable_data_compression,
+            );
+        } else {
+            ws.initialize(
+                g.max_check.max(16),
+                g.hash_exp,
+                g.search_internal_result_num.max(g.reassign_k).max(1) as usize,
+                max_page_bytes,
+                block_io,
+                g.enable_data_compression,
+            );
         }
     }
 
@@ -854,8 +937,9 @@ impl<T: VectorElement> SpannParentOps for WeakParentOps<T> {
             .prepare_db(layer)
     }
 
+    #[inline]
     fn top_index(&self) -> Option<Arc<dyn VectorIndex>> {
-        self.upgrade()?.top_index()
+        self.top_index.load().clone()
     }
 
     fn get_top_sample_bytes(
