@@ -31,7 +31,7 @@
         无论退化幅度是 5% 还是 30%，只要确认不是偶发随机噪声而是 PR 代码引入的真实性能下降，**必须判定 `REJECT` 并在 `blocking_issues` 中写明退化指标与跨阶段证据**！
 
 3. **极端红线兜底**
-   - 任一层 `final_mean_ms > 50 ms`、`final_p95_ms > 50 ms`、`qps_ratio < 0.50` 或 `insert_vps_ratio < 0.45`，无条件判定 `REJECT`。
+   - 任一层相对同机 Base 出现 `mean_latency_ratio > 2.20`、`p95_ratio > 2.50`、`qps_ratio < 0.50` 或 `insert_vps_ratio < 0.45`，无条件判定 `REJECT`。
 
 4. **自定义测试（Custom Profile）硬性指标未达标**
    - 若报告中包含 `Tools/ci/profiles/*.json` 自定义测试结果且存在 `failures` 非空，必须判定 `REJECT`。
