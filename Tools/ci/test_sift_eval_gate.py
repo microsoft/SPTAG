@@ -85,7 +85,11 @@ class SiftEvalGateTests(unittest.TestCase):
         ref = {
             "final_recall_at_k": 0.9600,
             "final_qps": 5000.0,
+            "final_mean_ms": 5.0,
+            "final_p50_ms": 5.1,
             "final_p95_ms": 6.0,
+            "final_p99_ms": 9.0,
+            "max_round2_p95_ms": 7.0,
             "aggregate_insert_vps": 4000.0,
         }
 
@@ -101,7 +105,20 @@ class SiftEvalGateTests(unittest.TestCase):
         self.assertIn("Recall@K dropped", failures[0])
         self.assertEqual(warnings, [])
 
-        # 2. Moderate QPS regression warns in warn mode, fails in hard mode
+        # 2. Search latency (Mean / P50 / P99) regression is caught even if QPS and P95 look ok
+        cand_lat_reg = dict(ref, final_mean_ms=6.5, final_p50_ms=6.6, final_p99_ms=14.0)
+        failures_lat_h, _, deltas_lat = gate.evaluate_regression_thresholds(
+            cand_lat_reg, ref,
+            min_recall=0.94, max_recall_drop=0.01,
+            min_qps_ratio=0.85, max_p95_ratio=1.20, min_insert_ratio=0.80,
+            perf_mode="hard",
+        )
+        self.assertEqual(len(failures_lat_h), 3)
+        self.assertAlmostEqual(deltas_lat["mean_latency_ratio"], 1.30)
+        self.assertAlmostEqual(deltas_lat["p50_ratio"], 6.6 / 5.1, places=3)
+        self.assertAlmostEqual(deltas_lat["p99_ratio"], 14.0 / 9.0, places=3)
+
+        # 3. Moderate QPS regression warns in warn mode, fails in hard mode
         cand_moderate_slow = dict(ref, final_qps=4000.0)  # 0.80x < 0.85x
         failures_w, warnings_w, _ = gate.evaluate_regression_thresholds(
             cand_moderate_slow, ref,

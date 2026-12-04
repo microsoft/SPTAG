@@ -508,16 +508,26 @@ def validate_spfresh_output(data, log_text, saved_ini_path, checkpoint_path, *,
         require(qps > 0 and mean_ms > 0, f"Non-positive QPS/meanLatency in phase {phase} round {round_id}")
         require(0 <= min_ms <= p50_ms <= p90_ms <= p95_ms <= p99_ms <= max_ms,
                 f"Non-monotonic latency percentiles in phase {phase} round {round_id}")
+        require(min_ms <= mean_ms <= max_ms,
+                f"Mean search latency {mean_ms} outside [min={min_ms}, max={max_ms}] in phase {phase} round {round_id}")
 
-        layer_breakdown = query.get("latencyBreakdown", {}).get("layers", {})
+        lb = query.get("latencyBreakdown") or {}
+        layer_breakdown = lb.get("layers", {})
         require(set(layer_breakdown) == {str(i) for i in range(layers)},
                 f"Expected layer breakdown keys 0..{layers - 1}, got {sorted(layer_breakdown)}")
+        layers_total_mean = 0.0
         for layer_metrics in layer_breakdown.values():
             require(float(layer_metrics.get("postingCountMean", 0)) > 0 and
                     float(layer_metrics.get("listElementsMean", 0)) > 0 and
                     float(layer_metrics.get("versionCheckCountMean", -1)) == 0 and
                     float(layer_metrics.get("versionMapMs", {}).get("mean", -1)) == 0,
                     f"Unexpected FILEIO layer telemetry in phase {phase} round {round_id}: {layer_metrics}")
+            layers_total_mean += float((layer_metrics.get("totalMs") or {}).get("mean", 0.0))
+
+        posting_read_mean = float((lb.get("postingReadMs") or {}).get("mean", 0.0))
+        comp_mean = float((lb.get("compMs") or {}).get("mean", 0.0))
+        setup_mean = float((lb.get("setupMs") or {}).get("mean", 0.0))
+        head_mean = max(0.0, mean_ms - layers_total_mean)
 
         if round_id == 2:
             round2_rows.append({
@@ -527,11 +537,22 @@ def validate_spfresh_output(data, log_text, saved_ini_path, checkpoint_path, *,
                 "qps": qps,
                 "mean_ms": mean_ms,
                 "p50_ms": p50_ms,
+                "p90_ms": p90_ms,
                 "p95_ms": p95_ms,
                 "p99_ms": p99_ms,
+                "posting_read_mean_ms": posting_read_mean,
+                "comp_mean_ms": comp_mean,
+                "setup_mean_ms": setup_mean,
+                "head_mean_ms": head_mean,
             })
 
+    latency_limit_ms = saved.getfloat("BuildSSDIndex", "LatencyLimit", fallback=50.0)
     final_r2 = round2_rows[-1]
+    require(
+        final_r2["mean_ms"] <= latency_limit_ms and final_r2["p95_ms"] <= latency_limit_ms,
+        f"Final search latency (mean={final_r2['mean_ms']:.3f}ms, p95={final_r2['p95_ms']:.3f}ms) "
+        f"exceeded BuildSSDIndex.LatencyLimit={latency_limit_ms:.1f}ms",
+    )
     return {
         "layers": layers,
         "total_vectors": total_vectors,
@@ -541,8 +562,15 @@ def validate_spfresh_output(data, log_text, saved_ini_path, checkpoint_path, *,
         "final_qps": final_r2["qps"],
         "final_mean_ms": final_r2["mean_ms"],
         "final_p50_ms": final_r2["p50_ms"],
+        "final_p90_ms": final_r2["p90_ms"],
         "final_p95_ms": final_r2["p95_ms"],
         "final_p99_ms": final_r2["p99_ms"],
+        "max_round2_mean_ms": max(r["mean_ms"] for r in round2_rows),
+        "max_round2_p95_ms": max(r["p95_ms"] for r in round2_rows),
+        "max_round2_p99_ms": max(r["p99_ms"] for r in round2_rows),
+        "final_posting_read_mean_ms": final_r2["posting_read_mean_ms"],
+        "final_comp_mean_ms": final_r2["comp_mean_ms"],
+        "final_head_mean_ms": final_r2["head_mean_ms"],
         "insert_total_seconds": insert_seconds_sum,
         "aggregate_insert_vps": insert_vectors / insert_seconds_sum,
         "round2_series": round2_rows,
@@ -552,10 +580,14 @@ def validate_spfresh_output(data, log_text, saved_ini_path, checkpoint_path, *,
 def load_published_sift10m_baseline(report_relpath):
     report_dir = REPO_ROOT / report_relpath
     results = json.loads((report_dir / "results.json").read_text())
-    final_round2 = next(
-        row for row in results["query_rounds"]
-        if row["phase"] == 10 and row["round"] == 2
+    round2_all = [row for row in results["query_rounds"] if row["round"] == 2]
+    final_round2 = next(row for row in round2_all if row["phase"] == 10)
+    lb = final_round2.get("latency_breakdown") or {}
+    layers_total_mean = sum(
+        float((lm.get("totalMs") or {}).get("mean", 0.0))
+        for lm in (lb.get("layers") or {}).values()
     )
+    mean_ms = float(final_round2["mean_ms"])
     with (report_dir / "insertions.csv").open(newline="") as handle:
         insert_rows = list(csv.DictReader(handle))
     total_inserted = sum(int(r["inserted"]) for r in insert_rows)
@@ -564,22 +596,38 @@ def load_published_sift10m_baseline(report_relpath):
         "source_report": report_relpath,
         "final_recall_at_k": float(final_round2["recall_at_5"]),
         "final_qps": float(final_round2["qps"]),
-        "final_mean_ms": float(final_round2["mean_ms"]),
+        "final_mean_ms": mean_ms,
+        "final_p50_ms": float(final_round2["p50_ms"]),
+        "final_p90_ms": float(final_round2["p90_ms"]),
         "final_p95_ms": float(final_round2["p95_ms"]),
         "final_p99_ms": float(final_round2["p99_ms"]),
+        "max_round2_mean_ms": max(float(r["mean_ms"]) for r in round2_all),
+        "max_round2_p95_ms": max(float(r["p95_ms"]) for r in round2_all),
+        "max_round2_p99_ms": max(float(r["p99_ms"]) for r in round2_all),
+        "final_posting_read_mean_ms": float((lb.get("postingReadMs") or {}).get("mean", 0.0)),
+        "final_comp_mean_ms": float((lb.get("compMs") or {}).get("mean", 0.0)),
+        "final_head_mean_ms": max(0.0, mean_ms - layers_total_mean),
         "aggregate_insert_vps": total_inserted / total_insert_sec,
     }
 
 
 def evaluate_regression_thresholds(candidate, reference, *, min_recall, max_recall_drop,
                                    min_qps_ratio, max_p95_ratio, min_insert_ratio,
+                                   max_mean_ratio=None, max_p50_ratio=None, max_p99_ratio=None,
                                    perf_mode="warn", label="layer"):
-    """Compare candidate metrics against reference (Base binary or published report).
+    """Compare candidate metrics (including full search latency distribution) against reference.
 
     Returns (hard_failures, warnings, deltas_dict).
     """
     hard_failures = []
     warnings = []
+
+    if max_mean_ratio is None:
+        max_mean_ratio = max_p95_ratio
+    if max_p50_ratio is None:
+        max_p50_ratio = max_p95_ratio
+    if max_p99_ratio is None:
+        max_p99_ratio = round(max_p95_ratio + 0.15, 3)
 
     cand_recall = candidate["final_recall_at_k"]
     ref_recall = reference["final_recall_at_k"]
@@ -596,7 +644,20 @@ def evaluate_regression_thresholds(candidate, reference, *, min_recall, max_reca
         )
 
     qps_ratio = candidate["final_qps"] / reference["final_qps"]
+    mean_ratio = candidate["final_mean_ms"] / reference["final_mean_ms"]
+    p50_ratio = (
+        candidate["final_p50_ms"] / reference["final_p50_ms"]
+        if "final_p50_ms" in candidate and "final_p50_ms" in reference else mean_ratio
+    )
     p95_ratio = candidate["final_p95_ms"] / reference["final_p95_ms"]
+    p99_ratio = (
+        candidate["final_p99_ms"] / reference["final_p99_ms"]
+        if "final_p99_ms" in candidate and "final_p99_ms" in reference else p95_ratio
+    )
+    max_phase_p95_ratio = (
+        candidate["max_round2_p95_ms"] / reference["max_round2_p95_ms"]
+        if "max_round2_p95_ms" in candidate and "max_round2_p95_ms" in reference else p95_ratio
+    )
     ins_ratio = candidate["aggregate_insert_vps"] / reference["aggregate_insert_vps"]
 
     perf_issues = []
@@ -605,10 +666,31 @@ def evaluate_regression_thresholds(candidate, reference, *, min_recall, max_reca
             f"[{label}] QPS ratio {qps_ratio:.3f}x ({candidate['final_qps']:.1f} vs {reference['final_qps']:.1f}) "
             f"< {min_qps_ratio:.2f}x"
         )
+    if mean_ratio > max_mean_ratio:
+        perf_issues.append(
+            f"[{label}] Mean search latency ratio {mean_ratio:.3f}x "
+            f"({candidate['final_mean_ms']:.3f}ms vs {reference['final_mean_ms']:.3f}ms) > {max_mean_ratio:.2f}x"
+        )
+    if "final_p50_ms" in candidate and "final_p50_ms" in reference and p50_ratio > max_p50_ratio:
+        perf_issues.append(
+            f"[{label}] P50 search latency ratio {p50_ratio:.3f}x "
+            f"({candidate['final_p50_ms']:.3f}ms vs {reference['final_p50_ms']:.3f}ms) > {max_p50_ratio:.2f}x"
+        )
     if p95_ratio > max_p95_ratio:
         perf_issues.append(
-            f"[{label}] P95 latency ratio {p95_ratio:.3f}x ({candidate['final_p95_ms']:.3f}ms vs "
+            f"[{label}] P95 search latency ratio {p95_ratio:.3f}x ({candidate['final_p95_ms']:.3f}ms vs "
             f"{reference['final_p95_ms']:.3f}ms) > {max_p95_ratio:.2f}x"
+        )
+    if "final_p99_ms" in candidate and "final_p99_ms" in reference and p99_ratio > max_p99_ratio:
+        perf_issues.append(
+            f"[{label}] P99 search latency ratio {p99_ratio:.3f}x "
+            f"({candidate['final_p99_ms']:.3f}ms vs {reference['final_p99_ms']:.3f}ms) > {max_p99_ratio:.2f}x"
+        )
+    if max_phase_p95_ratio > max_p95_ratio + 0.15:
+        perf_issues.append(
+            f"[{label}] Worst-batch P95 search latency ratio {max_phase_p95_ratio:.3f}x "
+            f"({candidate['max_round2_p95_ms']:.3f}ms vs {reference['max_round2_p95_ms']:.3f}ms) "
+            f"> {max_p95_ratio + 0.15:.2f}x"
         )
     if ins_ratio < min_insert_ratio:
         perf_issues.append(
@@ -617,8 +699,8 @@ def evaluate_regression_thresholds(candidate, reference, *, min_recall, max_reca
             f"< {min_insert_ratio:.2f}x"
         )
 
-    # Severe collapse (>60% throughput loss or >2.5x P95 explosion) always fails even in warn mode.
-    if qps_ratio < 0.40 or ins_ratio < 0.35 or p95_ratio > 2.50:
+    # Severe collapse (>60% throughput loss or >2.2x mean / >2.5x P95 / >2.8x P99 latency explosion) always fails hard.
+    if qps_ratio < 0.40 or ins_ratio < 0.35 or mean_ratio > 2.20 or p95_ratio > 2.50 or p99_ratio > 2.80:
         hard_failures.extend(f"SEVERE: {msg}" for msg in perf_issues)
     elif perf_mode == "hard":
         hard_failures.extend(perf_issues)
@@ -628,7 +710,11 @@ def evaluate_regression_thresholds(candidate, reference, *, min_recall, max_reca
     deltas = {
         "recall_delta": recall_delta,
         "qps_ratio": qps_ratio,
+        "mean_latency_ratio": mean_ratio,
+        "p50_ratio": p50_ratio,
         "p95_ratio": p95_ratio,
+        "p99_ratio": p99_ratio,
+        "max_phase_p95_ratio": max_phase_p95_ratio,
         "insert_vps_ratio": ins_ratio,
     }
     return hard_failures, warnings, deltas
@@ -735,9 +821,13 @@ def median_trial_metrics(trials):
         return trials[0]
     merged = dict(trials[-1])
     for key in ("build_seconds", "final_recall_at_k", "min_round2_recall_at_k",
-                "final_qps", "final_mean_ms", "final_p50_ms", "final_p95_ms",
-                "final_p99_ms", "insert_total_seconds", "aggregate_insert_vps"):
-        merged[key] = statistics.median(t[key] for t in trials)
+                "final_qps", "final_mean_ms", "final_p50_ms", "final_p90_ms",
+                "final_p95_ms", "final_p99_ms", "max_round2_mean_ms",
+                "max_round2_p95_ms", "max_round2_p99_ms",
+                "final_posting_read_mean_ms", "final_comp_mean_ms", "final_head_mean_ms",
+                "insert_total_seconds", "aggregate_insert_vps"):
+        if all(key in t for t in trials):
+            merged[key] = statistics.median(t[key] for t in trials)
     return merged
 
 
@@ -756,8 +846,27 @@ def format_ab_markdown(title, comparisons, hard_failures, warnings, perf_mode):
         deltas = item["deltas"]
         lines.extend([
             f"| `{label}` | Final Recall@5 | {base['final_recall_at_k']:.4f} | {cand['final_recall_at_k']:.4f} | {deltas['recall_delta']:+.4f} |",
+            f"| `{label}` | Search Mean Latency (ms) | {base['final_mean_ms']:.3f} | {cand['final_mean_ms']:.3f} | {deltas.get('mean_latency_ratio', 1.0):.3f}x |",
+        ])
+        if "final_p50_ms" in base and "final_p50_ms" in cand:
+            lines.append(
+                f"| `{label}` | Search P50 Latency (ms) | {base['final_p50_ms']:.3f} | {cand['final_p50_ms']:.3f} | {deltas.get('p50_ratio', 1.0):.3f}x |"
+            )
+        lines.append(
+            f"| `{label}` | Search P95 Latency (ms) | {base['final_p95_ms']:.3f} | {cand['final_p95_ms']:.3f} | {deltas['p95_ratio']:.3f}x |"
+        )
+        if "final_p99_ms" in base and "final_p99_ms" in cand:
+            lines.append(
+                f"| `{label}` | Search P99 Latency (ms) | {base['final_p99_ms']:.3f} | {cand['final_p99_ms']:.3f} | {deltas.get('p99_ratio', 1.0):.3f}x |"
+            )
+        if "final_posting_read_mean_ms" in base and "final_posting_read_mean_ms" in cand:
+            lines.append(
+                f"| `{label}` | Latency Breakdown: Head / DiskRead / Comp (ms) | "
+                f"{base['final_head_mean_ms']:.2f} / {base['final_posting_read_mean_ms']:.2f} / {base['final_comp_mean_ms']:.2f} | "
+                f"{cand['final_head_mean_ms']:.2f} / {cand['final_posting_read_mean_ms']:.2f} / {cand['final_comp_mean_ms']:.2f} | - |"
+            )
+        lines.extend([
             f"| `{label}` | Final QPS | {base['final_qps']:.1f} | {cand['final_qps']:.1f} | {deltas['qps_ratio']:.3f}x |",
-            f"| `{label}` | Final P95 (ms) | {base['final_p95_ms']:.3f} | {cand['final_p95_ms']:.3f} | {deltas['p95_ratio']:.3f}x |",
             f"| `{label}` | Insert (vec/s) | {base['aggregate_insert_vps']:.1f} | {cand['aggregate_insert_vps']:.1f} | {deltas['insert_vps_ratio']:.3f}x |",
         ])
     if warnings:

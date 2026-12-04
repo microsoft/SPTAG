@@ -22,8 +22,13 @@
      - `sift10m-fileio-layer2`：`final_recall_at_k < 0.945` 或相对基线下降超过 `0.008`（`recall_delta < -0.008`）。
    - 动态加减层生命周期（若包含 `sift32k-dynamic-lifecycle`）：未完成自动层数扩缩容闭环或任一检查点 `Recall@5 < 0.950`。
 
-3. **灾难性吞吐或尾延迟退化**
-   - 在与基线同等规格机器（~96 逻辑核）上，任一层的查询吞吐 `qps_ratio < 0.50`、插入吞吐 `insert_vps_ratio < 0.45`，或 `p95_ratio > 2.20`。
+3. **检索延迟（Search Latency）与灾难性吞吐退化**
+   - 对照基线检索延迟：
+     - `Layer-1` 基线：`Mean = 5.256 ms`、`P50 = 5.332 ms`、`P95 = 6.373 ms`、`P99 = 9.026 ms`
+     - `Layer-2` 基线：`Mean = 7.992 ms`、`P50 = 8.060 ms`、`P95 = 10.175 ms`、`P99 = 11.338 ms`
+   - 任一层的检索延迟突破硬上限（`final_mean_ms > 50 ms`、`final_p95_ms > 50 ms`，或 `mean_latency_ratio > 2.20`、`p95_ratio > 2.50`、`p99_ratio > 2.80`），必须判定 `REJECT`。
+   - 注意：**单次查询的 Search Latency（`Mean / P50 / P95 / P99` 及拆分项 `head_mean_ms / posting_read_mean_ms / comp_mean_ms`）不受机器总 CPU 核数成倍影响**！因此即使在较少核数的机器上，若计算耗时（`comp_mean_ms` / `head_mean_ms`）或整体延迟（`mean_latency_ratio > 1.20`、`p50_ratio > 1.20`、`p95_ratio > 1.20`、`p99_ratio > 1.35`）出现无合理解释的显著上涨，必须判定 `REJECT`。
+   - 在与基线同等规格机器（~96 逻辑核）上，任一层的查询吞吐 `qps_ratio < 0.50` 或插入吞吐 `insert_vps_ratio < 0.45`，必须判定 `REJECT`。
 
 4. **自定义测试（Custom Profile）硬性指标未达标**
    - 若报告中包含 `Tools/ci/profiles/*.json` 自定义测试结果且存在 `failures` 非空，必须判定 `REJECT`。
