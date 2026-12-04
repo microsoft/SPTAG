@@ -17,16 +17,16 @@ external infrastructure:
 | Job | What it validates |
 | --- | --- |
 | `documentation` | Markdown link/heading/fence checks (`Tools/check-docs.mjs`), shell syntax, offline verification of all published SIFT10M/SIFT1M reports (`Tools/ci/sift_eval_gate.py verify-published`), and evaluation/CI Python unit tests |
-| `linux-baseline` | Release build (`FOLLY=OFF, TBB=ON`), standalone C++ SDK, Python SDK (`Test/python`), CLI save/load/search, exact-truth tie-breaking (`exact_truth`), SIFT lifecycle profile/guard tests, core C++ unit suites, and the SPANN `FILEIO` dynamic-layer growth/shrink/merge suite (`FileIOLayerTest`) |
+| `linux-baseline` | Release build (`FOLLY=OFF, TBB=ON`), standalone C++ SDK, Python SDK (`Test/python`), CLI save/load/search, exact-truth tie-breaking (`exact_truth`), SIFT lifecycle profile/guard tests, and **zero-config auto-discovered** C++ unit suites + SPANN `FILEIO` dynamic-layer suite (`Tools/ci/discover_tests.py`) |
 | `linux-asan` | AddressSanitizer (`USE_ASAN=ON`) build and execution across concurrent map, helper, and dynamic-layer `FILEIO` grow/shrink/merge workloads to catch heap/stack overflows and use-after-free bugs |
 | `linux-feature-matrix` | Parallel feature builds and tests for **`TIKV=ON`** (`TiKVIOTest` + `DynamicLayerTest` mock cluster/routing suite with regenerated `kvproto`) and **`RABITQ=ON`** (`RaBitQQuantizerTest`) |
 | `pr-ab-perf-gate` | Checks out both PR `base` and `head` on the same VM, runs interleaved `SPFreshTest/BenchmarkFromConfig` trials across **FILEIO Layer 1** and **FILEIO Layer 2**, enforces Recall@5 and telemetry invariants, checks QPS / P95 latency / insert throughput ratios, and publishes a Base-vs-PR Markdown table to the GitHub Actions Summary |
+| `ai-merge-gate` | Audits all CI job results and benchmark JSON artifacts against [`.github/ci-merge-instructions.md`](../.github/ci-merge-instructions.md) and [`Tools/ci/gate-policy.json`](../Tools/ci/gate-policy.json) via GitHub Models (or custom OpenAI/Azure endpoints), posts a sticky PR review report, and **automatically merges passing PRs** pinned to `head_sha` |
 
 ## 2. Tier 2: Self-Hosted Real SIFT Performance Gate (`sift-benchmark.yml`)
 
 Workflow: [`.github/workflows/sift-benchmark.yml`](../.github/workflows/sift-benchmark.yml) —
-runs on a dedicated Linux machine labeled `[self-hosted, linux, x64, sptag-perf]`
-with local SIFT `.u8bin` vectors:
+runs on any Linux x64 machine labeled `[self-hosted, linux, x64, sptag-perf]`:
 
 - **Triggers**:
   - **PR label**: add label `run-sift-perf` to any in-repository PR to run the
@@ -37,9 +37,10 @@ with local SIFT `.u8bin` vectors:
   - **Protected branch push**: runs automatically on pushes to `main` and
     `users/qiazh/pre-merge-tikv-bugfix`.
   - **Manual dispatch (`Actions -> SIFT Performance & Lifecycle Gate`)**: select
-    any individual profile (`sift32k-dynamic-lifecycle`, `sift1m-fileio-layer1`,
-    `sift1m-fileio-layer2`, `sift10m-fileio-layer1-matched`,
-    `sift10m-fileio-layer2`, `sift10m-both`).
+    a suite or pass any drop-in `custom_profile` name from `Tools/ci/profiles/`.
+    If SIFT `.u8bin` files are missing on the runner, `auto_download_sift=true`
+    automatically fetches and SHA256-verifies the exact byte range from public
+    BigANN.
 - **Baseline comparison & cleanup**:
   - `sift10m-fileio-layer1-matched` and `sift10m-fileio-layer2` mirror the
     configurations and compare directly against the committed baselines in
@@ -50,32 +51,125 @@ with local SIFT `.u8bin` vectors:
   - Generated multi-GB index directories are automatically removed after
     archiving `summary.md`, `summary.json`, `output.json`, and `saved-indexloader.ini`.
 
-## 3. Registering a Self-Hosted Runner (One-Time Setup)
+## 3. Running Locally & Setting Up a New Benchmark Machine
 
-1. In GitHub, open **`Settings -> Actions -> Runners -> New self-hosted runner`**
-   (Linux x64), download/extract the runner into a dedicated folder (for example
-   `~/actions-runner`), and configure it with the `sptag-perf` label:
-   ```bash
-   ./config.sh --url https://github.com/microsoft/SPTAG --token <TOKEN> --labels sptag-perf
+### A. One-Command Local Reproduction (`run_local_ci.sh`)
+
+Anyone can run the exact CI gates locally without copying YAML commands:
+
+```bash
+# Default quick gate: docs + Release build + auto-discovered C++/Python unit + dynamic-layer tests
+./Tools/ci/run_local_ci.sh
+
+# Run inside a clean Ubuntu 24.04 Docker container matching GitHub Actions (Tools/ci/Dockerfile)
+./Tools/ci/run_local_ci.sh --docker --suite quick
+
+# Run AddressSanitizer or Base-vs-HEAD A/B performance gate locally
+./Tools/ci/run_local_ci.sh --suite asan
+./Tools/ci/run_local_ci.sh --suite ab --base-ref HEAD~1
+
+# Run a real SIFT profile (automatically downloads & SHA256-verifies 1M SIFT if missing!)
+./Tools/ci/run_local_ci.sh --suite sift --profile sift1m-fileio-layer1
+```
+
+To pre-download and SHA256-verify public SIFT / BigANN slices (`1m` ~128 MiB,
+`10m` ~1.22 GiB, or `11m` ~1.34 GiB via HTTP Range requests) on any machine:
+
+```bash
+python3 Tools/ci/prepare_sift_data.py --scale 10m --output-dir /data/sift
+```
+
+### B. One-Command Self-Hosted Runner Bootstrap (`setup_self_hosted_runner.sh`)
+
+On a brand-new Linux x64 server, a single command downloads the official GitHub
+Actions runner binary, downloads & SHA256-verifies the SIFT dataset, and writes
+`<runner>/.env`:
+
+```bash
+./Tools/ci/setup_self_hosted_runner.sh ~/actions-runner --install-runner --download-sift 11m
+cd ~/actions-runner
+./config.sh --url https://github.com/microsoft/SPTAG --token <TOKEN> --labels sptag-perf
+sudo ./svc.sh install && sudo ./svc.sh start
+```
+
+## 4. Adding Your Own Unit Tests or Benchmarks (Zero Framework Edits)
+
+### A. Adding a C++ or Python Unit Test
+
+- **C++**: Create `Test/src/MyFeatureTest.cpp` with `BOOST_AUTO_TEST_SUITE(MyFeatureTest)`
+  (or add an enabled `BOOST_AUTO_TEST_CASE` to an existing suite). `Test/CMakeLists.txt`
+  compiles `Test/src/*.cpp` automatically, and [`Tools/ci/discover_tests.py`](../Tools/ci/discover_tests.py)
+  discovers and runs every enabled suite/case not listed in
+  [`Tools/ci/test-exclusions.json`](../Tools/ci/test-exclusions.json).
+- **Python**: Create `Test/python/test_my_feature.py` or `Tools/ci/test_my_gate.py`;
+  `unittest discover` runs it automatically.
+
+### B. Adding a Custom Benchmark Profile (`Tools/ci/profiles/<name>.json`)
+
+Drop a single JSON file into `Tools/ci/profiles/` — no Python or workflow edits
+needed:
+
+1. **Custom SPANN/SPFresh configuration** (`"kind": "spfresh"`): see
+   [`Tools/ci/profiles/sift1m-fileio-layer1.json`](../Tools/ci/profiles/sift1m-fileio-layer1.json).
+   Supports `layers`, `value_type`, `dimension`, `dist_calc_method`,
+   `ini_overrides` (`{"BuildSSDIndex": {"MergeThreshold": 24}}`), `"suites"`
+   tags, and custom `"rules"`.
+2. **Any custom script or C++ binary** (`"kind": "custom-command"`): write any
+   script that outputs a JSON object to `{metrics_json}` and declare metric
+   rules directly in `Tools/ci/profiles/my-custom-bench.json`:
+
+   ```json
+   {
+     "kind": "custom-command",
+     "description": "Custom recall and memory ceiling check",
+     "suites": ["pr-standard-suite"],
+     "command": ["python3", "Examples/python/my_bench.py", "--output", "{metrics_json}"],
+     "rules": [
+       { "metric": "recall_at_10", "op": ">=", "value": 0.96, "severity": "block" },
+       { "metric": "peak_rss_gib", "op": "<=", "value": 4.0,  "severity": "block" }
+     ]
+   }
    ```
-2. Point the runner at your local SIFT `.u8bin` directory (`sift-first-11m.u8bin`
-   or `sift-first-10m.u8bin` plus `query.10k.u8bin`):
+
+   Run locally or in CI with:
    ```bash
-   ./Tools/ci/setup_self_hosted_runner.sh ~/actions-runner \
-     /home/qiazh/SPTAG/benchmark-output/sift11m-auto-lifecycle/input
+   ./Tools/ci/run_local_ci.sh --suite sift --profile my-custom-bench
    ```
-3. Start the runner (interactive `./run.sh` or background service
-   `sudo ./svc.sh install && sudo ./svc.sh start`).
 
-## 4. Enforcing Branch Protection (Blocking Broken Merges)
+## 5. Customizing Metrics & AI Instructions for Unattended Auto-Merge
 
-In GitHub **`Settings -> Rules -> Rulesets`** (targeting `main` and
-`users/qiazh/pre-merge-tikv-bugfix`), enable **Require status checks to pass**
-and add:
+Unattended PR review and auto-merge is controlled by two human-editable files:
 
-- `documentation`
-- `linux-baseline`
-- `linux-asan`
-- `linux-feature-matrix (tikv-mock)`
-- `linux-feature-matrix (rabitq)`
-- `pr-ab-perf-gate`
+1. **Natural-language AI review instructions**:
+   [`.github/ci-merge-instructions.md`](../.github/ci-merge-instructions.md) —
+   defines how the AI auditor weighs recall, latency/throughput trade-offs,
+   shared-VM cloud jitter, custom benchmark outputs, and policy-tampering checks.
+2. **Declarative quantitative floor & auto-merge config**:
+   [`Tools/ci/gate-policy.json`](../Tools/ci/gate-policy.json) — defines
+   `automerge` settings (`enabled`, `merge_method`, `min_ai_confidence`,
+   `hold_labels`, `required_jobs`) and metric rules (`>=`, `<=`, `==`, `block`
+   vs `warn` vs `perf`).
+
+### LLM & GitHub Permissions Setup
+
+- **Zero-config default**: `ai-merge-gate` uses GitHub Actions' built-in
+  `GITHUB_TOKEN` with `permissions: models: read` to call **GitHub Models**
+  (`https://models.github.ai/inference/chat/completions`).
+- **Custom OpenAI / Azure OpenAI override (optional)**: set repository variables
+  `AI_MERGE_API_URL`, `AI_MERGE_MODEL` and secret `AI_MERGE_API_KEY`.
+- **Enabling unattended PR merge**:
+  1. In **`Settings -> General`**, enable **`Allow auto-merge`**.
+  2. In **`Settings -> Actions -> General -> Workflow permissions`**, select
+     **`Read and write permissions`** (or configure repository secret
+     `AUTOMERGE_TOKEN` with a classic PAT / GitHub App token if org policy
+     keeps `GITHUB_TOKEN` read-only or requires independent PR approval).
+  3. Add label `hold` / `do-not-merge` / `wip` (or mark PR as Draft) whenever
+     you want the AI audit comment *without* automatic merging.
+  4. In **`Settings -> Rules -> Rulesets`**, require status checks:
+     - `documentation`
+     - `linux-baseline`
+     - `linux-asan`
+     - `linux-feature-matrix (tikv-mock, -DTIKV=ON -DRABITQ=OFF, TiKVIOTest:DynamicLayerTest)`
+     - `linux-feature-matrix (rabitq, -DTIKV=OFF -DRABITQ=ON, RaBitQQuantizerTest)`
+     - `pr-ab-perf-gate`
+     - `ai-merge-gate`

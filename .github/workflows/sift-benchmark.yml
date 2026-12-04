@@ -24,6 +24,16 @@ on:
         options:
           - hard
           - warn
+      custom_profile:
+        description: 'Optional custom profile name from Tools/ci/profiles/<name>.json (overrides suite)'
+        required: false
+        default: ''
+        type: string
+      auto_download_sift:
+        description: 'Automatically download & SHA256-verify missing SIFT .u8bin files on the runner'
+        required: false
+        default: true
+        type: boolean
       sift_data_dir:
         description: 'Optional override path containing SIFT .u8bin files on the runner'
         required: false
@@ -91,8 +101,11 @@ jobs:
         id: config
         run: |
           set -euo pipefail
+          CUSTOM_PROFILE="${{ inputs.custom_profile }}"
           SUITE="${{ inputs.suite }}"
-          if [ -z "$SUITE" ]; then
+          if [ -n "$CUSTOM_PROFILE" ]; then
+            SUITE="$CUSTOM_PROFILE"
+          elif [ -z "$SUITE" ]; then
             if [ "${{ github.event_name }}" = "pull_request" ] && \
                [[ "${{ join(github.event.pull_request.labels.*.name, ',') }}" == *"run-sift-10m"* ]]; then
               SUITE="sift10m-both"
@@ -103,26 +116,35 @@ jobs:
 
           DATA_DIR="${{ inputs.sift_data_dir }}"
           if [ -z "$DATA_DIR" ]; then
-            DATA_DIR="${SPTAG_SIFT_DATA_DIR:-/home/qiazh/SPTAG/benchmark-output/sift11m-auto-lifecycle/input}"
+            DATA_DIR="${SPTAG_SIFT_DATA_DIR:-$PWD/benchmark-output/sift11m-auto-lifecycle/input}"
           fi
           CACHE_DIR="${SPTAG_CI_CACHE_DIR:-$HOME/.cache/sptag-ci-sift}"
 
-          if [ ! -d "$DATA_DIR" ]; then
-            echo "::error::SIFT data directory not found on self-hosted runner: $DATA_DIR. Set SPTAG_SIFT_DATA_DIR or pass sift_data_dir."
-            exit 1
+          AUTO_DL="${{ inputs.auto_download_sift }}"
+          if [ ! -f "$DATA_DIR/query.10k.u8bin" ] && [ ! -f "$DATA_DIR/query.10K.u8bin" ]; then
+            if [ "${AUTO_DL:-true}" = "true" ]; then
+              case "$SUITE" in
+                *10m*) DL_SCALE="10m" ;;
+                *pr-standard-suite*|*dynamic-lifecycle*) DL_SCALE="11m" ;;
+                *) DL_SCALE="1m" ;;
+              esac
+              echo "SIFT dataset missing in $DATA_DIR; bootstrapping scale=$DL_SCALE ..."
+              python3 Tools/ci/prepare_sift_data.py --scale "$DL_SCALE" --output-dir "$DATA_DIR"
+            else
+              echo "::error::SIFT data directory missing query.10k.u8bin: $DATA_DIR. Set SPTAG_SIFT_DATA_DIR or enable auto_download_sift."
+              exit 1
+            fi
           fi
 
           # Link SIFT input into benchmark-output/sift11m-auto-lifecycle/input for dynamic lifecycle runs.
           mkdir -p benchmark-output/sift11m-auto-lifecycle/input
-          for f in sift-first-11m.u8bin sift-first-10m.u8bin query.10k.u8bin query.10K.u8bin; do
+          for f in sift-first-11m.u8bin sift-first-10m.u8bin sift-first-1000000.u8bin query.10k.u8bin query.10K.u8bin; do
             if [ -f "$DATA_DIR/$f" ] && [ ! -e "benchmark-output/sift11m-auto-lifecycle/input/$f" ]; then
               ln -s "$DATA_DIR/$f" "benchmark-output/sift11m-auto-lifecycle/input/$f"
             fi
           done
-          if [ ! -f "benchmark-output/sift11m-auto-lifecycle/data.json" ] && \
-             [ -f "/home/qiazh/SPTAG/benchmark-output/sift11m-auto-lifecycle/data.json" ]; then
-            cp "/home/qiazh/SPTAG/benchmark-output/sift11m-auto-lifecycle/data.json" \
-               "benchmark-output/sift11m-auto-lifecycle/data.json"
+          if [ ! -f "benchmark-output/sift11m-auto-lifecycle/data.json" ] && [ -f "$DATA_DIR/../data.json" ]; then
+            cp "$DATA_DIR/../data.json" "benchmark-output/sift11m-auto-lifecycle/data.json"
           elif [ ! -f "benchmark-output/sift11m-auto-lifecycle/data.json" ]; then
             printf '{"source":"local-self-hosted-cache","dimension":128}\n' \
               > benchmark-output/sift11m-auto-lifecycle/data.json
@@ -145,17 +167,10 @@ jobs:
           OUT_ROOT="$PWD/ci-sift-artifacts"
           mkdir -p "$OUT_ROOT"
 
-          case "$SUITE" in
-            pr-standard-suite)
-              PROFILES=("sift32k-dynamic-lifecycle" "sift1m-fileio-layer1" "sift1m-fileio-layer2")
-              ;;
-            sift10m-both)
-              PROFILES=("sift10m-fileio-layer1-matched" "sift10m-fileio-layer2")
-              ;;
-            *)
-              PROFILES=("$SUITE")
-              ;;
-          esac
+          mapfile -t PROFILES < <(python3 Tools/ci/sift_eval_gate.py list-profiles --suite "$SUITE")
+          if [ "${#PROFILES[@]}" -eq 0 ]; then
+            PROFILES=("$SUITE")
+          fi
 
           for PROFILE in "${PROFILES[@]}"; do
             echo "=== Running SIFT gate profile: $PROFILE ==="

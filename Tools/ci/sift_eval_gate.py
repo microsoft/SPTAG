@@ -31,6 +31,8 @@ import time
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_PROFILES_DIR = REPO_ROOT / "Tools/ci/profiles"
+DEFAULT_POLICY_FILE = REPO_ROOT / "Tools/ci/gate-policy.json"
 GIB = 1024 ** 3
 
 PUBLISHED_SIFT10M_REPORTS = (
@@ -57,9 +59,10 @@ FORBIDDEN_LOG_MARKERS = (
     "AddressSanitizer:",
 )
 
-SIFT_PROFILES = {
+BUILTIN_SIFT_PROFILES = {
     "sift1m-fileio-layer1": {
         "kind": "spfresh",
+        "suites": ["pr-standard-suite"],
         "layers": 1,
         "base_vectors": 990_000,
         "insert_vectors": 10_000,
@@ -77,6 +80,7 @@ SIFT_PROFILES = {
     },
     "sift1m-fileio-layer2": {
         "kind": "spfresh",
+        "suites": ["pr-standard-suite"],
         "layers": 2,
         "base_vectors": 990_000,
         "insert_vectors": 10_000,
@@ -94,6 +98,7 @@ SIFT_PROFILES = {
     },
     "sift10m-fileio-layer1-matched": {
         "kind": "spfresh",
+        "suites": ["sift10m-both"],
         "layers": 1,
         "base_vectors": 9_900_000,
         "insert_vectors": 100_000,
@@ -111,6 +116,7 @@ SIFT_PROFILES = {
     },
     "sift10m-fileio-layer2": {
         "kind": "spfresh",
+        "suites": ["sift10m-both"],
         "layers": 2,
         "base_vectors": 9_900_000,
         "insert_vectors": 100_000,
@@ -128,6 +134,7 @@ SIFT_PROFILES = {
     },
     "sift32k-dynamic-lifecycle": {
         "kind": "dynamic-lifecycle",
+        "suites": ["pr-standard-suite"],
         "pivot_count": 16_384,
         "merge_threshold": 32,
         "phase_timeout_seconds": 900,
@@ -145,6 +152,65 @@ class GateFailure(RuntimeError):
 def require(condition, message):
     if not condition:
         raise GateFailure(message)
+
+
+def load_profiles(profiles_dir=DEFAULT_PROFILES_DIR):
+    """Load drop-in benchmark profiles from `Tools/ci/profiles/*.json`."""
+    profiles = dict(BUILTIN_SIFT_PROFILES)
+    profiles_dir = Path(profiles_dir)
+    if profiles_dir.is_dir():
+        for path in sorted(profiles_dir.glob("*.json")):
+            spec = json.loads(path.read_text(encoding="utf-8"))
+            require(isinstance(spec, dict) and "kind" in spec,
+                    f"Invalid benchmark profile JSON (missing 'kind'): {path}")
+            profiles[path.stem] = spec
+    return profiles
+
+
+SIFT_PROFILES = load_profiles()
+
+
+def load_gate_policy(policy_path=DEFAULT_POLICY_FILE):
+    policy_path = Path(policy_path) if policy_path else None
+    if policy_path and policy_path.is_file():
+        return json.loads(policy_path.read_text(encoding="utf-8"))
+    return {}
+
+
+def evaluate_declarative_rules(values, rules, *, perf_mode="warn", label="gate"):
+    """Evaluate declarative metric rules (`metric`, `op`, `value`, `severity`)."""
+    ops = {
+        ">=": lambda a, b: a >= b,
+        "<=": lambda a, b: a <= b,
+        ">": lambda a, b: a > b,
+        "<": lambda a, b: a < b,
+        "==": lambda a, b: a == b,
+        "!=": lambda a, b: a != b,
+    }
+    hard_failures = []
+    warnings = []
+    for rule in rules or ():
+        metric = rule["metric"]
+        op_str = rule.get("op", ">=")
+        threshold = rule["value"]
+        severity = rule.get("severity", "block")
+        require(op_str in ops, f"Unsupported operator {op_str!r} in rule {rule}")
+        if metric not in values or values[metric] is None:
+            msg = f"[{label}] Missing required metric '{metric}' for rule {metric} {op_str} {threshold}"
+            if severity == "warn":
+                warnings.append(msg)
+            else:
+                hard_failures.append(msg)
+            continue
+        actual = values[metric]
+        if not ops[op_str](actual, threshold):
+            desc = f" ({rule['description']})" if rule.get("description") else ""
+            msg = f"[{label}] Rule failed: {metric}={actual} (expected {op_str} {threshold}){desc}"
+            if severity == "block" or (severity == "perf" and perf_mode == "hard"):
+                hard_failures.append(msg)
+            else:
+                warnings.append(msg)
+    return hard_failures, warnings
 
 
 def sha256_file(path):
@@ -224,14 +290,16 @@ def extract_u8bin_prefix(source_path, target_path, count, dimension=128):
 def render_spfresh_ini(vector_path, query_path, index_path, *, layers, base_vectors,
                        insert_vectors, batch_num, num_queries, top_k=5,
                        build_threads=4, search_threads=4, insert_threads=2,
-                       append_threads=4, max_check=2048, truth_path=""):
+                       append_threads=4, max_check=2048, truth_path="",
+                       value_type="UInt8", dimension=128, dist_calc_method="L2",
+                       ini_overrides=None):
     lines = [
         "[Benchmark]",
         f"VectorPath={vector_path}",
         f"QueryPath={query_path}",
         f"IndexPath={index_path}",
-        "ValueType=UInt8",
-        "Dimension=128",
+        f"ValueType={value_type}",
+        f"Dimension={dimension}",
         f"BaseVectorCount={base_vectors}",
         f"InsertVectorCount={insert_vectors}",
         "DeleteVectorCount=0",
@@ -241,7 +309,7 @@ def render_spfresh_ini(vector_path, query_path, index_path, *, layers, base_vect
         f"NumInsertThreads={insert_threads}",
         "NumSearchDuringInsertThreads=0",
         f"NumQueries={num_queries}",
-        "DistMethod=L2",
+        f"DistMethod={dist_calc_method}",
         "Rebuild=true",
         "Resume=-1",
         f"Layers={layers}",
@@ -249,7 +317,7 @@ def render_spfresh_ini(vector_path, query_path, index_path, *, layers, base_vect
     if not truth_path:
         per_batch = insert_vectors // batch_num
         truth_path = (
-            f"perftest_batchtruth.L2.UInt8_{base_vectors}_128_"
+            f"perftest_batchtruth.{dist_calc_method}.{value_type}_{base_vectors}_{dimension}_"
             f"{num_queries}_{top_k}_{per_batch}_0_{batch_num}"
         )
     lines.append(f"TruthPath={truth_path}")
@@ -278,12 +346,27 @@ def render_spfresh_ini(vector_path, query_path, index_path, *, layers, base_vect
         "SearchCheckVersionMapOnlyLayer0=true",
         "",
     ])
-    return "\n".join(lines)
+    rendered = "\n".join(lines)
+    if ini_overrides:
+        cfg = configparser.ConfigParser()
+        cfg.optionxform = str
+        cfg.read_string(rendered)
+        for section, kv_map in ini_overrides.items():
+            if not cfg.has_section(section):
+                cfg.add_section(section)
+            for key, val in kv_map.items():
+                cfg.set(section, str(key), str(val))
+        from io import StringIO
+        buf = StringIO()
+        cfg.write(buf, space_around_delimiters=False)
+        rendered = buf.getvalue()
+    return rendered
 
 
 def validate_spfresh_output(data, log_text, saved_ini_path, checkpoint_path, *,
                             base_vectors, insert_vectors, batch_num,
-                            num_queries, top_k, layers, max_check):
+                            num_queries, top_k, layers, max_check,
+                            value_type="UInt8", dimension=128, dist_calc_method="L2"):
     """Validate SPFreshTest/BenchmarkFromConfig output JSON, logs, and saved index config."""
     require(insert_vectors % batch_num == 0, "insert_vectors must be divisible by batch_num")
     per_batch = insert_vectors // batch_num
@@ -291,8 +374,8 @@ def validate_spfresh_output(data, log_text, saved_ini_path, checkpoint_path, *,
 
     cfg = data.get("config", {})
     expected_cfg = {
-        "ValueType": "UInt8",
-        "dimension": 128,
+        "ValueType": value_type,
+        "dimension": dimension,
         "baseVectorCount": base_vectors,
         "insertVectorCount": insert_vectors,
         "DeleteVectorCount": 0,
@@ -300,7 +383,7 @@ def validate_spfresh_output(data, log_text, saved_ini_path, checkpoint_path, *,
         "numQueries": num_queries,
         "topK": top_k,
         "layers": layers,
-        "DistMethod": "L2",
+        "DistMethod": dist_calc_method,
     }
     for key, expected in expected_cfg.items():
         require(cfg.get(key) == expected,
@@ -547,7 +630,9 @@ def run_single_spfresh_trial(binary_path, workdir, vector_path, query_path, *,
                              layers, base_vectors, insert_vectors, batch_num,
                              num_queries, top_k=5, build_threads=4, search_threads=4,
                              insert_threads=2, append_threads=4, max_check=2048,
-                             truth_path="", timeout_seconds=3600, keep_index=False):
+                             truth_path="", timeout_seconds=3600, keep_index=False,
+                             value_type="UInt8", dimension=128, dist_calc_method="L2",
+                             ini_overrides=None):
     workdir = Path(workdir).resolve()
     workdir.mkdir(parents=True, exist_ok=True)
     index_dir = workdir / "index"
@@ -562,6 +647,8 @@ def run_single_spfresh_trial(binary_path, workdir, vector_path, query_path, *,
         build_threads=build_threads, search_threads=search_threads,
         insert_threads=insert_threads, append_threads=append_threads,
         max_check=max_check, truth_path=truth_path,
+        value_type=value_type, dimension=dimension,
+        dist_calc_method=dist_calc_method, ini_overrides=ini_overrides,
     )
     ini_path.write_text(ini_text)
 
@@ -604,6 +691,9 @@ def run_single_spfresh_trial(binary_path, workdir, vector_path, query_path, *,
             top_k=top_k,
             layers=layers,
             max_check=max_check,
+            value_type=value_type,
+            dimension=dimension,
+            dist_calc_method=dist_calc_method,
         )
         shutil.copy2(final_index_dir / "indexloader.ini", workdir / "saved-indexloader.ini")
         return metrics
@@ -856,6 +946,14 @@ def cmd_ab_compare(args):
             perf_mode=args.perf_mode,
             label=label,
         )
+        policy = load_gate_policy(args.policy_file)
+        extra_rules = policy.get("profile_overrides", {}).get(label, [])
+        if extra_rules:
+            rule_f, rule_w = evaluate_declarative_rules(
+                {**cand_med, **deltas}, extra_rules, perf_mode=args.perf_mode, label=label
+            )
+            failures.extend(rule_f)
+            warnings.extend(rule_w)
         all_failures.extend(failures)
         all_warnings.extend(warnings)
         comparisons.append({
@@ -1002,7 +1100,7 @@ def run_dynamic_lifecycle_profile(profile_name, spec, work_root, args):
         (work_root / "summary.json").write_text(
             json.dumps({
                 "profile": profile_name,
-                "status": badge.lower(),
+                "status": "failed" if failures else ("warn" if warnings else "passed"),
                 "min_recall_at_5": min_recall,
                 "formal_seconds": formal_sec,
                 "total_seconds": elapsed,
@@ -1022,32 +1120,163 @@ def run_dynamic_lifecycle_profile(profile_name, spec, work_root, args):
                     shutil.rmtree(idx_dir, ignore_errors=True)
 
 
+def run_custom_command_profile(profile_name, spec, work_root, args):
+    """Execute a user-defined drop-in benchmark command and evaluate declarative rules."""
+    min_free = float(spec.get("min_free_gib", 0))
+    if min_free > 0:
+        free_gib = shutil.disk_usage(work_root).free / GIB
+        require(free_gib >= min_free,
+                f"Need >= {min_free} GiB free for {profile_name}, have {free_gib:.2f} GiB")
+
+    metrics_json = work_root / "metrics.json"
+    raw_cmd = spec.get("command")
+    require(isinstance(raw_cmd, list) and raw_cmd,
+            f"Custom profile {profile_name} must define a non-empty 'command' list")
+
+    placeholders = {
+        "repo_root": str(REPO_ROOT),
+        "work_dir": str(work_root),
+        "metrics_json": str(metrics_json),
+        "binary": str(args.binary.resolve()),
+        "sift_data_dir": str(args.sift_data_dir.resolve()),
+    }
+    cmd = [str(part).format(**placeholders) for part in raw_cmd]
+    cwd = Path(str(spec.get("working_dir", "{repo_root}")).format(**placeholders)).resolve()
+    env = os.environ.copy()
+    ld_path = default_ld_library_path()
+    if ld_path:
+        env["LD_LIBRARY_PATH"] = ld_path
+    for k, v in (spec.get("env") or {}).items():
+        env[str(k)] = str(v).format(**placeholders)
+
+    run_log = work_root / "run.log"
+    started = time.monotonic()
+    with run_log.open("w", encoding="utf-8") as log_handle:
+        completed = subprocess.run(
+            cmd, cwd=cwd, env=env, stdout=log_handle, stderr=subprocess.STDOUT,
+            timeout=args.timeout_seconds, check=False,
+        )
+    elapsed = time.monotonic() - started
+    if completed.returncode != 0:
+        tail = "\n".join(run_log.read_text(errors="replace").splitlines()[-30:])
+        raise GateFailure(
+            f"Custom profile {profile_name} exited with {completed.returncode}:\n{tail}"
+        )
+
+    require(metrics_json.is_file(),
+            f"Custom profile {profile_name} did not write expected metrics JSON: {metrics_json}")
+    metrics = json.loads(metrics_json.read_text(encoding="utf-8"))
+    require(isinstance(metrics, dict), f"metrics.json in {profile_name} must be a JSON object")
+    metrics.setdefault("wall_seconds", elapsed)
+
+    policy = load_gate_policy(args.policy_file)
+    rules = list(spec.get("rules") or []) + list(
+        policy.get("profile_overrides", {}).get(profile_name, [])
+    )
+    failures, warnings = evaluate_declarative_rules(
+        metrics, rules, perf_mode=args.perf_mode, label=profile_name
+    )
+
+    badge = "FAIL" if failures else ("WARN" if warnings else "PASS")
+    lines = [
+        f"## Custom Benchmark Gate (`{profile_name}`) — `{badge}`",
+        "",
+        "| Metric | Value |",
+        "| --- | ---: |",
+    ]
+    for key, val in metrics.items():
+        if isinstance(val, (int, float, str, bool)):
+            lines.append(f"| `{key}` | {val} |")
+    if warnings:
+        lines.extend(["", "### Warnings", *[f"- {w}" for w in warnings]])
+    if failures:
+        lines.extend(["", "### Gate Failures", *[f"- {f}" for f in failures]])
+    lines.append("")
+    markdown = "\n".join(lines)
+
+    (work_root / "summary.md").write_text(markdown, encoding="utf-8")
+    (work_root / "summary.json").write_text(
+        json.dumps({
+            "profile": profile_name,
+            "kind": "custom-command",
+            "status": "failed" if failures else ("warn" if warnings else "passed"),
+            "candidate": metrics,
+            "warnings": warnings,
+            "failures": failures,
+        }, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    print(markdown, flush=True)
+    append_step_summary(markdown)
+    for warning in warnings:
+        print(f"::warning::{warning}", flush=True)
+    if failures:
+        raise GateFailure("; ".join(failures))
+
+
+def resolve_profile_spec(args):
+    profiles = load_profiles(args.profiles_dir)
+    if args.profile_file:
+        spec = json.loads(args.profile_file.read_text(encoding="utf-8"))
+        name = args.profile or args.profile_file.stem
+        return name, spec
+    require(args.profile and args.profile in profiles,
+            f"Unknown profile {args.profile!r}. Available profiles: {sorted(profiles)}")
+    return args.profile, profiles[args.profile]
+
+
+def cmd_list_profiles(args):
+    profiles = load_profiles(args.profiles_dir)
+    selected = []
+    for name, spec in sorted(profiles.items()):
+        if args.suite:
+            suites = spec.get("suites") or []
+            if args.suite not in suites:
+                continue
+        selected.append(name)
+    for name in selected:
+        print(name)
+
+
 def cmd_sift_profile(args):
-    spec = SIFT_PROFILES[args.profile]
+    profile_name, spec = resolve_profile_spec(args)
     work_root = args.work_dir.resolve()
     work_root.mkdir(parents=True, exist_ok=True)
 
     if spec["kind"] == "dynamic-lifecycle":
-        run_dynamic_lifecycle_profile(args.profile, spec, work_root, args)
+        run_dynamic_lifecycle_profile(profile_name, spec, work_root, args)
+        return
+    if spec["kind"] == "custom-command":
+        run_custom_command_profile(profile_name, spec, work_root, args)
         return
 
     free_gib = shutil.disk_usage(work_root).free / GIB
     require(free_gib >= spec["min_free_gib"],
-            f"Need >= {spec['min_free_gib']} GiB free for {args.profile}, have {free_gib:.2f} GiB")
+            f"Need >= {spec['min_free_gib']} GiB free for {profile_name}, have {free_gib:.2f} GiB")
+
+    value_type = spec.get("value_type", "UInt8")
+    dimension = int(spec.get("dimension", 128))
+    dist_calc = spec.get("dist_calc_method", "L2")
+    ini_overrides = spec.get("ini_overrides")
 
     total_vectors = spec["base_vectors"] + spec["insert_vectors"]
     cache_dir = (args.cache_dir or (work_root / "cache")).resolve()
-    vector_path, query_path = prepare_cached_sift_inputs(
-        args.sift_data_dir, cache_dir, total_vectors, spec["num_queries"]
-    )
+    if spec.get("vector_path") and spec.get("query_path"):
+        vector_path = Path(spec["vector_path"]).expanduser().resolve()
+        query_path = Path(spec["query_path"]).expanduser().resolve()
+    else:
+        vector_path, query_path = prepare_cached_sift_inputs(
+            args.sift_data_dir, cache_dir, total_vectors, spec["num_queries"]
+        )
 
     per_batch = spec["insert_vectors"] // spec["batch_num"]
     truth_name = (
-        f"perftest_batchtruth.L2.UInt8_{spec['base_vectors']}_128_"
+        f"perftest_batchtruth.{dist_calc}.{value_type}_{spec['base_vectors']}_{dimension}_"
         f"{spec['num_queries']}_{spec['top_k']}_{per_batch}_0_{spec['batch_num']}"
     )
     cached_truth = cache_dir / truth_name
-    if not cached_truth.is_file() and args.exact_truth_binary and args.exact_truth_binary.is_file():
+    if (not cached_truth.is_file() and value_type == "UInt8" and dimension == 128 and dist_calc == "L2"
+            and args.exact_truth_binary and args.exact_truth_binary.is_file()):
         subprocess.run([
             str(args.exact_truth_binary.resolve()),
             str(vector_path), str(query_path),
@@ -1058,7 +1287,7 @@ def cmd_sift_profile(args):
         require(sha256_file(cached_truth) == KNOWN_SIFT_HASHES["truth_10m_top5"],
                 f"Cached 10M truth SHA256 mismatch: {cached_truth}")
 
-    trial_dir = work_root / args.profile
+    trial_dir = work_root / profile_name
     cand_metrics = run_single_spfresh_trial(
         args.binary, trial_dir, vector_path, query_path,
         layers=spec["layers"],
@@ -1075,9 +1304,14 @@ def cmd_sift_profile(args):
         truth_path=str(cached_truth) if cached_truth.is_file() else "",
         timeout_seconds=args.timeout_seconds,
         keep_index=args.keep_index,
+        value_type=value_type,
+        dimension=dimension,
+        dist_calc_method=dist_calc,
+        ini_overrides=ini_overrides,
     )
     generated_truth = trial_dir / truth_name
     if not cached_truth.is_file() and generated_truth.is_file():
+        cache_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(generated_truth, cached_truth)
 
     failures = []
@@ -1087,7 +1321,7 @@ def cmd_sift_profile(args):
 
     if args.base_binary:
         base_metrics = run_single_spfresh_trial(
-            args.base_binary, work_root / f"{args.profile}-base", vector_path, query_path,
+            args.base_binary, work_root / f"{profile_name}-base", vector_path, query_path,
             layers=spec["layers"],
             base_vectors=spec["base_vectors"],
             insert_vectors=spec["insert_vectors"],
@@ -1102,13 +1336,18 @@ def cmd_sift_profile(args):
             truth_path=str(cached_truth) if cached_truth.is_file() else "",
             timeout_seconds=args.timeout_seconds,
             keep_index=False,
+            value_type=value_type,
+            dimension=dimension,
+            dist_calc_method=dist_calc,
+            ini_overrides=ini_overrides,
         )
         reference = base_metrics
-    elif spec["baseline_report"]:
+    elif spec.get("baseline_report"):
         reference = load_published_sift10m_baseline(spec["baseline_report"])
     else:
         reference = None
 
+    deltas = {}
     if reference is not None:
         f_list, w_list, deltas = evaluate_regression_thresholds(
             cand_metrics, reference,
@@ -1118,28 +1357,28 @@ def cmd_sift_profile(args):
             max_p95_ratio=args.max_p95_ratio,
             min_insert_ratio=args.min_insert_ratio,
             perf_mode=args.perf_mode,
-            label=args.profile,
+            label=profile_name,
         )
         failures.extend(f_list)
         warnings.extend(w_list)
         comparisons.append({
-            "label": args.profile,
+            "label": profile_name,
             "reference": reference,
             "candidate": cand_metrics,
             "deltas": deltas,
         })
         markdown = format_ab_markdown(
-            f"Real SIFT Evaluation Gate (`{args.profile}`)",
+            f"Real SIFT Evaluation Gate (`{profile_name}`)",
             comparisons, failures, warnings, args.perf_mode,
         )
     else:
         if cand_metrics["final_recall_at_k"] < min_recall:
             failures.append(
-                f"[{args.profile}] Final Recall@5 {cand_metrics['final_recall_at_k']:.5f} < {min_recall:.5f}"
+                f"[{profile_name}] Final Recall@5 {cand_metrics['final_recall_at_k']:.5f} < {min_recall:.5f}"
             )
         badge = "FAIL" if failures else "PASS"
         markdown = "\n".join([
-            f"## Real SIFT Evaluation Gate (`{args.profile}`) — `{badge}`",
+            f"## Real SIFT Evaluation Gate (`{profile_name}`) — `{badge}`",
             "",
             "| Metric | Measured | Gate |",
             "| --- | ---: | --- |",
@@ -1151,10 +1390,21 @@ def cmd_sift_profile(args):
             "",
         ])
 
+    policy = load_gate_policy(args.policy_file)
+    custom_rules = list(spec.get("rules") or []) + list(
+        policy.get("profile_overrides", {}).get(profile_name, [])
+    )
+    if custom_rules:
+        rf, rw = evaluate_declarative_rules(
+            {**cand_metrics, **deltas}, custom_rules, perf_mode=args.perf_mode, label=profile_name
+        )
+        failures.extend(rf)
+        warnings.extend(rw)
+
     (work_root / "summary.md").write_text(markdown, encoding="utf-8")
     (work_root / "summary.json").write_text(
         json.dumps({
-            "profile": args.profile,
+            "profile": profile_name,
             "status": "failed" if failures else ("warn" if warnings else "passed"),
             "candidate": cand_metrics,
             "reference": reference,
@@ -1176,6 +1426,10 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("verify-published", help="Offline-verify all committed SIFT evaluation reports")
+
+    lp = sub.add_parser("list-profiles", help="List discovered benchmark profiles in Tools/ci/profiles/")
+    lp.add_argument("--suite", default=None, help="Filter profiles tagged with a specific suite name")
+    lp.add_argument("--profiles-dir", type=Path, default=DEFAULT_PROFILES_DIR)
 
     ab = sub.add_parser("ab-compare", help="Run same-host Base vs PR FILEIO benchmark gate")
     ab.add_argument("--base-binary", type=Path, required=True)
@@ -1201,10 +1455,16 @@ def build_parser():
     ab.add_argument("--max-p95-ratio", type=float, default=1.25)
     ab.add_argument("--min-insert-ratio", type=float, default=0.75)
     ab.add_argument("--perf-mode", choices=("warn", "hard"), default="warn")
+    ab.add_argument("--policy-file", type=Path, default=DEFAULT_POLICY_FILE)
     ab.add_argument("--timeout-seconds", type=int, default=900)
 
-    sp = sub.add_parser("sift-profile", help="Run a real-SIFT evaluation profile on a self-hosted runner")
-    sp.add_argument("--profile", choices=tuple(SIFT_PROFILES.keys()), required=True)
+    sp = sub.add_parser("sift-profile", help="Run a drop-in SIFT or custom evaluation profile")
+    sp.add_argument("--profile", default=None,
+                    help="Profile name matching Tools/ci/profiles/<name>.json")
+    sp.add_argument("--profile-file", type=Path, default=None,
+                    help="Explicit path to a custom benchmark profile JSON file")
+    sp.add_argument("--profiles-dir", type=Path, default=DEFAULT_PROFILES_DIR)
+    sp.add_argument("--policy-file", type=Path, default=DEFAULT_POLICY_FILE)
     sp.add_argument("--binary", type=Path, default=REPO_ROOT / "Release/SPTAGTest")
     sp.add_argument("--base-binary", type=Path, default=None,
                     help="Optional baseline SPTAGTest binary for live A/B comparison instead of archived report")
@@ -1231,6 +1491,8 @@ def main(argv=None):
     try:
         if args.command == "verify-published":
             cmd_verify_published(args)
+        elif args.command == "list-profiles":
+            cmd_list_profiles(args)
         elif args.command == "ab-compare":
             cmd_ab_compare(args)
         elif args.command == "sift-profile":
