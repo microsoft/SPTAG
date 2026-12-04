@@ -34,7 +34,11 @@ pub trait SpannParentOps: Send + Sync {
 
     fn data_block_size(&self) -> SizeType;
     fn data_capacity(&self) -> SizeType;
-    fn get_options_snapshot(&self) -> Options;
+    fn options_ref(&self) -> &Options;
+    fn quantizer_ref(&self) -> Option<&Arc<dyn IQuantizer>>;
+    fn get_options_snapshot(&self) -> Options {
+        self.options_ref().clone()
+    }
 
     fn get_metadata_bytes(&self, vid: SizeType) -> Option<Vec<u8>>;
     fn init_workspace(&self, ws: &mut ExtraWorkSpace, clear: bool);

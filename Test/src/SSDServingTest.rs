@@ -8,8 +8,8 @@ use sptag::Core::{
     add_point_to_query_result, compute_scalar_distance, normalize_vector_slice, sort_query_result,
     BasicResult, BasicVectorSet, DistCalcMethod, DimensionType, ErrorCode, IQuantizer,
     IndexAlgoType, KeyValueIO, MemMetadataSet, MemoryVectorReader, MetadataSet, OptHashPosVector,
-    QueryResult, ReaderOptions, SizeType, SptagResult, TruthSet, VectorElement, VectorFileType,
-    VectorIndex, VectorValueType, MAX_SIZE,
+    QueryResult, ReadMostly, ReaderOptions, SizeType, SptagResult, TruthSet, VectorElement,
+    VectorFileType, VectorIndex, VectorValueType, MAX_SIZE,
 };
 use sptag::Core::Graph::{prepare_query_quantized_target, BktIndex, KdtIndex};
 use sptag::Quantizer::{train_kmeans_f32, train_pq, train_rabitq};
@@ -78,9 +78,9 @@ fn read_head_ids_file(path: &Path) -> Vec<SizeType> {
 
 /// Test `SpannParentOps` implementation backed by a real `BktIndex` or `KdtIndex` head index.
 struct TestSpannParent<T: VectorElement> {
-    options: RwLock<Options>,
+    options: ReadMostly<Options>,
     top_index: RwLock<Option<Arc<dyn VectorIndex>>>,
-    quantizer: RwLock<Option<Arc<dyn IQuantizer>>>,
+    quantizer: ReadMostly<Option<Arc<dyn IQuantizer>>>,
     metadata: RwLock<Option<Arc<dyn MetadataSet>>>,
     head_local_to_global: RwLock<Vec<SizeType>>,
     head_global_to_local: DashMap<SizeType, SizeType>,
@@ -90,9 +90,9 @@ struct TestSpannParent<T: VectorElement> {
 impl<T: VectorElement> TestSpannParent<T> {
     fn new(opts: Options) -> Self {
         Self {
-            options: RwLock::new(opts),
+            options: ReadMostly::new(opts),
             top_index: RwLock::new(None),
-            quantizer: RwLock::new(None),
+            quantizer: ReadMostly::new(None),
             metadata: RwLock::new(None),
             head_local_to_global: RwLock::new(Vec::new()),
             head_global_to_local: DashMap::new(),
@@ -143,6 +143,14 @@ impl<T: VectorElement> SpannParentOps for TestSpannParent<T> {
 
     fn quantizer(&self) -> Option<Arc<dyn IQuantizer>> {
         self.quantizer.read().clone()
+    }
+
+    fn quantizer_ref(&self) -> Option<&Arc<dyn IQuantizer>> {
+        self.quantizer.load().as_ref()
+    }
+
+    fn options_ref(&self) -> &Options {
+        self.options.load()
     }
 
     fn dist_calc_method(&self) -> DistCalcMethod {
@@ -756,7 +764,7 @@ fn test_static_searcher_standard_raw_recall_and_stats() {
         }
 
         // Load into a fresh ExtraStaticSearcher instance to verify full disk roundtrip
-        *parent.options.write() = opts.clone();
+        parent.options.store(opts.clone());
         let searcher = ExtraStaticSearcher::<f32>::new(0, parent.clone());
         assert!(searcher.load_index(&mut opts));
         assert!(searcher.available());
@@ -865,7 +873,7 @@ fn test_static_searcher_delta_encoding_and_rearrange() {
             -1,
         ));
 
-        *parent.options.write() = opts.clone();
+        parent.options.store(opts.clone());
         let searcher = ExtraStaticSearcher::<f32>::new(0, parent.clone());
         assert!(searcher.load_index(&mut opts));
 
@@ -933,7 +941,7 @@ fn test_static_searcher_delta_encoding_and_rearrange() {
             &[],
             -1,
         ));
-        *parent.options.write() = opts.clone();
+        parent.options.store(opts.clone());
         assert!(searcher.load_index(&mut opts));
 
         let mut ws = ExtraWorkSpace::default();
@@ -1007,7 +1015,7 @@ fn test_static_searcher_zstd_compression_with_dict_training() {
         ));
         assert!(dir.join("SPTAGFullList.bin_0").exists());
 
-        *parent.options.write() = opts.clone();
+        parent.options.store(opts.clone());
         let searcher = ExtraStaticSearcher::<f32>::new(0, parent.clone());
         assert!(searcher.load_index(&mut opts));
 
@@ -1076,7 +1084,7 @@ fn test_static_searcher_pq_and_rabitq_quantized_adc_sdc() {
         opts.enable_adc = true;
 
         let parent = Arc::new(TestSpannParent::<f32>::new(opts.clone()));
-        *parent.quantizer.write() = Some(quantizer.clone());
+        parent.quantizer.store(Some(quantizer.clone()));
         assert_eq!(
             parent.stored_vector_bytes(),
             quantizer.num_subvectors() as usize
@@ -1115,7 +1123,7 @@ fn test_static_searcher_pq_and_rabitq_quantized_adc_sdc() {
             quantizer.num_subvectors() as usize
         );
 
-        *parent.options.write() = opts.clone();
+        parent.options.store(opts.clone());
         assert!(searcher.load_index(&mut opts));
 
         let mut ws = ExtraWorkSpace::default();
@@ -1208,7 +1216,7 @@ fn test_static_searcher_pq_and_rabitq_quantized_adc_sdc() {
         opts.enable_adc = true;
 
         let parent = Arc::new(TestSpannParent::<f32>::new(opts.clone()));
-        *parent.quantizer.write() = Some(quantizer.clone());
+        parent.quantizer.store(Some(quantizer.clone()));
         assert_eq!(
             parent.stored_vector_bytes(),
             quantizer.num_subvectors() as usize
@@ -1233,7 +1241,7 @@ fn test_static_searcher_pq_and_rabitq_quantized_adc_sdc() {
             &[],
             -1,
         ));
-        *parent.options.write() = opts.clone();
+        parent.options.store(opts.clone());
         assert!(searcher.load_index(&mut opts));
 
         let sub_bytes = quantizer.num_subvectors() as usize;
@@ -1341,7 +1349,7 @@ fn test_static_searcher_iterative_search_filter_and_check_posting() {
         &[],
         -1,
     ));
-    *parent.options.write() = opts.clone();
+    parent.options.store(opts.clone());
     assert!(searcher.load_index(&mut opts));
 
     let mut ws = ExtraWorkSpace::default();

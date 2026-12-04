@@ -59,7 +59,7 @@ pub use distance_utils::{
     convert_cosine_similarity_to_distance, convert_distance_back_to_cosine_similarity,
     select_distance_fn, DistanceFn,
 };
-pub use fine_grained_lock::{FineGrainedLock, FineGrainedRWLock};
+pub use fine_grained_lock::{CachePadded, FineGrainedLock, FineGrainedRWLock, ReadMostly};
 pub use instruction_utils::{cpu_features, CpuFeatures, InstructionSet, SimdLevel};
 pub use iquantizer::{load_quantizer, load_quantizer_from_bytes, load_quantizer_from_file};
 pub use kdtree::{KDTNode, KDTree};

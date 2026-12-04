@@ -1302,16 +1302,11 @@ impl KeyValueIO for FileIO {
             return Ok(Vec::new());
         }
 
-        // Acquire per-key read locks in strictly ascending key order to guarantee deadlock freedom.
-        let mut unique_keys: Vec<SizeType> = keys.to_vec();
-        unique_keys.sort_unstable();
-        unique_keys.dedup();
-
-        let lock_arcs: Vec<_> = unique_keys.iter().map(|&k| self.key_locks.get(k)).collect();
-        let _guards: Vec<_> = lock_arcs.iter().map(|l| l.read()).collect();
-
         let mut results = Vec::with_capacity(keys.len());
         for &key in keys {
+            // Per-key scoped read guard on cache-padded stripe: zero Vec/HashMap/Arc allocation,
+            // zero multi-key lock holding across unrelated postings, and deadlock-free by construction.
+            let _rg = self.key_locks.read(key);
             if let Some(cache) = &self.cache {
                 if let Some(hit) = cache.get(key) {
                     results.push(Some(hit));

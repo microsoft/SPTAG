@@ -617,6 +617,8 @@ fn run_benchmark_typed<T: VectorElement>(
         ini.get_parameter::<usize>("Benchmark", "NumSearchThreads", default_threads).max(1);
     let num_insert_threads =
         ini.get_parameter::<usize>("Benchmark", "NumInsertThreads", default_threads).max(1);
+    let search_during_insert_threads =
+        ini.get_parameter::<usize>("Benchmark", "SearchDuringInsertThreads", 0);
     let num_build_threads = ini.get_parameter::<usize>("Benchmark", "NumBuildThreads", 0);
     let max_build_threads = if num_build_threads > 0 {
         num_build_threads
@@ -974,44 +976,88 @@ fn run_benchmark_typed<T: VectorElement>(
 
             let sent = AtomicUsize::new(0);
             let add_failed = AtomicUsize::new(0);
+            let stop_concurrent_search = std::sync::atomic::AtomicBool::new(false);
+            let concurrent_q_cursor = AtomicUsize::new(0);
+            let concurrent_latencies: parking_lot::Mutex<Vec<f64>> =
+                parking_lot::Mutex::new(Vec::new());
             let ins_start = Instant::now();
+            let mut barrier_sec = 0.0f64;
 
             std::thread::scope(|s| {
-                for _ in 0..num_insert_threads {
+                for _ in 0..search_during_insert_threads {
                     let idx_ref = &clone_index;
-                    let bvs_ref = &batch_vs;
-                    let sent_ref = &sent;
-                    let fail_ref = &add_failed;
-                    s.spawn(move || loop {
-                        let local_i = sent_ref.fetch_add(1, Ordering::Relaxed);
-                        if local_i >= insert_batch_size {
-                            break;
+                    let qset_ref = &queryset;
+                    let stop_ref = &stop_concurrent_search;
+                    let qcur_ref = &concurrent_q_cursor;
+                    let lats_ref = &concurrent_latencies;
+                    s.spawn(move || {
+                        let mut local_lats = Vec::with_capacity(1024);
+                        let q_cnt = qset_ref.count().max(1) as usize;
+                        while !stop_ref.load(Ordering::Relaxed) {
+                            let qi = qcur_ref.fetch_add(1, Ordering::Relaxed) % q_cnt;
+                            let q_bytes = qset_ref.get_vector(qi as SizeType).unwrap();
+                            let mut qr = QueryResult::new(q_bytes, top_k, false);
+                            let t0 = Instant::now();
+                            if idx_ref.search_index(&mut qr, false).is_ok() {
+                                local_lats.push(t0.elapsed().as_secs_f64() * 1000.0);
+                            }
                         }
-                        let source_id = batch_vec_start + local_i;
-                        let single_meta = Arc::new(MemMetadataSet::new());
-                        single_meta.add(source_id.to_string().as_bytes());
-                        let vec_bytes = bvs_ref.get_vector(local_i as SizeType).unwrap();
-                        if idx_ref
-                            .add_index(vec_bytes, 1, dimension, Some(single_meta), false, false)
-                            .is_err()
-                        {
-                            fail_ref.fetch_add(1, Ordering::Relaxed);
+                        if !local_lats.is_empty() {
+                            lats_ref.lock().extend(local_lats);
                         }
                     });
                 }
+
+                std::thread::scope(|ins_scope| {
+                    for _ in 0..num_insert_threads {
+                        let idx_ref = &clone_index;
+                        let bvs_ref = &batch_vs;
+                        let sent_ref = &sent;
+                        let fail_ref = &add_failed;
+                        ins_scope.spawn(move || loop {
+                            let local_i = sent_ref.fetch_add(1, Ordering::Relaxed);
+                            if local_i >= insert_batch_size {
+                                break;
+                            }
+                            let source_id = batch_vec_start + local_i;
+                            let single_meta = Arc::new(MemMetadataSet::new());
+                            single_meta.add(source_id.to_string().as_bytes());
+                            let vec_bytes = bvs_ref.get_vector(local_i as SizeType).unwrap();
+                            if idx_ref
+                                .add_index(vec_bytes, 1, dimension, Some(single_meta), false, false)
+                                .is_err()
+                            {
+                                fail_ref.fetch_add(1, Ordering::Relaxed);
+                            }
+                        });
+                    }
+                });
+
+                let barrier_start = Instant::now();
+                while !clone_index.all_finished() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                barrier_sec = barrier_start.elapsed().as_secs_f64();
+                stop_concurrent_search.store(true, Ordering::Release);
             });
 
             if add_failed.load(Ordering::Relaxed) > 0 {
                 return Err("AddIndex failed".to_string());
             }
 
-            let barrier_start = Instant::now();
-            while !clone_index.all_finished() {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            let barrier_sec = barrier_start.elapsed().as_secs_f64();
             let ins_sec = ins_start.elapsed().as_secs_f64().max(1e-6);
             let ins_tput = (insert_batch_size as f64) / ins_sec;
+            let conc_lats = concurrent_latencies.into_inner();
+            let conc_search_json = if search_during_insert_threads > 0 && !conc_lats.is_empty() {
+                let conc_qps = (conc_lats.len() as f64) / ins_sec;
+                json!({
+                    "queries": conc_lats.len(),
+                    "qps": conc_qps,
+                    "latencyMs": stat_summary_json(summarize_values(&conc_lats)),
+                })
+            } else {
+                Value::Null
+            };
 
             let _ = benchmark_query_performance(
                 &clone_index,
@@ -1078,21 +1124,22 @@ fn run_benchmark_typed<T: VectorElement>(
                 .map_err(|e| format!("Write checkpoint.txt failed: {e}"))?;
             println!("Checkpoint saved: batch {}/{}", iter + 1, batches);
 
-            insert_batches_json.insert(
-                format!("batch_{}", iter + 1),
-                json!({
-                    "Load timeSeconds": load_sec,
-                    "Load vectorCount": loaded_count,
-                    "Clone timeSeconds": clone_sec,
-                    "batch barrier waitSeconds": barrier_sec,
-                    "inserted": insert_batch_size,
-                    "insert timeSeconds": ins_sec,
-                    "insert throughput": ins_tput,
-                    "search": search_r1,
-                    "search_round2": search_r2,
-                    "save timeSeconds": save_sec,
-                }),
-            );
+            let mut batch_entry = json!({
+                "Load timeSeconds": load_sec,
+                "Load vectorCount": loaded_count,
+                "Clone timeSeconds": clone_sec,
+                "batch barrier waitSeconds": barrier_sec,
+                "inserted": insert_batch_size,
+                "insert timeSeconds": ins_sec,
+                "insert throughput": ins_tput,
+                "search": search_r1,
+                "search_round2": search_r2,
+                "save timeSeconds": save_sec,
+            });
+            if !conc_search_json.is_null() {
+                batch_entry["concurrentSearch"] = conc_search_json;
+            }
+            insert_batches_json.insert(format!("batch_{}", iter + 1), batch_entry);
 
             drop(clone_index);
             prev_path = clone_path;

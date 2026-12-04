@@ -1,12 +1,13 @@
 use crate::Core::Common::workspace::{basic_result_less, prepare_query_quantized_target, query_add_point, query_sort_result};
 use byteorder::{LittleEndian, WriteBytesExt};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use crate::Core::{
     BasicResult, Dataset, DimensionType, ErrorCode, FineGrainedLock, IQuantizer, QueryResult,
-    SizeType, SptagResult, VectorElement, VectorIndex, VectorValueType, MAX_DIST, MAX_SIZE,
+    ReadMostly, SizeType, SptagResult, VectorElement, VectorIndex, VectorValueType, MAX_DIST,
+    MAX_SIZE,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -149,7 +150,7 @@ pub struct NeighborhoodGraph {
     graph_data: Dataset<SizeType>,
     data_update_lock: FineGrainedLock,
     neighborhood_size: AtomicI32,
-    pub config: RwLock<GraphConfig>,
+    pub config: ReadMostly<GraphConfig>,
 }
 
 impl Default for NeighborhoodGraph {
@@ -171,7 +172,7 @@ impl NeighborhoodGraph {
             graph_data: ds,
             data_update_lock: FineGrainedLock::new(),
             neighborhood_size: AtomicI32::new(32),
-            config: RwLock::new(cfg),
+            config: ReadMostly::new(cfg),
         }
     }
 
@@ -187,7 +188,7 @@ impl NeighborhoodGraph {
         let cfg = self.config.read().clone();
         let ng = Self::new(cfg.graph_type);
         ng.set_neighborhood_size(self.neighborhood_size());
-        *ng.config.write() = cfg;
+        ng.config.store(cfg);
         ng
     }
 
