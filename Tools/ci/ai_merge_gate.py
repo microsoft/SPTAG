@@ -275,11 +275,12 @@ def combine_final_decision(hard_blocking, hard_warnings, ai_result, policy, pr_m
 
     final_verdict = "REJECT" if blocking else "APPROVE"
     if final_verdict == "REJECT" and ai_verdict == "APPROVE":
-        summary_text = f"硬性门禁未通过（共 {len(blocking)} 项阻塞问题），已强制拦截自动合入。"
+        summary_text = f"Deterministic hard gate failed ({len(blocking)} blocking issue(s)); overriding LLM verdict."
     elif not summary_text:
         summary_text = (
-            "所有必检任务与性能指标均通过审核。" if final_verdict == "APPROVE"
-            else f"存在 {len(blocking)} 项阻塞问题，禁止自动合入。"
+            "All required CI checks and performance metrics passed audit."
+            if final_verdict == "APPROVE"
+            else f"Blocked by {len(blocking)} issue(s); automatic merge denied."
         )
 
     pr_labels = {str(lbl).lower() for lbl in (pr_meta.get("labels") or [])}
@@ -329,18 +330,18 @@ def render_verdict_markdown(decision, job_results, merge_outcome=None):
         STICKY_MARKER,
         f"## AI Merge Gate Audit — `{badge}`",
         "",
-        f"**结论摘要**：{decision['summary']}",
-        f"- **审核引擎**：{model_info} · 规则文件：`.github/ci-merge-instructions.md` + `Tools/ci/gate-policy.json`",
+        f"**Summary**: {decision['summary']}",
+        f"- **Auditor**: {model_info} · Policy: `.github/ci-merge-instructions.md` + `Tools/ci/gate-policy.json`",
     ]
     if merge_outcome:
-        lines.append(f"- **自动合入状态**：{merge_outcome}")
+        lines.append(f"- **Auto-Merge Status**: {merge_outcome}")
     elif decision.get("skip_merge_reason") and decision["verdict"] == "APPROVE":
-        lines.append(f"- **自动合入状态**：已通过审核，暂不自动合入（{decision['skip_merge_reason']}）")
+        lines.append(f"- **Auto-Merge Status**: Approved, merge skipped ({decision['skip_merge_reason']})")
 
     if job_results:
         lines.extend([
             "",
-            "### CI 任务状态",
+            "### CI Job Status",
             "| Job | Result |",
             "| --- | --- |",
         ])
@@ -348,11 +349,11 @@ def render_verdict_markdown(decision, job_results, merge_outcome=None):
             lines.append(f"| `{name}` | `{res}` |")
 
     if decision["checked_metrics"]:
-        lines.extend(["", "### 核对指标", *[f"- {m}" for m in decision["checked_metrics"]]])
+        lines.extend(["", "### Verified Metrics", *[f"- {m}" for m in decision["checked_metrics"]]])
     if decision["blocking_issues"]:
-        lines.extend(["", "### 阻塞原因（Blocking Issues）", *[f"- {b}" for b in decision["blocking_issues"]]])
+        lines.extend(["", "### Blocking Issues", *[f"- {b}" for b in decision["blocking_issues"]]])
     if decision["notes"]:
-        lines.extend(["", "### 备注与观察项", *[f"- {n}" for n in decision["notes"]]])
+        lines.extend(["", "### Notes", *[f"- {n}" for n in decision["notes"]]])
     lines.append("")
     return "\n".join(lines)
 

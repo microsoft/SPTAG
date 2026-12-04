@@ -299,7 +299,7 @@ SiftLifecycleTest
             mock_approve = json.dumps({
                 "verdict": "APPROVE",
                 "confidence": 0.96,
-                "summary": "各项指标正常，准予合入。",
+                "summary": "All required checks and SIFT metrics passed.",
                 "checked_metrics": ["FILEIO-Layer1 Recall delta +0.0000"],
                 "blocking_issues": [],
                 "notes": [],

@@ -1,83 +1,107 @@
-# CI/CD 准入规范、如何添加测试与 AI 自动合入指南
+# CI/CD Rules, Adding Custom Tests, and AI Auto-Merge Guide
 
 [Documentation index](README.md) | [Contributing guide](../CONTRIBUTING.md) |
 [Benchmark methodology](Benchmarking.md) | [Evaluation reports](../evaluation/README.md)
 
-本仓库采用**“云端正确性门禁 + 提交者本地同机 PR 前后 SIFT10M 性能对比证据 + AI 去噪审核自动 Merge”**的混合自动化验证体系，确保高频提交的代码无需人工逐行盯守即可严格验证**功能正确性、内存安全与真实大规模 SIFT 检索质量/性能**。
+SPTAG enforces a **hybrid automated verification pipeline** combining live
+GitHub Cloud correctness/sanitizer gates, **same-host Pre-PR vs Post-PR SIFT10M
+performance evidence**, and **unattended AI review & auto-merge** so rapid
+commits are verified for correctness, memory safety, and real-world recall and
+latency without manual line-by-line policing.
 
 ---
 
-## 一、整体规则怎么运行？（两层门禁 + AI 自动合入）
+## 1. Pipeline Overview (Two-Tier Gates + AI Auto-Merge)
 
-每次推送代码或发起 Pull Request 时，[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 会自动执行以下流水线：
+On every push and pull request, [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
+runs the following pipeline automatically:
 
-| 阶段 | CI 任务名称 | 运行位置 | 具体检查内容 |
+| Stage | Job | Where it runs | What it verifies |
 | --- | --- | --- | --- |
-| **第一层：正确性门禁** | `documentation` | GitHub 云端 | Markdown 链接/标题检查、Shell 语法检查、历史评测报告离线哈希校验、CI 框架单测 |
-| **第一层：正确性门禁** | `linux-baseline` | GitHub 云端 | Release 编译、C++/Python SDK 与 CLI 跨进程持久化验证、`exact_truth` 校验、**自动发现的全部 C++ 单测**与 **SPANN `FILEIO` 动态加减层套件** |
-| **第一层：正确性门禁** | `linux-asan` | GitHub 云端 | 开启 AddressSanitizer (`-DUSE_ASAN=ON`) 运行并发容器与动态加减层负载，拦截越界与 UAF |
-| **第一层：正确性门禁** | `linux-feature-matrix` | GitHub 云端 | 并行编译测试 `TIKV=ON`（`TiKVIOTest` + `DynamicLayerTest`）与 `RABITQ=ON`（`RaBitQQuantizerTest`） |
-| **第二层：性能证据门禁** | `sift10m-perf-evidence-gate` | 提交者本地实跑 $\rightarrow$ 云端秒级核验 | 当 PR 修改了引擎代码时，强制核验随 PR 提交的 `ci-evidence/sift10m-fileio/`（**同一台机器运行 PR 前 Base vs PR 后 Candidate** 的 `SIFT10M Layer-1` 与 `Layer-2` 完整结果）：核对 Base/PR 双向源码树哈希、BigANN 10M 数据与真值 SHA256、22 轮查询分位数、10 批插入吞吐及 `check_count` 1,000 万向量双射 |
-| **最终裁决与自动合入** | `ai-merge-gate` | GitHub 云端 (`github-copilot-cli`) | 读取前 5 项结果及 11 阶段 / 10 批次配对序列，按 [`.github/ci-merge-instructions.md`](../.github/ci-merge-instructions.md) **剔除单批次偶发随机毛刺，判断是否有真实退化（Recall、Search Latency、QPS、Insert 吞吐任一有真实下降即 `REJECT`）**；全部通过时自动更新 PR 评论并无人值守合入 |
+| **Tier 1: Correctness** | `documentation` | GitHub Cloud | Markdown link/heading/fence checks (`Tools/check-docs.mjs`), shell syntax, offline SHA256 & metric verification of published SIFT10M/1M reports, and CI unit tests |
+| **Tier 1: Correctness** | `linux-baseline` | GitHub Cloud | Release build, C++/Python SDKs & CLI cross-process reload, `exact_truth` tie-breaking, **auto-discovered C++ unit suites**, and the **SPANN `FILEIO` dynamic-layer grow/shrink/merge suite** |
+| **Tier 1: Correctness** | `linux-asan` | GitHub Cloud | AddressSanitizer (`-DUSE_ASAN=ON`) across concurrent containers and SPANN dynamic-layer workloads to catch overflows and use-after-free bugs |
+| **Tier 1: Correctness** | `linux-feature-matrix` | GitHub Cloud | Parallel builds and tests for `TIKV=ON` (`TiKVIOTest` + `DynamicLayerTest` with regenerated `kvproto`) and `RABITQ=ON` (`RaBitQQuantizerTest`) |
+| **Tier 2: Performance Evidence** | `sift10m-perf-evidence-gate` | Committer host $\rightarrow$ Cloud verification | When core engine paths change, verifies `ci-evidence/sift10m-fileio/` (**same-host Pre-PR Base vs Post-PR Candidate** across `sift10m-fileio-layer1-matched` and `sift10m-fileio-layer2`): checks `base_source_tree_sha256` & `source_tree_sha256`, canonical BigANN 10M hashes, all 22 query rounds, 10 insert batches, and `check_count` 10M bijection |
+| **Final Audit & Merge** | `ai-merge-gate` | GitHub Cloud (`github-copilot-cli`) | Evaluates all job statuses and the 11-phase / 10-batch paired SIFT10M series against [`.github/ci-merge-instructions.md`](../.github/ci-merge-instructions.md): **filters isolated single-batch host jitter and rejects any genuine recall, search-latency, QPS, or insertion regression**, updating a sticky PR comment and auto-merging passing PRs |
 
 ---
 
-## 二、日常提 PR 怎么遵从这套规则？
+## 2. How to Follow the CI/CD Rules When Opening a PR
 
-> AI 编程助手（Copilot / Claude Code / Codex 等）会自动读取根目录 [`AGENTS.md`](../AGENTS.md) 与 [`.github/copilot-instructions.md`](../.github/copilot-instructions.md) 并按以下流程执行；人工开发同样只需照此三步操作。
+> AI coding agents (GitHub Copilot, Claude Code, Codex, etc.) automatically read
+> [`AGENTS.md`](../AGENTS.md) and [`.github/copilot-instructions.md`](../.github/copilot-instructions.md)
+> and follow these exact steps. Human contributors follow the same workflow.
 
-### 情况 A：只改了文档、测试或脚本（未触及引擎核心目录）
+### Case A: Docs, Tests, or Tooling Only (No Core Engine Diff)
 
-未修改 `AnnService/`、`CMakeLists.txt`、`GPUSupport/`、`Wrappers/` 时，**不需要跑 SIFT10M**。本地跑一遍快速检查即可直接提交 PR：
+If your PR does **not** touch `AnnService/`, `CMakeLists.txt`, `GPUSupport/`, or
+`Wrappers/`, **no SIFT10M run is required**. Run the fast local check and open
+your PR:
 
 ```bash
 ./Tools/ci/run_local_ci.sh --suite quick
-# 若本机系统环境不一致，可加 --docker 在标准 Ubuntu 24.04 容器内运行：
+# Or inside a clean Ubuntu 24.04 container if your host toolchain differs:
 ./Tools/ci/run_local_ci.sh --docker --suite quick
 ```
 
-### 情况 B：修改了核心引擎代码（`AnnService/`、`CMakeLists.txt`、`GPUSupport/`、`Wrappers/`）
+### Case B: Core Engine Changes (`AnnService/`, `CMakeLists.txt`, `GPUSupport/`, `Wrappers/`)
 
-**第 1 步：完成所有代码修改并通过本地快速单测与 ASAN**
+**Step 1 — Finalize code edits and run fast local correctness + ASAN checks**
 
 ```bash
 ./Tools/ci/run_local_ci.sh --suite quick
 ./Tools/ci/run_local_ci.sh --suite asan
 ```
 
-**第 2 步：在本地大空间磁盘上运行“PR 前 vs PR 后”SIFT10M 双层对比并录制证据**
+**Step 2 — Record same-host Pre-PR vs Post-PR SIFT10M evidence on a scratch disk**
 
-在**不再修改任何引擎代码**后，指定一个剩余空间 `>= 140 GiB` 的工作盘（例如 `/raid/<你的用户名>/sift10m-ci`），执行一条命令：
+Once all C++/CMake edits are final, point `--scratch-dir` to a partition with
+`>= 140 GiB` free space (for example `/raid/$USER/sift10m-ci`) and run:
 
 ```bash
 ./Tools/ci/run_local_ci.sh --suite record-sift10m --scratch-dir /raid/$USER/sift10m-ci
 ```
 
-这条命令会自动在本地完成全部工作：
-1. 若本地还没有 SIFT10M 数据，自动通过 [`Tools/ci/prepare_sift_data.py`](../Tools/ci/prepare_sift_data.py) 按 HTTP `Range` 拉取 `sift-first-10m.u8bin`（~1.22 GiB）与 `query.10k.u8bin` 并校验官方 SHA256，首次自动生成并缓存 10M 精确真值；
-2. 自动检出目标分支基线 commit（`PR 前` Base）并编译 `base/SPTAGTest`，同时编译当前工作区（`PR 后` Candidate）的 `SPTAGTest` 与 `check_count`；
-3. 在同一台机器上依次运行两个标准配置（与 [`evaluation/2026-11-09-sift10m-fileio-layer1-matched`](../evaluation/2026-11-09-sift10m-fileio-layer1-matched/README.md) 和 [`evaluation/2026-11-09-sift10m-fileio-layer2`](../evaluation/2026-11-09-sift10m-fileio-layer2/README.md) 100% 一致）的 **PR 前** 与 **PR 后**，每跑完一轮用 `check_count` 校验重载后精确 `[0, 10,000,000)` 向量与 10 万条插入 metadata 双射，随即自动删除几十 GB 的临时索引；
-4. 将压缩后的双端证据包写入 `ci-evidence/sift10m-fileio/`（仅约几百 KB），并同时绑定 `base_source_tree_sha256` 与当前源码树 `source_tree_sha256`。
+This single command automatically:
+1. Downloads and SHA256-verifies `sift-first-10m.u8bin` (~1.22 GiB via HTTP
+   `Range`) and `query.10k.u8bin` via [`Tools/ci/prepare_sift_data.py`](../Tools/ci/prepare_sift_data.py)
+   if not already present, and generates/caches the exact 11-phase 10M ground truth;
+2. Checks out the target base commit (`merge-base`, Pre-PR) in a temporary
+   worktree and builds both Pre-PR `base/SPTAGTest` and Post-PR `Release/SPTAGTest`
+   + `check_count`;
+3. Executes **Pre-PR (Base)** and **Post-PR (Candidate)** back-to-back on the
+   same machine for both [`evaluation/2026-11-09-sift10m-fileio-layer1-matched`](../evaluation/2026-11-09-sift10m-fileio-layer1-matched/README.md)
+   and [`evaluation/2026-11-09-sift10m-fileio-layer2`](../evaluation/2026-11-09-sift10m-fileio-layer2/README.md),
+   verifies `[0, 10,000,000)` live IDs and 100K inserted metadata bijection via
+   `check_count`, and immediately deletes the multi-GB temporary indexes;
+4. Writes the compact compressed evidence bundle (~300 KB) into
+   `ci-evidence/sift10m-fileio/` bound to both `base_source_tree_sha256` and
+   `source_tree_sha256`.
 
-> **注意**：录制完成后**切勿再修改 `AnnService/` 等引擎文件**（哪怕多加一个空格都会改变 `source_tree_sha256`，导致云端秒级校验失败，必须重新录制）。
+> **Important**: Do **not** modify any files under `AnnService/`,
+> `CMakeLists.txt`, `GPUSupport/`, or `Wrappers/` after recording — even a
+> 1-byte edit changes `source_tree_sha256` and fails cloud verification.
 
-**第 3 步：连同代码与 `ci-evidence/sift10m-fileio/` 一起提交推送**
+**Step 3 — Commit `ci-evidence/sift10m-fileio/` with your code and push**
 
 ```bash
 git add ci-evidence/sift10m-fileio
-git commit -m "feat: your change with SIFT10M evidence"
+git commit -m "feat: your change with SIFT10M Pre-PR vs Post-PR evidence"
 git push
 ```
 
-如果希望 PR 先只让 AI 出审核报告、**暂不自动合入**，将 PR 设为 **Draft** 或打上 `hold` / `do-not-merge` / `wip` 标签即可。
+To request AI audit comments *without* unattended merging on a work-in-progress
+PR, mark the PR as **Draft** or add label `hold` / `do-not-merge` / `wip`.
 
 ---
 
-## 三、别人想加入自己的测试怎么加？（零改框架代码）
+## 3. How to Add Your Own Tests (Zero Framework Edits)
 
-### 1. 新增 C++ 单元测试
+### A. Adding a C++ Unit Test
 
-直接新建 `Test/src/MyFeatureTest.cpp`（或在已有测试文件里新增 `BOOST_AUTO_TEST_CASE`）：
+Create `Test/src/MyFeatureTest.cpp` (or add an enabled `BOOST_AUTO_TEST_CASE` to
+an existing suite):
 
 ```cpp
 #include "inc/Test.h"
@@ -92,21 +116,28 @@ BOOST_AUTO_TEST_CASE(BasicBehavior)
 BOOST_AUTO_TEST_SUITE_END()
 ```
 
-* **不需要改 `CMakeLists.txt`**（自动扫描 `Test/src/*.cpp`）。
-* **不需要改 `.github/workflows/ci.yml`**（[`Tools/ci/discover_tests.py`](../Tools/ci/discover_tests.py) 会自动发现所有未列入 [`Tools/ci/test-exclusions.json`](../Tools/ci/test-exclusions.json) 的启用单测并在每次 CI 执行）。
-* 本地单独验证：`./Tools/ci/run_local_ci.sh --suite unit`。
+- **No `CMakeLists.txt` edit needed** (`Test/src/*.cpp` is globbed automatically).
+- **No workflow edit needed** ([`Tools/ci/discover_tests.py`](../Tools/ci/discover_tests.py)
+  discovers and executes all enabled suites/cases not listed in
+  [`Tools/ci/test-exclusions.json`](../Tools/ci/test-exclusions.json)).
+- Run locally: `./Tools/ci/run_local_ci.sh --suite unit`.
 
-### 2. 新增 Python 单元测试
+### B. Adding a Python Unit Test
 
-直接在 `Test/python/` 下新建 `test_<你的模块>.py`（继承 `unittest.TestCase`），本地与云端 `unittest discover` 会自动执行。
+Create `Test/python/test_<feature>.py` using `unittest.TestCase`. Both local and
+cloud CI discover and run it automatically via `unittest discover`.
 
-### 3. 新增性能压测或自定义专项测试（只需往 `Tools/ci/profiles/` 放一个 JSON）
+### C. Adding a Custom Benchmark Profile (`Tools/ci/profiles/<name>.json`)
 
-不需要修改任何 Python 框架代码或 GitHub Workflow，直接在 `Tools/ci/profiles/` 目录下新增 `<测试名>.json` 支持两种模式：
+Drop a single JSON file into `Tools/ci/profiles/` — no Python or GitHub Actions
+YAML edits required:
 
-#### 模式 A：新增一组 SPANN / SPFresh 参数压测（`"kind": "spfresh"`）
+#### Option 1: Custom SPANN / SPFresh Configuration (`"kind": "spfresh"`)
 
-参考 [`Tools/ci/profiles/sift1m-fileio-layer1.json`](../Tools/ci/profiles/sift1m-fileio-layer1.json)，可自由指定层数、数据类型、距离函数、`ini_overrides` 及达标规则，例如新建 `Tools/ci/profiles/sift1m-merge24-check4096.json`：
+See [`Tools/ci/profiles/sift1m-fileio-layer1.json`](../Tools/ci/profiles/sift1m-fileio-layer1.json).
+You can customize `layers`, `value_type`, `dimension`, `dist_calc_method`,
+`ini_overrides`, `"suites"` tags, and declarative `"rules"`, for example
+`Tools/ci/profiles/sift1m-merge24-check4096.json`:
 
 ```json
 {
@@ -141,9 +172,10 @@ BOOST_AUTO_TEST_SUITE_END()
 }
 ```
 
-#### 模式 B：接入任意自定义脚本或二进制（`"kind": "custom-command"`）
+#### Option 2: Any Custom Script or Executable (`"kind": "custom-command"`)
 
-如果你写了自己的压测脚本或 C++ 程序，只要让它把结果指标写成一个 JSON 文件输出到 `{metrics_json}` 占位符路径，新建 `Tools/ci/profiles/my-custom-bench.json`：
+Have your script or binary write a JSON object of metrics to `{metrics_json}`
+and declare acceptance rules in `Tools/ci/profiles/my-custom-bench.json`:
 
 ```json
 {
@@ -157,39 +189,52 @@ BOOST_AUTO_TEST_SUITE_END()
     "--output", "{metrics_json}"
   ],
   "rules": [
-    { "metric": "recall_at_10", "op": ">=", "value": 0.96, "severity": "block" },
+    { "metric": "recall_at_10",  "op": ">=", "value": 0.96, "severity": "block" },
     { "metric": "search_p95_ms", "op": "<=", "value": 8.0,  "severity": "block" },
     { "metric": "peak_rss_gib",  "op": "<=", "value": 4.0,  "severity": "block" }
   ]
 }
 ```
 
-本地一键运行你新增的 Profile：
+Run locally or in CI:
+
 ```bash
 ./Tools/ci/run_local_ci.sh --suite sift --profile my-custom-bench
 ```
 
 ---
 
-## 四、如何定制指标与 AI 自动 Merge 评判标准？
+## 4. Customizing Metrics & AI Auto-Merge Criteria
 
-无人值守审核与自动合入完全由两个版本化文件控制：
+Unattended PR review and auto-merge are controlled by two versioned files:
 
-1. **自然语言 AI 审核指令：[`.github/ci-merge-instructions.md`](../.github/ci-merge-instructions.md)**
-   * 控制 AI 审核官如何结合 11 个查询阶段序列（`round2_series`）和 10 个插入批次序列（`insert_series`）过滤偶发毛刺、识别真实退化。
-   * 默认原则：**去除单点随机抖动后，Recall@5、Search Latency（Mean / P50 / P95 / P99）、QPS 或插入吞吐任一出现真实下降即判定 `REJECT` 拒绝合入**。团队可直接用中文修改此文件中的评判细则。
-2. **硬性数值底线与合入配置：[`Tools/ci/gate-policy.json`](../Tools/ci/gate-policy.json)**
-   * 配置 `automerge`（`enabled`、`merge_method`、`min_ai_confidence`、`hold_labels`、`required_jobs`）及各指标的硬拦截底线（`>=`、`<=`、`==`）。
-   * 注意：PR 运行时，`ai-merge-gate` 优先读取**目标基线分支**上的规则文件，防止未合入 PR 通过自行降低门槛绕过检查。
+1. **Natural-language AI review instructions**:
+   [`.github/ci-merge-instructions.md`](../.github/ci-merge-instructions.md) —
+   defines how the AI auditor uses the 11-phase query series (`round2_series`)
+   and 10-batch insert series (`insert_series`) to filter isolated host spikes
+   and **reject any genuine regression** in Recall@5, Search Latency
+   (`Mean / P50 / P95 / P99`), QPS, or insertion throughput.
+2. **Declarative quantitative floor & auto-merge settings**:
+   [`Tools/ci/gate-policy.json`](../Tools/ci/gate-policy.json) — configures
+   `automerge` (`enabled`, `merge_method`, `min_ai_confidence`, `hold_labels`,
+   `required_jobs`) and metric floor rules (`>=`, `<=`, `==`). During PR runs,
+   `ai-merge-gate` loads policy files from the **target base branch** when
+   present so an unreviewed PR cannot silently weaken its own merge bar.
 
-### 仓库权限与大模型配置说明
+### LLM & GitHub Repository Settings
 
-* **默认零密钥运行**：`ai-merge-gate` 使用 GitHub Actions 内置 `GITHUB_TOKEN` + `permissions: copilot-requests: write` 调用官方 `@github/copilot`（纯文本无工具沙箱模式）。若组织策略要求绑定个人/专用配额，可在仓库 Secrets 配置 `COPILOT_GITHUB_TOKEN`。
-* **切换自定义 OpenAI / Azure AI Foundry 接口（可选）**：设置仓库 Variables `AI_MERGE_API_URL`、`AI_MERGE_MODEL` 与 Secret `AI_MERGE_API_KEY`。
-* **开启全自动合入所需的 GitHub 仓库开关**：
-  1. `Settings -> General` 勾选 **`Allow auto-merge`**；
-  2. `Settings -> Actions -> General -> Workflow permissions` 选 **`Read and write permissions`**（或配置 `AUTOMERGE_TOKEN` Secret）；
-  3. `Settings -> Rules -> Rulesets` 将以下检查设为必检项（Required status checks）：
+- **Zero-secret default**: `ai-merge-gate` uses GitHub Actions' built-in
+  `GITHUB_TOKEN` with `permissions: copilot-requests: write` to invoke
+  **GitHub Copilot CLI** (`@github/copilot -s --no-ask-user` with zero tool
+  permissions). If org policy requires a user-billed token, set repository
+  secret `COPILOT_GITHUB_TOKEN`.
+- **Custom OpenAI / Azure AI Foundry endpoint (optional)**: set repository
+  variables `AI_MERGE_API_URL`, `AI_MERGE_MODEL` and secret `AI_MERGE_API_KEY`.
+- **Enabling unattended PR merge in GitHub**:
+  1. In **`Settings -> General`**, enable **`Allow auto-merge`**.
+  2. In **`Settings -> Actions -> General -> Workflow permissions`**, select
+     **`Read and write permissions`** (or configure secret `AUTOMERGE_TOKEN`).
+  3. In **`Settings -> Rules -> Rulesets`**, require status checks:
      - `documentation`
      - `linux-baseline`
      - `linux-asan`
@@ -200,9 +245,12 @@ BOOST_AUTO_TEST_SUITE_END()
 
 ---
 
-## 五、可选：将固定物理机注册为常驻自托管压测 Runner
+## 5. Optional: Attaching a Dedicated Self-Hosted Benchmark Runner
 
-除“提交者本地录制证据”外，仓库同时保留了自托管压测工作流 [`.github/workflows/sift-benchmark.yml`](../.github/workflows/sift-benchmark.yml)（在 PR 打上 `run-sift-perf` / `run-sift-10m` 标签或手动触发时自动跑同机 PR 前 vs PR 后对比）。如需在新服务器上部署：
+In addition to committer-local evidence recording,
+[`.github/workflows/sift-benchmark.yml`](../.github/workflows/sift-benchmark.yml)
+supports running same-host Pre-PR vs Post-PR SIFT suites on a dedicated Linux
+x64 server when labeled `run-sift-perf` / `run-sift-10m` or dispatched manually:
 
 ```bash
 ./Tools/ci/setup_self_hosted_runner.sh ~/actions-runner --install-runner --download-sift 11m
