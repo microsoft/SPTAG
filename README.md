@@ -12,6 +12,7 @@ construction. It was originally released by Microsoft Research and Microsoft Bin
 [quick start](docs/QuickStart.md) |
 [reproduce FILEIO/TiKV benchmarks](evaluation/2026-10-28-sift1m/Reproduce.md) |
 [API and data contracts](docs/SDK.md) |
+[CI/CD & adding tests](docs/CI-CD.md) |
 [platform and feature status](docs/SupportMatrix.md).
 
 SPTAG indexes vectors you supply; it does not generate embeddings or provide a

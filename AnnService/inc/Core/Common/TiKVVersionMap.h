@@ -37,6 +37,8 @@ namespace SPTAG
             int m_layer{0};
             std::atomic<SizeType> m_count{0};
             std::atomic<SizeType> m_deleted{0};
+            std::atomic<SizeType> m_liveCount{0};
+            std::atomic<bool> m_liveCountKnown{false};
             uint8_t m_defaultVersion{0xff};
             std::atomic<bool> m_metadataDirty{false};
             SizeType m_lastPersistedCount{0};
@@ -199,8 +201,10 @@ namespace SPTAG
             {
                 if (oldVal == 0xfe && newVal != 0xfe) {
                     m_deleted.fetch_sub(1, std::memory_order_relaxed);
+                    m_liveCount.fetch_add(1, std::memory_order_relaxed);
                 } else if (oldVal != 0xfe && newVal == 0xfe) {
                     m_deleted.fetch_add(1, std::memory_order_relaxed);
+                    m_liveCount.fetch_sub(1, std::memory_order_relaxed);
                 }
             }
 
@@ -210,6 +214,39 @@ namespace SPTAG
             void SetDB(std::shared_ptr<Helper::KeyValueIO> db) { m_db = db; }
             void SetLayer(int layer) { m_layer = layer; }
             void SetChunkSize(int) {}
+
+            ErrorCode InitializeRoutingLayer(SizeType size, const std::vector<SizeType>& globalIDs)
+            {
+                if (m_layer <= 0) {
+                    SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Routing version map requires a non-leaf layer.\n");
+                    return ErrorCode::Fail;
+                }
+                m_count = size;
+                m_deleted = size;
+                for (SizeType vid : globalIDs) {
+                    if (vid < 0 || vid >= size) {
+                        SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Invalid routing VID %lld.\n", (std::int64_t)vid);
+                        return ErrorCode::VectorNotFound;
+                    }
+                    auto ret = PutByte(VersionKey(vid), 0x00);
+                    if (ret != ErrorCode::Success) {
+                        SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Cannot initialize routing version for VID %lld: %d.\n",
+                            (std::int64_t)vid, static_cast<int>(ret));
+                        return ret;
+                    }
+                    --m_deleted;
+                }
+                auto ret = PutSizeType(CountKey(), size);
+                if (ret != ErrorCode::Success) {
+                    SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Cannot persist routing vector count: %d.\n", static_cast<int>(ret));
+                    return ret;
+                }
+                m_lastPersistedCount = size;
+                m_liveCount.store(size - m_deleted.load(std::memory_order_relaxed), std::memory_order_relaxed);
+                m_liveCountKnown.store(true, std::memory_order_release);
+                m_metadataDirty.store(false, std::memory_order_release);
+                return ErrorCode::Success;
+            }
 
             std::shared_ptr<Helper::KeyValueIO> GetDB() const { return m_db; }
 
@@ -250,6 +287,8 @@ namespace SPTAG
                         "TiKVVersionMap::Initialize layer=%d: per-VID mode, size=%d, default=%s, deleted=%d\n",
                         m_layer, size, (m_layer != 0) ? "deleted" : "alive", m_deleted.load());
                 }
+                m_liveCount.store(size - m_deleted.load(std::memory_order_relaxed), std::memory_order_relaxed);
+                m_liveCountKnown.store(true, std::memory_order_release);
             }
 
             ErrorCode GetContainedIDs(std::vector<SizeType>& globalIDs) override
@@ -298,10 +337,28 @@ namespace SPTAG
             void DeleteAll() override
             {
                 m_deleted = m_count.load();
+                m_liveCount.store(0, std::memory_order_relaxed);
+                m_liveCountKnown.store(true, std::memory_order_release);
                 SaveMetadata();
                 for (SizeType vid = 0; vid < m_count.load(); vid++) {
                     PutByte(VersionKey(vid), 0xfe);
                 }
+            }
+
+            bool TryGetLiveCount(SizeType& count) override
+            {
+                if (m_layer <= 0 || !m_liveCountKnown.load(std::memory_order_acquire)) return false;
+                const SizeType live = m_liveCount.load(std::memory_order_relaxed);
+                if (live < 0) return false;
+                count = live;
+                return true;
+            }
+
+            void RecordLiveCount(SizeType count) override
+            {
+                if (m_layer <= 0 || count < 0) return;
+                m_liveCount.store(count, std::memory_order_relaxed);
+                m_liveCountKnown.store(true, std::memory_order_release);
             }
 
             SizeType Count() override { return m_count.load(); }
@@ -494,6 +551,35 @@ namespace SPTAG
                 }
             }
 
+            ErrorCode ReadVersionsForMaintenance(const std::vector<SizeType>& vids, std::vector<uint8_t>& versions) override
+            {
+                if (vids.empty()) {
+                    versions.clear();
+                    return ErrorCode::Success;
+                }
+                std::vector<std::string> keys;
+                keys.reserve(vids.size());
+                for (SizeType vid : vids) keys.push_back(VersionKey(vid));
+                std::vector<std::string> values;
+                auto ret = m_db->MultiGet(keys, &values, MaxTimeout, nullptr);
+                if (ret != ErrorCode::Success || values.size() != vids.size()) {
+                    SPTAGLIB_LOG(Helper::LogLevel::LL_Error,
+                        "Cannot read complete maintenance versions for layer %d: error %d, expected %zu, received %zu.\n",
+                        m_layer, static_cast<int>(ret), vids.size(), values.size());
+                    return ret == ErrorCode::Success ? ErrorCode::DiskIOFail : ret;
+                }
+                versions.resize(vids.size());
+                for (size_t i = 0; i < values.size(); ++i) {
+                    if (values[i].size() > 1) {
+                        SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Invalid maintenance version for VID %lld.\n",
+                            static_cast<long long>(vids[i]));
+                        return ErrorCode::DiskIOFail;
+                    }
+                    versions[i] = values[i].empty() ? DefaultVersionForLayer() : static_cast<uint8_t>(values[i][0]);
+                }
+                return ErrorCode::Success;
+            }
+
         private:
             ErrorCode LoadMetadataFromTiKV()
             {
@@ -501,6 +587,8 @@ namespace SPTAG
                 if (!ReadSizeType(CountKey(), count)) {
                     m_count = 0;
                     m_deleted = 0;
+                    m_liveCount.store(0, std::memory_order_relaxed);
+                    m_liveCountKnown.store(true, std::memory_order_release);
                     SPTAGLIB_LOG(Helper::LogLevel::LL_Warning,
                         "TiKVVersionMap: failed to read count key '%s' (layer=%d); set count=0.\n",
                         CountKey().c_str(), m_layer);
@@ -509,6 +597,8 @@ namespace SPTAG
                 m_count = count;
 
                 m_deleted = (m_layer != 0) ? m_count.load() : 0;
+                m_liveCount.store(0, std::memory_order_relaxed);
+                m_liveCountKnown.store(false, std::memory_order_release);
                 m_lastPersistedCount = m_count.load();
                 m_metadataDirty.store(false, std::memory_order_release);
 

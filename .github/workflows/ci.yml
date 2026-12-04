@@ -3,10 +3,15 @@ name: Baseline validation
 on:
   push:
   pull_request:
+  merge_group:
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   documentation:
@@ -20,8 +25,14 @@ jobs:
         run: node --test Tools/check-docs.test.mjs
       - name: Check local documentation links and fences
         run: node Tools/check-docs.mjs
-      - name: Check legacy driver syntax
-        run: bash -n build_spresh.sh
+      - name: Check shell script syntax
+        run: bash -n build_spresh.sh Tools/ci/setup_self_hosted_runner.sh Tools/ci/run_local_ci.sh
+      - name: Verify published SIFT evaluation reports offline
+        run: python3 Tools/ci/sift_eval_gate.py verify-published
+      - name: Run SIFT evaluation & CI gate unit tests
+        run: |
+          python3 -m unittest discover -s evaluation/2026-11-05-sift10m-tikv-pool16-cq8 -p 'test_*.py' -v
+          python3 -m unittest discover -s Tools/ci -p 'test_*.py' -v
 
   linux-baseline:
     runs-on: ubuntu-24.04
@@ -45,14 +56,25 @@ jobs:
         run: |
           cmake -S Examples/cpp -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DTIKV=OFF -DGPU=OFF -DRABITQ=OFF
-      - name: Build baseline targets
-        run: cmake --build build --target sptag_sdk_example _SPTAG indexbuilder indexsearcher SPTAGTest --parallel 2
+      - name: Build baseline targets and exact_truth helper
+        run: |
+          cmake --build build --target sptag_sdk_example _SPTAG indexbuilder indexsearcher SPTAGTest --parallel 2
+          g++ -O3 -std=c++20 -mavx2 -fopenmp -DTBB -IAnnService \
+            evaluation/2026-11-05-sift10m-tikv-pool16-cq8/exact_truth.cpp \
+            Release/libDistanceUtils.a \
+            -o Release/exact_truth
       - name: Check standalone C++ SDK and independent-process reload
         run: |
           build/sptag_sdk_example quickstart-output/cpp
           build/sptag_sdk_example quickstart-output/cpp --load
       - name: Test public Python SDK
         run: python3 -m unittest discover -s Test/python -v
+      - name: Verify exact_truth tie-breaking and SIFT lifecycle profile contracts
+        run: |
+          EXACT_TRUTH_BIN="$PWD/Release/exact_truth" \
+            python3 -m unittest discover -s evaluation/2026-11-05-sift10m-tikv-pool16-cq8 -p 'test_reproduce.py' -k exact_truth -v
+          SPTAG_TEST_BINARY="$PWD/Release/SPTAGTest" \
+            python3 -m unittest discover -s benchmark-output/sift11m-auto-lifecycle -p 'test_profile.py' -v
       - name: Check Python SDK and independent-process reload
         run: |
           python3 Examples/python/quickstart.py --index quickstart-output/python
@@ -65,9 +87,20 @@ jobs:
           python3 Examples/python/quickstart.py --algorithm SPANN --index quickstart-output/spann
           python3 Examples/python/quickstart.py --index quickstart-output/spann \
             --load --queries quickstart-output/spann/queries.npy
-      - name: Run self-contained unit tests
-        working-directory: Release
-        run: ./SPTAGTest --run_test=CommonHelperTest:IniReaderTest:ConcurrentHashMapTest:AlgoTest/BKTTest:AlgoTest/KDTTest --log_level=test_suite
+      - name: Auto-discover and run C++ unit tests
+        run: >-
+          python3 Tools/ci/discover_tests.py
+          --binary "$PWD/Release/SPTAGTest"
+          --mode unit
+          --working-dir "$PWD/Release"
+          --run
+      - name: Auto-discover and run SPANN FILEIO dynamic-layer growth, shrink, and merge suite
+        run: >-
+          python3 Tools/ci/discover_tests.py
+          --binary "$PWD/Release/SPTAGTest"
+          --mode dynamic-layer
+          --working-dir "$PWD/Release"
+          --run
       - name: Known visibility regression diagnostic (non-blocking)
         id: dedup
         continue-on-error: true
@@ -84,4 +117,210 @@ jobs:
         with:
           name: visibility-diagnostic
           path: Release/dedup-diagnostic.log
+          if-no-files-found: warn
+
+  linux-asan:
+    runs-on: ubuntu-24.04
+    env:
+      OMP_NUM_THREADS: '2'
+      ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1:strict_string_checks=1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build \
+            libboost-system-dev libboost-thread-dev libboost-serialization-dev \
+            libboost-regex-dev libboost-filesystem-dev libboost-test-dev libtbb-dev libnuma-dev
+      - name: Initialize zstd submodule
+        run: git submodule update --init ThirdParty/zstd
+      - name: Configure and build SPTAGTest with AddressSanitizer
+        run: |
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DUSE_ASAN=ON \
+            -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DTIKV=OFF -DGPU=OFF -DRABITQ=OFF \
+            -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$PWD/asan-bin" \
+            -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$PWD/asan-bin" \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/asan-bin"
+          cmake --build build-asan --target SPTAGTest --parallel 2
+      - name: Run core and dynamic-layer tests under AddressSanitizer
+        run: >-
+          ./asan-bin/SPTAGTest
+          '--run_test=CommonHelperTest:IniReaderTest:ConcurrentHashMapTest:FileIOLayerTest/ShrinkPreScreensIneligibleDeletionsAndTargetRejections:FileIOLayerTest/OrdinaryMergeHonorsConfiguredThreshold:FileIOLayerTest/AutomaticOrdinaryMergeSmallWorkload'
+          --log_level=test_suite --color_output=no
+
+  linux-feature-matrix:
+    runs-on: ubuntu-24.04
+    env:
+      OMP_NUM_THREADS: '2'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: tikv-mock
+            cmake_flags: '-DTIKV=ON -DRABITQ=OFF'
+            test_filter: 'TiKVIOTest:DynamicLayerTest'
+          - name: rabitq
+            cmake_flags: '-DTIKV=OFF -DRABITQ=ON'
+            test_filter: 'RaBitQQuantizerTest'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies (${{ matrix.name }})
+        run: |
+          sudo apt-get update
+          EXTRA_PKGS=""
+          if [ "${{ matrix.name }}" = "tikv-mock" ]; then
+            EXTRA_PKGS="pkg-config libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc libabsl-dev"
+          fi
+          sudo apt-get install -y build-essential cmake ninja-build \
+            libboost-system-dev libboost-thread-dev libboost-serialization-dev \
+            libboost-regex-dev libboost-filesystem-dev libboost-test-dev libtbb-dev libnuma-dev $EXTRA_PKGS
+      - name: Initialize submodules and generated sources (${{ matrix.name }})
+        run: |
+          if [ "${{ matrix.name }}" = "rabitq" ]; then
+            git submodule update --init ThirdParty/zstd ThirdParty/RaBitQOfficial
+          else
+            git submodule update --init ThirdParty/zstd
+            (cd ThirdParty/kvproto && ./generate_cpp.sh)
+          fi
+      - name: Configure and build SPTAGTest (${{ matrix.name }})
+        run: |
+          cmake -S . -B build-feature -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DGPU=OFF -DLARGEVID=OFF \
+            -DLIBRARYONLY=OFF ${{ matrix.cmake_flags }}
+          cmake --build build-feature --target SPTAGTest --parallel 2
+      - name: Run feature unit and mock integration tests (${{ matrix.name }})
+        working-directory: Release
+        run: ./SPTAGTest '--run_test=${{ matrix.test_filter }}' --log_level=test_suite --color_output=no
+
+  sift10m-perf-evidence-gate:
+    if: >-
+      github.event_name == 'pull_request' ||
+      github.event_name == 'merge_group' ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository with history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify SIFT10M FILEIO Layer-1 & Layer-2 performance evidence
+        run: |
+          BASE_SHA=""
+          HEAD_SHA="HEAD"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+            HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          else
+            BASE_SHA="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"
+          fi
+          python3 Tools/ci/sift_eval_gate.py verify-pr-evidence \
+            --repo-root "$PWD" \
+            --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" \
+            --output-dir "$PWD/perf-evidence-out" \
+            --perf-mode warn
+
+      - name: Upload verified SIFT10M performance summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sift10m-perf-evidence-report
+          path: |
+            perf-evidence-out/ab-summary.md
+            perf-evidence-out/ab-summary.json
+          if-no-files-found: warn
+
+  ai-merge-gate:
+    needs: [documentation, linux-baseline, linux-asan, linux-feature-matrix, sift10m-perf-evidence-gate]
+    if: >-
+      always() &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      copilot-requests: write
+    env:
+      NEEDS_JSON: ${{ toJSON(needs) }}
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          path: pr-src
+          fetch-depth: 0
+
+      - name: Checkout target base branch for trusted policy baseline
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base-policy
+
+      - name: Set up Node.js and GitHub Copilot CLI
+        if: ${{ vars.AI_MERGE_API_URL == '' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install GitHub Copilot CLI
+        if: ${{ vars.AI_MERGE_API_URL == '' }}
+        run: npm install -g @github/copilot
+
+      - name: Download benchmark artifacts
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: sift10m-perf-evidence-report
+          path: downloaded-reports/sift10m-perf
+
+      - name: Prepare CI job status map and changed file list
+        run: |
+          python3 - <<'PY'
+          import json, os
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          results = {name: info.get("result", "unknown") for name, info in needs.items()}
+          with open("job-results.json", "w", encoding="utf-8") as fh:
+              json.dump(results, fh, indent=2)
+          PY
+          git -C pr-src diff --name-only \
+            "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}" \
+            > changed-files.txt || true
+
+      - name: Run instruction-driven AI audit and unattended auto-merge
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+          AUTOMERGE_TOKEN: ${{ secrets.AUTOMERGE_TOKEN }}
+          AI_MERGE_API_URL: ${{ vars.AI_MERGE_API_URL }}
+          AI_MERGE_API_KEY: ${{ secrets.AI_MERGE_API_KEY }}
+          AI_MERGE_MODEL: ${{ vars.AI_MERGE_MODEL }}
+        run: |
+          INSTRUCTIONS="pr-src/.github/ci-merge-instructions.md"
+          if [ -f "base-policy/.github/ci-merge-instructions.md" ]; then
+            INSTRUCTIONS="base-policy/.github/ci-merge-instructions.md"
+          fi
+          POLICY="pr-src/Tools/ci/gate-policy.json"
+          if [ -f "base-policy/Tools/ci/gate-policy.json" ]; then
+            POLICY="base-policy/Tools/ci/gate-policy.json"
+          fi
+          python3 pr-src/Tools/ci/ai_merge_gate.py \
+            --instructions "$INSTRUCTIONS" \
+            --policy "$POLICY" \
+            --job-results-json job-results.json \
+            --reports-dir downloaded-reports \
+            --changed-files changed-files.txt \
+            --output-dir ai-audit-out \
+            --post-pr-comment \
+            --execute-merge
+
+      - name: Upload AI merge audit verdict
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-merge-verdict
+          path: |
+            ai-audit-out/ai-verdict.md
+            ai-audit-out/ai-verdict.json
           if-no-files-found: warn
