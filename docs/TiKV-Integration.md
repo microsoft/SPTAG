@@ -49,7 +49,7 @@ On `users/zhangt/main-rust`, the TiKV RawKV backend (`ExtraTiKVController.rs` + 
 
 ```bash
 cargo build --release
-cargo test --release --test TiKVTest
+cargo test --release --test TiKVIOTest
 cargo test --release --test SPFreshTest
 ```
 

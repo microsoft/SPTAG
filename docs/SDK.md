@@ -119,7 +119,7 @@ Advanced public entry points include:
 | --- | --- | --- |
 | Attach a quantizer | Python `LoadQuantizer`; C++ `LoadQuantizer` / `SetQuantizer` | Check load status; model, encoded vectors, value type, and dimension must match |
 | Select ADC query scoring | `SetQuantizerADC(true)` in C++; `SetQuantizerADC(True)` in Python | Persist the SPANN mode with the index; see [quantizer compatibility](development/RaBitQ.md) |
-| Request iterative results | `GetIterator(query)` and `ResultIterator::Next(batch)` | Retain valid query/index lifetimes and close the iterator; the [iterator interface](../AnnService/inc/Core/ResultIterator.h) exposes error and relaxed-monotonicity state |
+| Request iterative results | `GetIterator(query)` and `ResultIterator::Next(batch)` | Retain valid query/index lifetimes and close the iterator; the [iterator implementation](../AnnService/Core/ResultIterator.rs) exposes error and relaxed-monotonicity state |
 | Maintain changing data | Build/update/delete APIs and SPFresh workflows | Requires backend-specific consistency and persistence tests; known visibility failures remain blocking for affected stable-use claims |
 
 Top-K, iterator exhaustion, relaxed-monotonicity signals, and concurrent-update

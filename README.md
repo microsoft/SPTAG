@@ -45,7 +45,7 @@ compatibility with C++ SPTAG (`users/qiazh/pre-merge-tikv-bugfix`).
 | `AnnService/IndexBuilder/`, `IndexSearcher/`, `BalancedDataPartition/` | `indexbuilder`, `indexsearcher`, and `balanceddatapartition` CLI tools |
 | `AnnService/Socket/`, `Server/`, `Client/`, `Aggregator/` | Distributed ANN serving (`server`, `client`, `aggregator`) |
 | `ThirdParty/kvproto/proto/` | PingCAP `kvproto` definitions compiled automatically via `AnnService/build.rs` |
-| `Test/src/` | 14 test suites (`AlgoTest`, `SIMDTest`, `RaBitQQuantizerTest`, `KVTest`, `TiKVTest`, `SSDServingTest`, `SPFreshTest`, etc.) |
+| `Test/src/` & `Test/inc/` | 22 C++-aligned test suites (`AlgoTest`, `Base64HelperTest`, `CommonHelperTest`, `ConcurrentHashMapTest`, `ConcurrentTest`, `DedupCandidateTest`, `DistanceTest`, `FilterTest`, `IniReaderTest`, `IterativeScanTest`, `KVTest`, `MultiIndexExperiment`, `MultiIndexScanTest`, `PerfTest`, `RaBitQQuantizerTest`, `ReconstructIndexSimilarityTest`, `SIMDTest`, `SPFreshTest`, `SSDServingTest`, `StringConvertTest`, `TestDataGeneratorTest`, `TiKVIOTest`) |
 
 > Note on `ThirdParty/`: C/C++ submodules (`zstd`, `spdk`, `isal-l_crypto`, `RocksDB`, `RaBitQOfficial`, `folly`) are replaced by pure Rust implementations and Cargo crates, avoiding multi-GB submodule checkouts and Windows `xNVMe` path issues while keeping `ThirdParty/kvproto/proto/` in-tree.
 

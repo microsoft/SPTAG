@@ -4,8 +4,8 @@
 
 These defaults describe the current BKT/KDT SDK, not SPANN sections or a
 benchmark harness. The source of truth is the
-[BKT definitions](../AnnService/inc/Core/BKT/ParameterDefinitionList.h) and
-[KDT definitions](../AnnService/inc/Core/KDT/ParameterDefinitionList.h).
+[BKT implementation](../AnnService/Core/BKT/Index.rs) and
+[KDT implementation](../AnnService/Core/KDT/Index.rs).
 Use canonical parameter spelling even where an implementation accepts case-insensitive names.
 
 ## Set parameters

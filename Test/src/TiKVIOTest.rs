@@ -1725,3 +1725,125 @@ fn test_pd_leader_failover_reconnect_and_multi_delete_and_delete_all() {
     assert!(vm.get_contained_ids().unwrap().is_empty());
 }
 
+#[test]
+fn test_fileio_build_initializes_local_versions_with_tikv_enabled() {
+    use sptag::Core::Common::LocalVersionMap;
+    use sptag::Core::SPANN::{load_any_index, SpannIndex};
+    use sptag::Core::{IVersionMap, QueryResult, VectorIndex};
+
+    for layers in [1i32, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let index = SpannIndex::<u8>::new();
+        index
+            .set_parameter("IndexDirectory", &dir.path().to_string_lossy(), Some("Base"))
+            .unwrap();
+        index
+            .set_parameter("DistCalcMethod", "L2", Some("Base"))
+            .unwrap();
+        index
+            .set_parameter("IndexAlgoType", "BKT", Some("Base"))
+            .unwrap();
+        index
+            .set_parameter("isExecute", "true", Some("SelectHead"))
+            .unwrap();
+        index
+            .set_parameter("SelectHeadType", "Random", Some("SelectHead"))
+            .unwrap();
+        index
+            .set_parameter("Ratio", "0.5", Some("SelectHead"))
+            .unwrap();
+        index
+            .set_parameter("NumberOfThreads", "1", Some("SelectHead"))
+            .unwrap();
+        index
+            .set_parameter("isExecute", "true", Some("BuildHead"))
+            .unwrap();
+        index
+            .set_parameter("NumberOfThreads", "1", Some("BuildHead"))
+            .unwrap();
+        index
+            .set_parameter("NeighborhoodSize", "8", Some("BuildHead"))
+            .unwrap();
+        index
+            .set_parameter("RefineIterations", "1", Some("BuildHead"))
+            .unwrap();
+        index
+            .set_parameter("isExecute", "true", Some("BuildSSDIndex"))
+            .unwrap();
+        index
+            .set_parameter("BuildSsdIndex", "true", Some("BuildSSDIndex"))
+            .unwrap();
+        index
+            .set_parameter("Storage", "FILEIO", Some("BuildSSDIndex"))
+            .unwrap();
+        index
+            .set_parameter("Layers", &layers.to_string(), Some("BuildSSDIndex"))
+            .unwrap();
+        index
+            .set_parameter("NumberOfThreads", "1", Some("BuildSSDIndex"))
+            .unwrap();
+        index
+            .set_parameter("SearchThreadNum", "1", Some("BuildSSDIndex"))
+            .unwrap();
+        index
+            .set_parameter("AppendThreadNum", "1", Some("BuildSSDIndex"))
+            .unwrap();
+        index
+            .set_parameter("StartFileSizeGB", "1", Some("BuildSSDIndex"))
+            .unwrap();
+        index
+            .set_parameter("Update", "true", Some("BuildSSDIndex"))
+            .unwrap();
+        index
+            .set_parameter("AsyncMergeInSearch", "false", Some("BuildSSDIndex"))
+            .unwrap();
+        index
+            .set_parameter("ExcludeHead", "false", Some("BuildSSDIndex"))
+            .unwrap();
+        index
+            .set_parameter("ReplicaCount", "2", Some("BuildSSDIndex"))
+            .unwrap();
+
+        let mut vectors = vec![0u8; 128];
+        for i in 0..64usize {
+            vectors[2 * i] = i as u8;
+            vectors[2 * i + 1] = (2 * i) as u8;
+        }
+        index.build_index(&vectors, 64, 2, false).unwrap();
+        assert_eq!(index.get_num_samples(), 64);
+
+        for i in 0..64usize {
+            let mut qr = QueryResult::new(&vectors[2 * i..2 * i + 2], 1, false);
+            index.search_index(&mut qr, false).unwrap();
+            assert_eq!(qr.results[0].vid, i as SizeType);
+            assert_eq!(qr.results[0].dist, 0.0);
+        }
+
+        index.save_index_to_folder(dir.path()).unwrap();
+        for layer in 0..(layers as usize) {
+            let vm = LocalVersionMap::new();
+            let vm_path = dir.path().join(format!("DeletedIDs.bin_{layer}"));
+            vm.load_from_file(&vm_path, 32, 1024).unwrap();
+            let mut actual = vm.get_contained_ids().unwrap();
+            actual.sort_unstable();
+            assert!(!actual.is_empty());
+            for &vid in &actual {
+                assert_eq!(vm.get_version(vid), VERSION_UNINIT);
+            }
+            if layer > 0 {
+                assert!(actual.len() < 64);
+            }
+        }
+        drop(index);
+
+        let reloaded = load_any_index(dir.path()).unwrap();
+        assert_eq!(reloaded.get_num_samples(), 64);
+        for i in 0..64usize {
+            let mut qr = QueryResult::new(&vectors[2 * i..2 * i + 2], 1, false);
+            reloaded.search_index(&mut qr, false).unwrap();
+            assert_eq!(qr.results[0].vid, i as SizeType);
+            assert_eq!(qr.results[0].dist, 0.0);
+        }
+    }
+}
+

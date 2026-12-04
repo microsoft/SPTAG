@@ -239,7 +239,7 @@ and need not equal their sparse membership sizes.
 
 The insertion path must register a new VID beyond the VersionMap count even
 when a missing layer-0 version key is implicitly alive. The
-[`InsertedVIDsGrowCountAcrossReloads` regression](../Test/src/TiKVIOTest.cpp)
+[`TiKVIOTest` suite](../Test/src/TiKVIOTest.rs)
 exercises actual posting insertion, count growth, checkpoint/reload, enumeration,
 deleted-VID restoration, and preservation of an existing non-default version.
 The bound check applies only to TiKV VersionMaps: a local sparse map counts

@@ -1,14 +1,63 @@
 use approx::assert_relative_eq;
 use byteorder::{LittleEndian, ReadBytesExt};
 use sptag::Core::{
-    base64_encode, calculate_recall, create_vector_reader, generate_truth, get_metadata_offsets,
-    write_xvec_file, BasicResult, BasicVectorSet, Dataset, DefaultVectorReader, DistCalcMethod,
-    ErrorCode, FileMetadataSet, MemMetadataSet, MemoryVectorReader, MetadataSet, QueryResult,
-    ReaderOptions, SizeType, TruthFileType, TruthSet, TxtVectorReader, VectorFileType,
+    base64_encode, crc32_checksum, crc32_checksum_with_seed, create_vector_reader,
+    get_metadata_offsets, str_utils, verify_crc32, write_xvec_file, BasicVectorSet, Checksum,
+    Crc32Checksum, Dataset, DefaultVectorReader, ErrorCode, FileMetadataSet, MemMetadataSet,
+    MemoryVectorReader, MetadataSet, ReaderOptions, SizeType, TxtVectorReader, VectorFileType,
     VectorSetReader, VectorValueType, XvecVectorReader,
 };
 use std::io::Cursor;
 use std::sync::Arc;
+
+#[test]
+fn test_common_helper_string_utilities_and_checksum() {
+    for (input, expected) in [
+        ("abc", "abc"),
+        ("ABC", "abc"),
+        ("Upper-Case", "upper-case"),
+        ("123!-=aBc", "123!-=abc"),
+    ] {
+        let mut s = input.to_string();
+        str_utils::to_lower_in_place(&mut s);
+        assert_eq!(s, expected);
+        assert_eq!(str_utils::to_lower(input), expected);
+    }
+
+    assert_eq!(
+        str_utils::split_string("seg1 seg2 seg3  seg4", " "),
+        vec!["seg1", "seg2", "seg3", "seg4"]
+    );
+    assert_eq!(
+        str_utils::find_trimmed_segment("\t Space   End    \r\n\t", |c| c.is_ascii_whitespace()),
+        "Space   End"
+    );
+    assert!(str_utils::starts_with("Abcd", "Abc"));
+    assert!(!str_utils::starts_with("Abcd", "a"));
+    assert!(str_utils::str_equal_ignore_case("Abcd-123", "abcd-123"));
+    assert!(!str_utils::str_equal_ignore_case("000", "OOO"));
+    assert_eq!(
+        str_utils::replace_all("foo_bar_foo", "foo", "baz"),
+        "baz_bar_baz"
+    );
+
+    let data1 = b"SPTAG posting header ";
+    let data2 = b"and appended vector payload";
+    let mut combined = data1.to_vec();
+    combined.extend_from_slice(data2);
+    let mut cs = Checksum::new();
+    cs.initialize(false, 0, 0x5a);
+    let c1 = cs.calc_checksum(data1);
+    assert_eq!(cs.append_checksum(c1, data2), cs.calc_checksum(&combined));
+
+    let crc1 = crc32_checksum(data1);
+    let crc_full = crc32_checksum(&combined);
+    assert_eq!(crc32_checksum_with_seed(crc1, data2), crc_full);
+    assert!(verify_crc32(&combined, crc_full));
+    let crc_helper = Crc32Checksum::new();
+    let expected = crc_helper.calc_checksum(&combined);
+    assert!(crc_helper.validate_checksum(&combined, expected));
+}
 
 #[test]
 fn test_dataset_binary_roundtrip_and_blocks() {
@@ -287,82 +336,4 @@ fn test_default_xvec_txt_and_memory_readers() {
     assert!(mem_reader.is_normalized());
     assert_eq!(mem_reader.get_vector_set(1, 2).unwrap().count(), 1);
     let _ = DefaultVectorReader::new(mem_opts);
-}
-
-#[test]
-fn test_truth_set_formats_brute_force_and_recall() {
-    let docs = BasicVectorSet::from_slice::<f32>(
-        &[
-            0.0, 0.0, // 0
-            1.0, 0.0, // 1
-            1.0, 0.0, // 2 (exact distance tie with 1!)
-            5.0, 5.0, // 3
-            10.0, 10.0, // 4
-        ],
-        2,
-    )
-    .unwrap();
-
-    let queries = BasicVectorSet::from_slice::<f32>(
-        &[
-            0.0, 0.0, // closest: 0 (d=0), then 1 (d=1), 2 (d=1)
-            9.5, 9.5, // closest: 4 (d=0.5), then 3 (d=40.5), then 1 (d=162.5)
-        ],
-        2,
-    )
-    .unwrap();
-
-    let truth = generate_truth::<f32>(&queries, &docs, DistCalcMethod::L2, 2, None, 2).unwrap();
-    assert_eq!(truth.query_count(), 2);
-    assert_eq!(truth.neighbors[0], vec![0, 1]); // deterministic tie-break: vid 1 before vid 2
-    assert_eq!(truth.neighbors[1], vec![4, 3]);
-
-    // Roundtrip DEFAULT, XVEC, TXT, and .dist.bin
-    let dir = tempfile::tempdir().unwrap();
-    for (ft, ext) in [
-        (TruthFileType::DEFAULT, "truth.default"),
-        (TruthFileType::XVEC, "truth.ivecs"),
-        (TruthFileType::TXT, "truth.txt"),
-    ] {
-        let p = dir.path().join(ext);
-        truth.save_to_file(&p, ft).unwrap();
-        let loaded = TruthSet::load_from_file(&p, ft, 2, 2).unwrap();
-        assert_eq!(loaded.neighbors, truth.neighbors);
-        if ft == TruthFileType::DEFAULT {
-            assert_eq!(loaded.distances.len(), 2);
-            assert_relative_eq!(loaded.distances[0][0], 0.0);
-            assert_relative_eq!(loaded.distances[0][1], 1.0);
-        }
-    }
-
-    let dist_bin = dir.path().join("truth.dist.bin");
-    truth.save_dist_bin(&dist_bin).unwrap();
-    assert_eq!(std::fs::metadata(&dist_bin).unwrap().len(), 8 + 2 * 2 * 8);
-
-    // Recall@2: test distance-tie matching (returning vid 2 instead of vid 1 on query 0)
-    let mut qr0 = QueryResult::new(&[0u8; 8], 2, false);
-    qr0.results = vec![BasicResult::new(0, 0.0), BasicResult::new(2, 1.0)];
-
-    let mut qr1 = QueryResult::new(&[0u8; 8], 2, false);
-    qr1.results = vec![BasicResult::new(4, 0.5), BasicResult::new(-1, 1e9)];
-
-    let truth_sets = truth.to_sets(2);
-    // Without vector sets (pure ID match): query 0 gets 1/2 = 0.5, query 1 gets 1/2 = 0.5 -> mean 0.5
-    let recall_id_only =
-        calculate_recall(&[qr0.clone(), qr1.clone()], &truth_sets, 2, None, None, DistCalcMethod::L2);
-    assert_relative_eq!(recall_id_only, 0.5, epsilon = 1e-6);
-
-    // With vector sets (distance-tie aware): query 0 gets 2/2 = 1.0 (vid 2 ties vid 1!), query 1 gets 0.5 -> mean 0.75
-    let stats = TruthSet::calculate_recall_stats(
-        &[qr0, qr1],
-        &truth_sets,
-        2,
-        Some(&queries),
-        Some(&docs),
-        DistCalcMethod::L2,
-    );
-    assert_relative_eq!(stats.mean_recall, 0.75, epsilon = 1e-6);
-    assert_relative_eq!(stats.min_recall, 0.5, epsilon = 1e-6);
-    assert_relative_eq!(stats.max_recall, 1.0, epsilon = 1e-6);
-    assert_relative_eq!(stats.mrr, 1.0, epsilon = 1e-6);
 }

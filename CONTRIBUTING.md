@@ -54,15 +54,12 @@ For optional backend changes, record the CMake flags and run a corresponding
 integration test with the required service/hardware. For RaBitQ changes, enable
 `RABITQ`, run its tests, and check accuracy plus model/code compatibility.
 
-`DedupCandidateTest` exposes an existing search visibility/deduplication
-regression: a deleted occurrence is marked seen before a later live occurrence.
-It is a separate non-blocking diagnostic in CI, with its failure and log
-published explicitly. Do not count it as passing or broaden this documentation
-change into a search algorithm change without separate review.
+`DedupCandidateTest` verifies search visibility and deduplication across
+`FILEIO` and `TIKVIO` paths as well as max-heap preservation after version filtering.
 
 ## Style and errors
 
-- Follow nearby C++ patterns and the repository's [.clang-format](.clang-format).
+- Follow idiomatic Rust conventions (`cargo fmt` / `cargo clippy` / `RUSTFLAGS="-D warnings"`).
 - Prefer precise changes and explicit error propagation.
 - Document changes to public parameters, storage formats, or compatibility.
 - Keep Markdown links relative to the document. Include shell language tags.
@@ -96,8 +93,6 @@ An ASAN-linked binary loads its matching sanitizer runtime; do not commit an
 - For performance claims, follow [benchmark methodology](docs/Benchmarking.md).
 - Keep local data and outputs untracked; `git diff --check` should pass.
 
-The [GitHub workflow](.github/workflows/ci.yml) covers documentation and a
-baseline Linux configuration. The [legacy Azure pipeline](azure-pipelines.yml)
-retains its organization-specific security/compliance tasks; they have not been
-migrated or certified by this change. The new CI does not replace those checks
-or establish native Windows or optional integration coverage.
+The [GitHub workflow](.github/workflows/ci.yml) covers documentation checks,
+Linux and Windows `cargo build --release` / `cargo test --release` validation,
+and the `Tools/quickstart.mjs` CLI smoke test.

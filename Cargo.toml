@@ -55,56 +55,88 @@ name = "AlgoTest"
 path = "Test/src/AlgoTest.rs"
 
 [[test]]
-name = "IniReaderTest"
-path = "Test/src/IniReaderTest.rs"
+name = "Base64HelperTest"
+path = "Test/src/Base64HelperTest.rs"
 
 [[test]]
 name = "CommonHelperTest"
 path = "Test/src/CommonHelperTest.rs"
 
 [[test]]
-name = "WorkSpacePoolTest"
-path = "Test/src/WorkSpacePoolTest.rs"
+name = "ConcurrentHashMapTest"
+path = "Test/src/ConcurrentHashMapTest.rs"
 
 [[test]]
-name = "SIMDTest"
-path = "Test/src/SIMDTest.rs"
+name = "ConcurrentTest"
+path = "Test/src/ConcurrentTest.rs"
 
 [[test]]
-name = "RaBitQQuantizerTest"
-path = "Test/src/RaBitQQuantizerTest.rs"
+name = "DedupCandidateTest"
+path = "Test/src/DedupCandidateTest.rs"
+
+[[test]]
+name = "DistanceTest"
+path = "Test/src/DistanceTest.rs"
+
+[[test]]
+name = "FilterTest"
+path = "Test/src/FilterTest.rs"
+
+[[test]]
+name = "IniReaderTest"
+path = "Test/src/IniReaderTest.rs"
+
+[[test]]
+name = "IterativeScanTest"
+path = "Test/src/IterativeScanTest.rs"
 
 [[test]]
 name = "KVTest"
 path = "Test/src/KVTest.rs"
 
 [[test]]
-name = "TiKVTest"
-path = "Test/src/TiKVTest.rs"
+name = "MultiIndexExperiment"
+path = "Test/src/MultiIndexExperiment.rs"
 
 [[test]]
-name = "SSDServingTest"
-path = "Test/src/SSDServingTest.rs"
+name = "MultiIndexScanTest"
+path = "Test/src/MultiIndexScanTest.rs"
+
+[[test]]
+name = "PerfTest"
+path = "Test/src/PerfTest.rs"
+
+[[test]]
+name = "RaBitQQuantizerTest"
+path = "Test/src/RaBitQQuantizerTest.rs"
+
+[[test]]
+name = "ReconstructIndexSimilarityTest"
+path = "Test/src/ReconstructIndexSimilarityTest.rs"
+
+[[test]]
+name = "SIMDTest"
+path = "Test/src/SIMDTest.rs"
 
 [[test]]
 name = "SPFreshTest"
 path = "Test/src/SPFreshTest.rs"
 
 [[test]]
-name = "CLIToolsTest"
-path = "Test/src/CLIToolsTest.rs"
+name = "SSDServingTest"
+path = "Test/src/SSDServingTest.rs"
 
 [[test]]
-name = "DistributedServingTest"
-path = "Test/src/DistributedServingTest.rs"
+name = "StringConvertTest"
+path = "Test/src/StringConvertTest.rs"
 
 [[test]]
-name = "SpannDistributedE2ETest"
-path = "Test/src/SpannDistributedE2ETest.rs"
+name = "TestDataGeneratorTest"
+path = "Test/src/TestDataGeneratorTest.rs"
 
 [[test]]
-name = "EndToEndParityTest"
-path = "Test/src/EndToEndParityTest.rs"
+name = "TiKVIOTest"
+path = "Test/src/TiKVIOTest.rs"
 
 [dependencies]
 parking_lot = "0.12"

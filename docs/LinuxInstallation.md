@@ -111,14 +111,12 @@ The root [Dockerfile](../Dockerfile) builds the same CPU baseline on Ubuntu
 
 ```bash
 docker build -t sptag:local .
-docker run --rm sptag:local ./Release/SPTAGTest \
-  --run_test=CommonHelperTest:IniReaderTest:ConcurrentHashMapTest
+docker run --rm sptag:local indexbuilder --help
 ```
 
-The image builds CLI/test targets, not Python wrapper modules. It does not
-deploy TiKV, initialize SPDK devices, or contain benchmark datasets.
-The legacy [CUDA Dockerfile](../Dockerfile.cuda) is a separate,
-unvalidated research recipe, not the baseline image.
+The image builds all release CLI and service binaries under `/app/target/release`
+(and links `/app/Release`). It does not deploy TiKV, initialize SPDK devices,
+or contain benchmark datasets.
 
 ## Troubleshooting
 
