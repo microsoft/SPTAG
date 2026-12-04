@@ -23,11 +23,9 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 fn find_repo_root() -> PathBuf {
-    if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
-        let p = PathBuf::from(manifest_dir);
-        if p.join("Cargo.toml").is_file() {
-            return p;
-        }
+    let compile_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if compile_root.join("Cargo.toml").is_file() {
+        return compile_root;
     }
     if let Ok(exe) = std::env::current_exe() {
         for ancestor in exe.ancestors() {
