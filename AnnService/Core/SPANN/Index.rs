@@ -794,19 +794,31 @@ impl<T: VectorElement> SpannIndex<T> {
             let _ = top_idx.set_parameter("MaxCheck", &opts.max_check.to_string(), None);
             let _ = top_idx.set_parameter("HashTableExponent", &opts.hash_exp.to_string(), None);
 
-            // Populate initial `top_local_to_global_id` before calling `searcher.build_index`
+            // Populate initial `top_local_to_global_id` (mapped to GLOBAL IDs when `layer > 0`!)
+            // BEFORE calling `searcher.build_index` so any head splits or searches during zero-replica
+            // refill operate on original global VIDs rather than previous-layer local indices!
+            let init_global_head_ids: Vec<SizeType> = if !local_to_global.is_empty() {
+                head_local_ids
+                    .iter()
+                    .map(|&hid| local_to_global[hid as usize])
+                    .collect()
+            } else {
+                head_local_ids.clone()
+            };
             {
                 let _wg = self.state.top_local_to_global_write_lock.lock();
                 self.state.top_local_to_global_id.initialize(
-                    head_local_ids.len() as SizeType,
+                    init_global_head_ids.len() as SizeType,
                     1,
                     opts.dataset_rows_in_block,
                     opts.dataset_capacity,
-                    Some(&head_local_ids),
+                    Some(&init_global_head_ids),
                 );
                 self.state.top_global_to_local_id.clear();
-                for (i, &hid) in head_local_ids.iter().enumerate() {
-                    self.state.top_global_to_local_id.insert(hid, i as SizeType);
+                for (i, &gid) in init_global_head_ids.iter().enumerate() {
+                    if gid >= 0 {
+                        self.state.top_global_to_local_id.insert(gid, i as SizeType);
+                    }
                 }
             }
 
@@ -859,12 +871,9 @@ impl<T: VectorElement> SpannIndex<T> {
             }
 
             // Refresh `mapped_global_head_ids` & `top_local_to_global_id` after `build_index` mapped them
-            if !local_to_global.is_empty() {
-                mapped_global_head_ids = head_local_ids
-                    .iter()
-                    .map(|&hid| local_to_global[hid as usize])
-                    .collect();
-            } else if !is_mem_dir {
+            // (including any new or deleted head slots created during zero-replica refill!)
+            let live_slots = crate::Core::SPANN::iextra_searcher::SpannParentOps::snapshot_top_local_to_global_slots(self.state.as_ref());
+            if !is_mem_dir {
                 let hid_file = Path::new(&opts.index_directory).join(&opts.head_id_file);
                 if hid_file.exists() {
                     let ds = Dataset::<SizeType>::new();
@@ -887,6 +896,20 @@ impl<T: VectorElement> SpannIndex<T> {
                         }
                     }
                 }
+            } else if !live_slots.is_empty() {
+                if !local_to_global.is_empty() && live_slots.len() == head_local_ids.len() {
+                    mapped_global_head_ids = head_local_ids
+                        .iter()
+                        .map(|&hid| local_to_global[hid as usize])
+                        .collect();
+                } else {
+                    mapped_global_head_ids = live_slots;
+                }
+            } else if !local_to_global.is_empty() {
+                mapped_global_head_ids = head_local_ids
+                    .iter()
+                    .map(|&hid| local_to_global[hid as usize])
+                    .collect();
             }
 
             {
@@ -900,9 +923,42 @@ impl<T: VectorElement> SpannIndex<T> {
                 );
                 self.state.top_global_to_local_id.clear();
                 for (i, &gid) in mapped_global_head_ids.iter().enumerate() {
-                    self.state.top_global_to_local_id.insert(gid, i as SizeType);
+                    if gid >= 0 {
+                        self.state.top_global_to_local_id.insert(gid, i as SizeType);
+                    }
                 }
             }
+
+            // Re-fetch `top_idx` in case `searcher.build_index` refined and reloaded `HeadIndex`!
+            let top_idx = self
+                .state
+                .top_index
+                .read()
+                .clone()
+                .unwrap_or(top_idx);
+
+            // Refresh `head_vs` & `mapped_global_head_ids` for any upper layer (`layers > 1`):
+            // compact ONLY live (`gid >= 0` && `top_idx.contain_sample(loc_i)`) head entries so Layer `L + 1`
+            // never receives `-1` deleted global IDs in its `local_to_global` table!
+            let final_head_vs = if top_idx.get_num_samples() as usize == mapped_global_head_ids.len()
+                && (mapped_global_head_ids.len() != head_vs.count().max(0) as usize
+                    || mapped_global_head_ids.iter().any(|&g| g < 0))
+            {
+                let mut synced_vs = BasicVectorSet::new(head_vs.value_type(), head_vs.dimension());
+                let mut live_global_ids = Vec::with_capacity(mapped_global_head_ids.len());
+                for (loc_i, &gid) in mapped_global_head_ids.iter().enumerate() {
+                    if gid >= 0 && top_idx.contain_sample(loc_i as SizeType) {
+                        if let Some(row_bytes) = top_idx.get_sample_bytes(loc_i as SizeType) {
+                            synced_vs.append_vector(&row_bytes)?;
+                            live_global_ids.push(gid);
+                        }
+                    }
+                }
+                mapped_global_head_ids = live_global_ids;
+                synced_vs
+            } else {
+                head_vs
+            };
 
             if !searcher.load_index(&mut opts) {
                 if opts.build_ssd_index {
@@ -917,6 +973,7 @@ impl<T: VectorElement> SpannIndex<T> {
                     .update(|ds| ds.push(dyn_opt));
             }
             self.state.options.store(opts);
+            return Ok((final_head_vs, mapped_global_head_ids));
         }
 
         Ok((head_vs, mapped_global_head_ids))
@@ -1415,12 +1472,42 @@ impl<T: VectorElement> SpannIndex<T> {
             let pb_dir = Path::new(&pb_path);
             fs::create_dir_all(pb_dir).map_err(|_| ErrorCode::FailedCreateFile)?;
             let opts = self.state.options.read().clone();
-            if let Some(top) = self.state.top_index.read().clone() {
-                top.save_index_to_folder(&pb_dir.join(&opts.head_index_folder))?;
+            let mut head_old_to_new: Vec<SizeType> = Vec::new();
+            if let Some(ref top) = *self.state.top_index.read() {
+                top.save_index_to_folder_with_mapping(
+                    &pb_dir.join(&opts.head_index_folder),
+                    Some(&mut head_old_to_new),
+                )?;
+                if !head_old_to_new.is_empty() {
+                    let cur_slots = crate::Core::SPANN::iextra_searcher::SpannParentOps::snapshot_top_local_to_global_slots(self.state.as_ref());
+                    let new_len =
+                        (top.get_num_samples() - top.get_num_deleted()).max(0) as usize;
+                    let mut remapped = vec![-1 as SizeType; new_len];
+                    for (old_i, &gid) in cur_slots.iter().enumerate() {
+                        if let Some(&new_i) = head_old_to_new.get(old_i) {
+                            if new_i >= 0 && (new_i as usize) < remapped.len() {
+                                remapped[new_i as usize] = gid;
+                            }
+                        }
+                    }
+                    let remapped_ds = Dataset::<SizeType>::with_shape(
+                        remapped.len() as SizeType,
+                        1,
+                        opts.dataset_rows_in_block,
+                        opts.dataset_capacity,
+                        Some(&remapped),
+                    );
+                    remapped_ds.save_to_file(&pb_dir.join(&opts.head_id_file))?;
+                } else {
+                    self.state
+                        .top_local_to_global_id
+                        .save_to_file(&pb_dir.join(&opts.head_id_file))?;
+                }
+            } else {
+                self.state
+                    .top_local_to_global_id
+                    .save_to_file(&pb_dir.join(&opts.head_id_file))?;
             }
-            self.state
-                .top_local_to_global_id
-                .save_to_file(&pb_dir.join(&opts.head_id_file))?;
         }
 
         Ok(())
@@ -2002,11 +2089,36 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
         });
 
         let opts = self.state.options.read().clone();
-        top.save_index_to_folder(&folder.join(&opts.head_index_folder))?;
+        let mut head_old_to_new: Vec<SizeType> = Vec::new();
+        top.save_index_to_folder_with_mapping(
+            &folder.join(&opts.head_index_folder),
+            Some(&mut head_old_to_new),
+        )?;
 
-        self.state
-            .top_local_to_global_id
-            .save_to_file(&folder.join(&opts.head_id_file))?;
+        if !head_old_to_new.is_empty() {
+            let cur_slots = crate::Core::SPANN::iextra_searcher::SpannParentOps::snapshot_top_local_to_global_slots(self.state.as_ref());
+            let new_len = (top.get_num_samples() - top.get_num_deleted()).max(0) as usize;
+            let mut remapped = vec![-1 as SizeType; new_len];
+            for (old_i, &gid) in cur_slots.iter().enumerate() {
+                if let Some(&new_i) = head_old_to_new.get(old_i) {
+                    if new_i >= 0 && (new_i as usize) < remapped.len() {
+                        remapped[new_i as usize] = gid;
+                    }
+                }
+            }
+            let remapped_ds = Dataset::<SizeType>::with_shape(
+                remapped.len() as SizeType,
+                1,
+                opts.dataset_rows_in_block,
+                opts.dataset_capacity,
+                Some(&remapped),
+            );
+            remapped_ds.save_to_file(&folder.join(&opts.head_id_file))?;
+        } else {
+            self.state
+                .top_local_to_global_id
+                .save_to_file(&folder.join(&opts.head_id_file))?;
+        }
 
         if let Some(q) = self.state.quantizer.read().clone() {
             let q_name = if opts.quantizer_file_path.is_empty() {

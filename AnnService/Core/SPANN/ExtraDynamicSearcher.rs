@@ -2964,7 +2964,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
     fn build_index(
         &self,
         reader: &dyn VectorSetReader,
-        head_index: Arc<dyn VectorIndex>,
+        mut head_index: Arc<dyn VectorIndex>,
         opts: &mut Options,
         head_local_to_global: &[SizeType],
         head_global_to_local: &DashMap<SizeType, SizeType>,
@@ -3390,30 +3390,62 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                 .ensure_workers(opts.append_thread_num, opts.reassign_thread_num);
             let disable_split =
                 opts.storage == Storage::TIKVIO && !opts.global_id_path.is_empty();
-            let mut ws = ExtraWorkSpace::default();
-            self.inner.parent.init_workspace(&mut ws, false);
+            let zero_vids: Vec<SizeType> = zero_replica_set.into_iter().collect();
+            let refill_workers = (opts.append_thread_num.max(1) as usize)
+                .min(zero_vids.len())
+                .max(1);
+            let next_zero = AtomicUsize::new(0);
+            let refill_failed = AtomicBool::new(false);
             let vt = all_vectors.value_type();
             let vdim = all_vectors.dimension();
+            let all_vecs_ref = &all_vectors;
+            let zero_vids_ref = &zero_vids;
 
-            for local_id in zero_replica_set {
-                let global_id = if !local_to_global.is_empty() {
-                    local_to_global[local_id as usize]
-                } else {
-                    local_id
-                };
-                let Some(vec_slice) = all_vectors.get_vector(local_id) else {
-                    return false;
-                };
-                let Ok(single_vs) = BasicVectorSet::from_bytes(vec_slice.to_vec(), vt, vdim, 1)
-                else {
-                    return false;
-                };
-                if self
-                    .add_index(&mut ws, &single_vs, global_id, disable_split)
-                    .is_err()
-                {
-                    return false;
+            std::thread::scope(|s| {
+                for _ in 0..refill_workers {
+                    let next_ref = &next_zero;
+                    let fail_ref = &refill_failed;
+                    s.spawn(move || {
+                        let mut ws = ExtraWorkSpace::default();
+                        self.inner.parent.init_workspace(&mut ws, false);
+                        loop {
+                            if fail_ref.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= zero_vids_ref.len() {
+                                break;
+                            }
+                            let local_id = zero_vids_ref[idx];
+                            let global_id = if !local_to_global.is_empty() {
+                                local_to_global[local_id as usize]
+                            } else {
+                                local_id
+                            };
+                            let Some(vec_slice) = all_vecs_ref.get_vector(local_id) else {
+                                fail_ref.store(true, Ordering::Release);
+                                break;
+                            };
+                            let Ok(single_vs) =
+                                BasicVectorSet::from_bytes(vec_slice.to_vec(), vt, vdim, 1)
+                            else {
+                                fail_ref.store(true, Ordering::Release);
+                                break;
+                            };
+                            if self
+                                .add_index(&mut ws, &single_vs, global_id, disable_split)
+                                .is_err()
+                            {
+                                fail_ref.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                    });
                 }
+            });
+
+            if refill_failed.load(Ordering::Acquire) {
+                return false;
             }
 
             while !self.all_finished() {
@@ -3424,22 +3456,86 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                 let _ = self.refine_index();
             }
 
+            // Snapshot full uncompacted `top_local_to_global_id` slots (`len == HeadIndex::GetNumSamples()`,
+            // including `-1` for deleted slots), save `HeadIndex` (capturing `head_old_to_new` if refined),
+            // and keep `top_local_to_global_id` + `head_id_file` + `head_vector_file` 1:1 aligned with `HeadIndex`!
+            let cur_slots = self.inner.parent.snapshot_top_local_to_global_slots();
+            let mut head_old_to_new: Vec<SizeType> = Vec::new();
+
             if !opts.index_directory.is_empty() && opts.index_directory != ":memory:" {
                 let head_folder = index_dir.join(&opts.head_index_folder);
-                if head_index.save_index_to_folder(&head_folder).is_err() {
+                if head_index
+                    .save_index_to_folder_with_mapping(&head_folder, Some(&mut head_old_to_new))
+                    .is_err()
+                {
                     return false;
                 }
-                if let Ok(cur_mapping) =
-                    self.inner.parent.get_head_index_mapping(self.inner.layer + 1)
-                {
-                    let ds = Dataset::<SizeType>::with_shape(
-                        cur_mapping.len() as SizeType,
-                        1,
-                        opts.dataset_rows_in_block,
-                        opts.dataset_capacity,
-                        Some(&cur_mapping),
-                    );
-                    let _ = ds.save_to_file(&index_dir.join(&opts.head_id_file));
+                if !head_old_to_new.is_empty() {
+                    if let Ok(reloaded_head) = crate::Core::load_mem_index_from_folder(&head_folder)
+                    {
+                        if let Some(q) = self.inner.parent.quantizer() {
+                            reloaded_head.set_quantizer(Some(q));
+                        }
+                        let _ = reloaded_head.set_parameter(
+                            "NumberOfThreads",
+                            &opts.ssd_number_of_threads.to_string(),
+                            None,
+                        );
+                        let _ = reloaded_head.set_parameter(
+                            "MaxCheck",
+                            &opts.max_check.to_string(),
+                            None,
+                        );
+                        let _ = reloaded_head.set_parameter(
+                            "HashTableExponent",
+                            &opts.hash_exp.to_string(),
+                            None,
+                        );
+                        head_index = reloaded_head;
+                        self.inner.parent.set_top_index(Some(Arc::clone(&head_index)));
+                    }
+                }
+            }
+
+            let aligned_slots: Vec<SizeType> = if !head_old_to_new.is_empty() {
+                let new_len = head_index.get_num_samples().max(0) as usize;
+                let mut remapped = vec![-1 as SizeType; new_len];
+                for (old_i, &gid) in cur_slots.iter().enumerate() {
+                    if let Some(&new_i) = head_old_to_new.get(old_i) {
+                        if new_i >= 0 && (new_i as usize) < remapped.len() {
+                            remapped[new_i as usize] = gid;
+                        }
+                    }
+                }
+                self.inner.parent.replace_top_local_to_global_slots(&remapped);
+                remapped
+            } else {
+                cur_slots
+            };
+
+            if !opts.index_directory.is_empty() && opts.index_directory != ":memory:" {
+                let ds = Dataset::<SizeType>::with_shape(
+                    aligned_slots.len() as SizeType,
+                    1,
+                    opts.dataset_rows_in_block,
+                    opts.dataset_capacity,
+                    Some(&aligned_slots),
+                );
+                if ds.save_to_file(&index_dir.join(&opts.head_id_file)).is_err() {
+                    return false;
+                }
+
+                let head_vec_param = head_index.get_parameter("VectorFilePath", None);
+                let head_vec_name = if head_vec_param.is_empty() {
+                    "vectors.bin".to_string()
+                } else {
+                    head_vec_param
+                };
+                let saved_head_vecs = index_dir
+                    .join(&opts.head_index_folder)
+                    .join(&head_vec_name);
+                if saved_head_vecs.exists() {
+                    let _ = fs::copy(&saved_head_vecs, index_dir.join(&opts.head_vector_file));
                 }
             }
         }

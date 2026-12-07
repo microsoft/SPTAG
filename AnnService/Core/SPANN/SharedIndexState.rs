@@ -667,6 +667,10 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
         self.top_index.read().clone()
     }
 
+    fn set_top_index(&self, idx: Option<Arc<dyn VectorIndex>>) {
+        self.top_index.store(idx);
+    }
+
     fn get_top_sample_bytes(
         &self,
         local_or_global_vid: SizeType,
@@ -723,6 +727,38 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
             }
         }
         Ok(gids)
+    }
+
+    fn snapshot_top_local_to_global_slots(&self) -> Vec<SizeType> {
+        let _wg = self.top_local_to_global_write_lock.lock();
+        let rows = self.top_local_to_global_id.rows();
+        let mut slots = Vec::with_capacity(rows.max(0) as usize);
+        for i in 0..rows {
+            slots.push(
+                self.top_local_to_global_id
+                    .with_row(i, |r| r[0])
+                    .unwrap_or(-1),
+            );
+        }
+        slots
+    }
+
+    fn replace_top_local_to_global_slots(&self, new_slots: &[SizeType]) {
+        let _wg = self.top_local_to_global_write_lock.lock();
+        let opts = self.options.read();
+        self.top_local_to_global_id.initialize(
+            new_slots.len() as SizeType,
+            1,
+            opts.dataset_rows_in_block,
+            opts.dataset_capacity,
+            Some(new_slots),
+        );
+        self.top_global_to_local_id.clear();
+        for (i, &gid) in new_slots.iter().enumerate() {
+            if gid >= 0 {
+                self.top_global_to_local_id.insert(gid, i as SizeType);
+            }
+        }
     }
 
     fn add_head_index(
@@ -947,6 +983,10 @@ impl<T: VectorElement> SpannParentOps for WeakParentOps<T> {
         self.top_index.load().clone()
     }
 
+    fn set_top_index(&self, idx: Option<Arc<dyn VectorIndex>>) {
+        self.top_index.store(idx);
+    }
+
     fn get_top_sample_bytes(
         &self,
         local_or_global_vid: SizeType,
@@ -965,6 +1005,18 @@ impl<T: VectorElement> SpannParentOps for WeakParentOps<T> {
         self.upgrade()
             .ok_or(ErrorCode::EmptyIndex)?
             .get_head_index_mapping(to_layer)
+    }
+
+    fn snapshot_top_local_to_global_slots(&self) -> Vec<SizeType> {
+        self.upgrade()
+            .map(|s| s.snapshot_top_local_to_global_slots())
+            .unwrap_or_default()
+    }
+
+    fn replace_top_local_to_global_slots(&self, new_slots: &[SizeType]) {
+        if let Some(s) = self.upgrade() {
+            s.replace_top_local_to_global_slots(new_slots);
+        }
     }
 
     fn add_head_index(

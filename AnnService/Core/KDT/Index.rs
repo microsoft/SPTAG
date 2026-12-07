@@ -2107,12 +2107,23 @@ impl<T: VectorElement> VectorIndex for KdtIndex<T> {
     }
 
     fn save_index_to_folder(&self, folder: &Path) -> SptagResult<()> {
+        self.save_index_to_folder_with_mapping(folder, None)
+    }
+
+    fn save_index_to_folder_with_mapping(
+        &self,
+        folder: &Path,
+        old_to_new: Option<&mut Vec<SizeType>>,
+    ) -> SptagResult<()> {
         if !self.is_ready() || self.get_num_samples() - self.get_num_deleted() <= 0 {
             return Err(ErrorCode::EmptyIndex);
         }
         if self.need_refine() {
-            let refined = self.refine_index_typed(None)?;
+            let refined = self.refine_index_typed(old_to_new)?;
             return refined.save_index_to_folder(folder);
+        }
+        if let Some(out) = old_to_new {
+            out.clear();
         }
 
         fs::create_dir_all(folder).map_err(|_| ErrorCode::FailedCreateFile)?;

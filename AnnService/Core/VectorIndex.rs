@@ -311,6 +311,19 @@ pub trait VectorIndex: Send + Sync {
     fn get_metadata(&self) -> Option<Arc<dyn MetadataSet>>;
 
     fn save_index_to_folder(&self, folder: &Path) -> SptagResult<()>;
+
+    /// Saves the index to `folder`, optionally populating `old_to_new` (`reverse_indices`)
+    /// when `need_refine()` compacts deleted slots during save (matching C++ `VectorIndex::SaveIndex(folder, &mapping)`).
+    fn save_index_to_folder_with_mapping(
+        &self,
+        folder: &Path,
+        old_to_new: Option<&mut Vec<SizeType>>,
+    ) -> SptagResult<()> {
+        if let Some(out) = old_to_new {
+            out.clear();
+        }
+        self.save_index_to_folder(folder)
+    }
 }
 
 pub trait SeekableReadWrite: Read + Write + Seek + Send + Sync {}

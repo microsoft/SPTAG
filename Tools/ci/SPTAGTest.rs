@@ -790,6 +790,8 @@ fn run_benchmark_typed<T: VectorElement>(
             .unwrap();
         idx.set_parameter("StartFileSizeGB", "1", Some("BuildSSDIndex"))
             .unwrap();
+        idx.set_parameter("OneClusterCutMax", "true", Some("BuildSSDIndex"))
+            .unwrap();
         idx.set_parameter("AsyncMergeInSearch", "false", Some("BuildSSDIndex"))
             .unwrap();
         idx.set_parameter("AllowZeroReplica", "false", Some("BuildSSDIndex"))

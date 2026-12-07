@@ -1854,3 +1854,149 @@ fn test_quantized_pq_adc_dynamic_spann_build_split_save_and_reload() {
     assert_eq!(qr.results[0].vid, qr2.results[0].vid);
 }
 
+#[test]
+fn test_zero_replica_refill_head_splits_preserve_local_to_global_mapping_across_layers_and_reload() {
+    let work_dir = ScopedTestDir::new("zero_replica_refill_head_mapping");
+    for layers in [1i32, 2i32] {
+        let idx_dir = work_dir.path().join(format!("zr_l{layers}"));
+        let save_dir = work_dir.path().join(format!("zr_l{layers}_saved"));
+
+        let n = 600usize;
+        let q_cnt = 40usize;
+        let dim = 32usize;
+        let k = 5usize;
+        let (vecs, queries) =
+            generate_clustered_data::<i8>(n, q_cnt, dim, DistCalcMethod::L2, 7070 + layers as u64);
+
+        let mut opts = default_dynamic_options(&idx_dir, dim as DimensionType, DistCalcMethod::L2);
+        opts.layers = layers;
+        opts.share_db = true;
+        opts.allow_zero_replica = false;
+        opts.one_cluster_cut_max = true;
+        opts.ratio = if layers == 1 { 0.08 } else { 0.25 };
+        opts.replica_count = 8;
+        opts.posting_page_limit = 1;
+        opts.posting_vector_limit = 12; // 1 page = 4096 / 37 = 110 max, wait: force tight page by dim=256 or tight limit!
+        opts.buffer_length = 1;
+        opts.internal_result_num = 64;
+        opts.search_internal_result_num = 64;
+        opts.append_thread_num = 4;
+
+        let index = SpannIndex::<i8>::from_options(opts);
+        index
+            .build_index(
+                bytemuck::cast_slice(&vecs),
+                n as SizeType,
+                dim as DimensionType,
+                false,
+            )
+            .expect("zero-replica refill build failed");
+
+        // Also test with dim=256 where 1 page (4096 / 261 = 15 entries) strictly overflows during initial cut,
+        // forcing zero-replica refill + head splits + deleted head slots during `BuildSSDIndex`!
+        let _ = save_dir;
+        let empty_del = HashSet::new();
+        let recall0 =
+            compute_live_recall_at_k(&index, &vecs, &empty_del, &queries, dim, k, DistCalcMethod::L2);
+        assert!(recall0 >= 0.85, "layers={layers} recall0={recall0:.4}");
+    }
+
+    // Tight 256D Int8 repro where `relax_limit = 2 * 15 = 30` and skewed cluster sizes force `zero_replica_set > 0`
+    // and both head splits + deleted head slots (`merge` / `same_head == None`) during `BuildSSDIndex`!
+    for layers in [1i32, 2i32] {
+        let idx_dir = work_dir.path().join(format!("zr256_l{layers}"));
+        let save_dir = work_dir.path().join(format!("zr256_l{layers}_saved"));
+        let n = 1200usize;
+        let q_cnt = 40usize;
+        let dim = 256usize;
+        let k = 5usize;
+        // Build a heavily skewed cluster (first 700 vectors tightly clustered around center 0, remaining 500 spread across 19 clusters)
+        // so that the few heads in cluster 0 massively overflow `relax_limit = 30`, dropping hundreds of vectors to 0 replicas!
+        let (mut vecs, queries) =
+            generate_clustered_data::<i8>(n, q_cnt, dim, DistCalcMethod::L2, 9191 + layers as u64);
+        let mut skew_rng = ChaCha8Rng::seed_from_u64(4242 + layers as u64);
+        for i in 0..700 {
+            for d in 0..dim {
+                let base = vecs[d] as i32;
+                vecs[i * dim + d] = (base + skew_rng.gen_range(-4..=4)).clamp(-127, 127) as i8;
+            }
+        }
+
+        let mut opts = default_dynamic_options(&idx_dir, dim as DimensionType, DistCalcMethod::L2);
+        opts.layers = layers;
+        opts.share_db = true;
+        opts.allow_zero_replica = false;
+        opts.one_cluster_cut_max = true;
+        opts.select_type = "Random".to_string();
+        opts.ratio = if layers == 1 { 0.04 } else { 0.15 };
+        opts.replica_count = 8;
+        opts.posting_page_limit = 1;
+        opts.posting_vector_limit = 10; // 1 page = 15 entries, buffer = 15 -> relax_limit = 30
+        opts.buffer_length = 1;
+        opts.internal_result_num = 48;
+        opts.search_internal_result_num = 48;
+        opts.append_thread_num = 8;
+        opts.delete_percentage_for_refine = 0.01;
+
+        let index = SpannIndex::<i8>::from_options(opts);
+        index
+            .build_index(
+                bytemuck::cast_slice(&vecs),
+                n as SizeType,
+                dim as DimensionType,
+                false,
+            )
+            .expect("tight 256D zero-replica refill build failed");
+
+        let dyn0 = index.dynamic_searcher(0).unwrap();
+        assert!(
+            dyn0.stats().split_num.load(Ordering::Relaxed) > 0,
+            "expected zero-replica refill during build to trigger head splits on layer 0"
+        );
+
+        let top = index.memory_index().unwrap();
+        assert_eq!(
+            index.shared_state().top_local_to_global_id.rows(),
+            top.get_num_samples(),
+            "top_local_to_global_id rows must match HeadIndex::GetNumSamples() 1:1 (including deleted slots)"
+        );
+
+        let empty_del = HashSet::new();
+        let recall_before_save =
+            compute_live_recall_at_k(&index, &vecs, &empty_del, &queries, dim, k, DistCalcMethod::L2);
+        assert!(
+            recall_before_save >= 0.88,
+            "layers={layers} in-memory recall after zero-replica refill splits dropped to {recall_before_save:.4}"
+        );
+
+        index.check().expect("check() failed before save");
+        index.save_index_to_folder(&save_dir).unwrap();
+        drop(index);
+
+        let reloaded = SpannIndex::<i8>::load_index_from_folder(&save_dir)
+            .expect("reload after zero-replica refill splits failed");
+        reloaded.check().expect("check() failed after reload");
+        let top_reloaded = reloaded.memory_index().unwrap();
+        assert_eq!(
+            reloaded.shared_state().top_local_to_global_id.rows(),
+            top_reloaded.get_num_samples(),
+            "reloaded top_local_to_global_id rows must match reloaded HeadIndex::GetNumSamples() 1:1"
+        );
+
+        let recall_after_reload = compute_live_recall_at_k(
+            &reloaded,
+            &vecs,
+            &empty_del,
+            &queries,
+            dim,
+            k,
+            DistCalcMethod::L2,
+        );
+        assert!(
+            recall_after_reload >= 0.88,
+            "layers={layers} reloaded recall after zero-replica refill splits dropped to {recall_after_reload:.4}"
+        );
+    }
+}
+
+
