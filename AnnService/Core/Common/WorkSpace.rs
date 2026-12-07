@@ -1,4 +1,4 @@
-use parking_lot::Mutex;
+use crossbeam_queue::SegQueue;
 use crate::Core::{BasicResult, IQuantizer, QueryResult, SizeType, VectorElement, MAX_DIST};
 use std::sync::Arc;
 
@@ -502,16 +502,19 @@ impl WorkSpace {
     }
 }
 
-/// Thread-safe reusable workspace pool matching `SPTAG::COMMON::SharedPoolWorkSpaceFactory`.
+/// Thread-safe reusable workspace pool matching `SPTAG::COMMON::SharedPoolWorkSpaceFactory`,
+/// backed by lock-free `SegQueue` so 32+ search threads never contend on a global `Mutex`.
 #[derive(Default)]
 pub struct WorkSpacePool {
-    pool: Mutex<Vec<Box<WorkSpace>>>,
+    pool: SegQueue<Box<WorkSpace>>,
+    last_hash_exp: std::sync::atomic::AtomicI32,
 }
 
 impl WorkSpacePool {
     pub fn new() -> Self {
         Self {
-            pool: Mutex::new(Vec::new()),
+            pool: SegQueue::new(),
+            last_hash_exp: std::sync::atomic::AtomicI32::new(-1),
         }
     }
 
@@ -523,7 +526,7 @@ impl WorkSpacePool {
         batch: usize,
         filter: Option<FilterFn>,
     ) -> Box<WorkSpace> {
-        let mut ws = self.pool.lock().pop().unwrap_or_else(|| {
+        let mut ws = self.pool.pop().unwrap_or_else(|| {
             let mut w = Box::new(WorkSpace::new());
             w.initialize(init_max_check, hash_exp);
             w
@@ -534,12 +537,17 @@ impl WorkSpacePool {
     }
 
     pub fn release(&self, mut ws: Box<WorkSpace>) {
+        self.last_hash_exp
+            .store(ws.hash_table_exponent(), std::sync::atomic::Ordering::Release);
         ws.filter_func = None;
-        self.pool.lock().push(ws);
+        self.pool.push(ws);
     }
 
     pub fn peek_hash_exp(&self) -> Option<i32> {
-        self.pool.lock().last().map(|w| w.hash_table_exponent())
+        let v = self
+            .last_hash_exp
+            .load(std::sync::atomic::Ordering::Acquire);
+        (v >= 0).then_some(v)
     }
 }
 
