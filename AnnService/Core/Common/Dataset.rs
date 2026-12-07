@@ -367,6 +367,32 @@ impl<T: Pod> Dataset<T> {
         Some(out)
     }
 
+    /// Issues an L1 temporal cache prefetch (`_MM_HINT_T0`) for the start of `row = index`.
+    #[inline]
+    pub fn prefetch_row(&self, index: SizeType) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let st = self.storage_ref();
+            if let Some((ptr, cols)) = Self::row_ptr(st, index) {
+                if cols > 0 {
+                    unsafe {
+                        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+                        let p = ptr as *const i8;
+                        _mm_prefetch(p, _MM_HINT_T0);
+                        let byte_len = cols * std::mem::size_of::<T>();
+                        if byte_len > 64 {
+                            _mm_prefetch(p.add(64), _MM_HINT_T0);
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = index;
+        }
+    }
+
     /// Zero-copy slice borrow for immutable / write-once vector datasets (`samples`, `HeadVectors`).
     #[inline]
     pub fn with_row<R>(&self, index: SizeType, f: impl FnOnce(&[T]) -> R) -> Option<R> {
@@ -374,6 +400,19 @@ impl<T: Pod> Dataset<T> {
         let (ptr, cols) = Self::row_ptr(st, index)?;
         let slice = unsafe { std::slice::from_raw_parts(ptr as *const T, cols) };
         Some(f(slice))
+    }
+
+    /// Lock-free inline row read into a stack buffer of up to `N` elements without heap allocation.
+    #[inline]
+    pub fn read_row_stack<const N: usize>(&self, index: SizeType, fill: T) -> Option<([T; N], usize)> {
+        let st = self.storage_ref();
+        let (ptr, cols) = Self::row_ptr(st, index)?;
+        let mut buf = [fill; N];
+        let n = cols.min(N);
+        unsafe {
+            atomic_copy_load(ptr, &mut buf[..n]);
+        }
+        Some((buf, n))
     }
 
     /// Sharded per-row atomic read-modify-write (never blocks other rows or readers).

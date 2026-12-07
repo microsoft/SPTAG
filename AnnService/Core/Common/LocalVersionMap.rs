@@ -1,5 +1,4 @@
 use byteorder::{ReadBytesExt, WriteBytesExt};
-use dashmap::DashMap;
 use parking_lot::Mutex;
 use crate::Core::{
     Dataset, ErrorCode, FineGrainedLock, IVersionMap, SizeType, SptagResult, VersionReadPolicy,
@@ -22,12 +21,17 @@ fn read_size_type(reader: &mut dyn Read) -> std::io::Result<SizeType> {
     Ok(SizeType::from_le_bytes(buf))
 }
 
-/// Concurrent sparse hash-map `IVersionMap` matching `SPTAG::COMMON::LocalVersionMap`.
+/// Lock-free paged atomic `IVersionMap` matching `SPTAG::COMMON::LocalVersionMap`
+/// (with `O(1)` wait-free `AtomicU8` array lookups — `0` reader locks, `0` cache-line RMWs —
+/// and exact C++ `[CR: SizeType] + CR * (key: SizeType, val: u8)` binary serialization).
 ///
-/// Stores active VID versions in a sharded `DashMap<SizeType, u8>`.
-/// Absent keys are treated as deleted (`VERSION_DELETED = 0xfe`).
+/// Pages of `1 << 20` (1 MiB) `AtomicU8` slots are allocated lazily on demand, so sparse upper
+/// layers allocate only touched 1 MiB pages while dense layer-0 lookups execute a single array load.
 pub struct LocalVersionMap {
-    label: DashMap<SizeType, u8>,
+    pages: Box<[std::sync::atomic::AtomicPtr<AtomicU8>]>,
+    page_alloc_lock: Mutex<()>,
+    live_count: AtomicI64,
+    max_touched_page: AtomicI64,
     default_ver: AtomicU8,
 }
 
@@ -37,29 +41,125 @@ impl Default for LocalVersionMap {
     }
 }
 
+impl Drop for LocalVersionMap {
+    fn drop(&mut self) {
+        let max_p = self.max_touched_page.load(Ordering::Acquire);
+        if max_p < 0 {
+            return;
+        }
+        let end = ((max_p as usize) + 1).min(self.pages.len());
+        for slot in &self.pages[..end] {
+            let p = slot.load(Ordering::Acquire);
+            if !p.is_null() {
+                unsafe {
+                    let slice = std::slice::from_raw_parts_mut(p, Self::PAGE_LEN);
+                    drop(Box::from_raw(slice as *mut [AtomicU8]));
+                }
+            }
+        }
+    }
+}
+
 impl LocalVersionMap {
+    const PAGE_BITS: usize = 20;
+    const PAGE_LEN: usize = 1 << Self::PAGE_BITS; // 1,048,576 bytes (1 MiB) per page
+    const PAGE_MASK: usize = Self::PAGE_LEN - 1;
+    const MAX_PAGES: usize = 4096; // Up to 4.29B VIDs (32 KB pointer directory)
+
     pub fn new() -> Self {
+        let mut dir = Vec::with_capacity(Self::MAX_PAGES);
+        for _ in 0..Self::MAX_PAGES {
+            dir.push(std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()));
+        }
         Self {
-            label: DashMap::new(),
+            pages: dir.into_boxed_slice(),
+            page_alloc_lock: Mutex::new(()),
+            live_count: AtomicI64::new(0),
+            max_touched_page: AtomicI64::new(-1),
             default_ver: AtomicU8::new(VERSION_UNINIT),
         }
     }
 
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            label: DashMap::with_capacity(capacity),
-            default_ver: AtomicU8::new(VERSION_UNINIT),
+    pub fn with_capacity(_capacity: usize) -> Self {
+        Self::new()
+    }
+
+    #[inline]
+    fn get_slot(&self, key: SizeType) -> Option<&AtomicU8> {
+        if key < 0 {
+            return None;
         }
+        let u = key as usize;
+        let page_idx = u >> Self::PAGE_BITS;
+        let page_ptr = self.pages.get(page_idx)?.load(Ordering::Acquire);
+        if page_ptr.is_null() {
+            return None;
+        }
+        Some(unsafe { &*page_ptr.add(u & Self::PAGE_MASK) })
+    }
+
+    #[inline]
+    fn get_or_alloc_slot(&self, key: SizeType) -> Option<&AtomicU8> {
+        if key < 0 {
+            return None;
+        }
+        let u = key as usize;
+        let page_idx = u >> Self::PAGE_BITS;
+        let slot_entry = self.pages.get(page_idx)?;
+        let mut page_ptr = slot_entry.load(Ordering::Acquire);
+        if page_ptr.is_null() {
+            let _g = self.page_alloc_lock.lock();
+            page_ptr = slot_entry.load(Ordering::Acquire);
+            if page_ptr.is_null() {
+                let mut vec_page = Vec::with_capacity(Self::PAGE_LEN);
+                vec_page.resize_with(Self::PAGE_LEN, || AtomicU8::new(VERSION_DELETED));
+                let raw = Box::into_raw(vec_page.into_boxed_slice()) as *mut AtomicU8;
+                slot_entry.store(raw, Ordering::Release);
+                self.max_touched_page
+                    .fetch_max(page_idx as i64, Ordering::AcqRel);
+                page_ptr = raw;
+            }
+        }
+        Some(unsafe { &*page_ptr.add(u & Self::PAGE_MASK) })
+    }
+
+    /// Wait-free inline version lookup (`0` locks, `0` vtable dispatch).
+    #[inline]
+    pub fn fast_get_version(&self, key: SizeType) -> u8 {
+        match self.get_slot(key) {
+            Some(slot) => slot.load(Ordering::Acquire),
+            None => VERSION_DELETED,
+        }
+    }
+
+    /// Wait-free inline deletion check (`0` locks, `0` vtable dispatch).
+    #[inline]
+    pub fn fast_deleted(&self, key: SizeType) -> bool {
+        self.fast_get_version(key) == VERSION_DELETED
     }
 }
 
 impl IVersionMap for LocalVersionMap {
     fn delete_all(&self) {
-        self.label.clear();
+        let _g = self.page_alloc_lock.lock();
+        let max_p = self.max_touched_page.load(Ordering::Acquire);
+        if max_p >= 0 {
+            let end = ((max_p as usize) + 1).min(self.pages.len());
+            for page_slot in &self.pages[..end] {
+                let p = page_slot.load(Ordering::Acquire);
+                if !p.is_null() {
+                    let slice = unsafe { std::slice::from_raw_parts(p, Self::PAGE_LEN) };
+                    for cell in slice {
+                        cell.store(VERSION_DELETED, Ordering::Release);
+                    }
+                }
+            }
+        }
+        self.live_count.store(0, Ordering::Release);
     }
 
     fn count(&self) -> SizeType {
-        self.label.len() as SizeType
+        self.live_count.load(Ordering::Acquire).max(0) as SizeType
     }
 
     fn get_delete_count(&self) -> SizeType {
@@ -67,48 +167,54 @@ impl IVersionMap for LocalVersionMap {
     }
 
     fn buffer_size(&self) -> u64 {
-        (self.label.len() * (std::mem::size_of::<u8>() + std::mem::size_of::<SizeType>())) as u64
+        (self.count().max(0) as u64)
+            * ((std::mem::size_of::<u8>() + std::mem::size_of::<SizeType>()) as u64)
     }
 
+    #[inline]
     fn deleted(&self, key: SizeType) -> bool {
-        if key < 0 {
-            return true;
-        }
-        match self.label.get(&key) {
-            Some(v) => *v == VERSION_DELETED,
-            None => true,
-        }
+        self.fast_deleted(key)
     }
 
     fn delete(&self, key: SizeType) -> bool {
-        self.label
-            .remove(&key)
-            .map_or(false, |(_, old_v)| old_v != VERSION_DELETED)
+        let Some(slot) = self.get_slot(key) else {
+            return false;
+        };
+        let prev = slot.swap(VERSION_DELETED, Ordering::AcqRel);
+        if prev != VERSION_DELETED {
+            self.live_count.fetch_sub(1, Ordering::AcqRel);
+            true
+        } else {
+            false
+        }
     }
 
     fn get_contained_ids(&self) -> SptagResult<Vec<SizeType>> {
-        let mut ids: Vec<SizeType> = self
-            .label
-            .iter()
-            .filter_map(|entry| {
-                if *entry.value() != VERSION_DELETED {
-                    Some(*entry.key())
-                } else {
-                    None
+        let max_p = self.max_touched_page.load(Ordering::Acquire);
+        if max_p < 0 {
+            return Ok(Vec::new());
+        }
+        let mut ids = Vec::with_capacity(self.count().max(0) as usize);
+        let end = ((max_p as usize) + 1).min(self.pages.len());
+        for (p_idx, page_slot) in self.pages[..end].iter().enumerate() {
+            let p = page_slot.load(Ordering::Acquire);
+            if p.is_null() {
+                continue;
+            }
+            let base = p_idx << Self::PAGE_BITS;
+            let slice = unsafe { std::slice::from_raw_parts(p, Self::PAGE_LEN) };
+            for (off, cell) in slice.iter().enumerate() {
+                if cell.load(Ordering::Acquire) != VERSION_DELETED {
+                    ids.push((base + off) as SizeType);
                 }
-            })
-            .collect();
-        ids.sort_unstable();
+            }
+        }
         Ok(ids)
     }
 
+    #[inline]
     fn get_version(&self, key: SizeType) -> u8 {
-        if key < 0 {
-            return VERSION_DELETED;
-        }
-        self.label
-            .get(&key)
-            .map_or(VERSION_DELETED, |entry| *entry.value())
+        self.fast_get_version(key)
     }
 
     fn default_version(&self) -> u8 {
@@ -124,27 +230,38 @@ impl IVersionMap for LocalVersionMap {
             return;
         }
         if version == VERSION_DELETED {
-            self.label.remove(&key);
-        } else {
-            self.label.insert(key, version);
+            let _ = self.delete(key);
+            return;
+        }
+        if let Some(slot) = self.get_or_alloc_slot(key) {
+            let prev = slot.swap(version, Ordering::AcqRel);
+            if prev == VERSION_DELETED {
+                self.live_count.fetch_add(1, Ordering::AcqRel);
+            }
         }
     }
 
     fn inc_version(&self, key: SizeType, expected_old: u8) -> Option<u8> {
-        if key < 0 {
-            return None;
+        let slot = self.get_slot(key)?;
+        let mut cur = slot.load(Ordering::Acquire);
+        loop {
+            if cur == VERSION_DELETED {
+                return None;
+            }
+            if expected_old != VERSION_UNINIT && cur != expected_old {
+                return None;
+            }
+            let new_v = cur.wrapping_add(1) & VERSION_MASK;
+            match slot.compare_exchange_weak(cur, new_v, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(new_v),
+                Err(actual) => {
+                    if expected_old != VERSION_UNINIT {
+                        return None;
+                    }
+                    cur = actual;
+                }
+            }
         }
-        let mut entry = self.label.get_mut(&key)?;
-        let old = *entry;
-        if old == VERSION_DELETED {
-            return None;
-        }
-        if expected_old != VERSION_UNINIT && old != expected_old {
-            return None;
-        }
-        let new_v = old.wrapping_add(1) & VERSION_MASK;
-        *entry = new_v;
-        Some(new_v)
     }
 
     fn initialize(
@@ -154,35 +271,41 @@ impl IVersionMap for LocalVersionMap {
         _capacity: SizeType,
         global_ids: Option<&[SizeType]>,
     ) -> SptagResult<()> {
-        self.label.clear();
+        self.delete_all();
         if let Some(gids) = global_ids {
             for &gid in gids {
                 if gid >= 0 {
-                    self.label.insert(gid, 0x00);
+                    self.set_version(gid, 0x00);
                 }
             }
         } else {
             for vid in 0..vector_size.max(0) {
-                self.label.insert(vid, 0x00);
+                self.set_version(vid, 0x00);
             }
         }
         Ok(())
     }
 
     fn save_to_writer(&self, writer: &mut dyn Write) -> SptagResult<()> {
-        let mut entries: Vec<(SizeType, u8)> = self
-            .label
-            .iter()
-            .filter_map(|it| {
-                let v = *it.value();
-                if v != VERSION_DELETED {
-                    Some((*it.key(), v))
-                } else {
-                    None
+        let mut entries: Vec<(SizeType, u8)> = Vec::with_capacity(self.count().max(0) as usize);
+        let max_p = self.max_touched_page.load(Ordering::Acquire);
+        if max_p >= 0 {
+            let end = ((max_p as usize) + 1).min(self.pages.len());
+            for (p_idx, page_slot) in self.pages[..end].iter().enumerate() {
+                let p = page_slot.load(Ordering::Acquire);
+                if p.is_null() {
+                    continue;
                 }
-            })
-            .collect();
-        entries.sort_unstable_by_key(|&(k, _)| k);
+                let base = p_idx << Self::PAGE_BITS;
+                let slice = unsafe { std::slice::from_raw_parts(p, Self::PAGE_LEN) };
+                for (off, cell) in slice.iter().enumerate() {
+                    let v = cell.load(Ordering::Acquire);
+                    if v != VERSION_DELETED {
+                        entries.push(((base + off) as SizeType, v));
+                    }
+                }
+            }
+        }
 
         let cr = entries.len() as SizeType;
         write_size_type(writer, cr)?;
@@ -211,12 +334,12 @@ impl IVersionMap for LocalVersionMap {
         if cr < 0 {
             return Err(ErrorCode::Fail);
         }
-        self.label.clear();
+        self.delete_all();
         for _ in 0..(cr as usize) {
             let key = read_size_type(reader)?;
             let value = reader.read_u8()?;
             if value != VERSION_DELETED {
-                self.label.insert(key, value);
+                self.set_version(key, value);
             }
         }
         Ok(())

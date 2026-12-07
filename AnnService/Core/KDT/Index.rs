@@ -531,7 +531,17 @@ impl<T: VectorElement> KdtInner<T> {
         tree_guard.search_trees(&self.samples, &target_q_vec, &dist_fn, space, num_init_pivots);
 
         let nb_size = self.graph.neighborhood_size().max(1) as usize;
-        let mut neighbor_buf = vec![-1 as SizeType; nb_size];
+        let mut inline_nb = [-1 as SizeType; 64];
+        let mut heap_nb: Vec<SizeType> = if nb_size > 64 {
+            vec![-1 as SizeType; nb_size]
+        } else {
+            Vec::new()
+        };
+        let neighbor_buf: &mut [SizeType] = if nb_size <= 64 {
+            &mut inline_nb[..nb_size]
+        } else {
+            &mut heap_nb[..nb_size]
+        };
         let mut best_accepted_dist = MAX_DIST;
         let total_samples = self.samples.rows();
 
@@ -539,9 +549,16 @@ impl<T: VectorElement> KdtInner<T> {
             if gnode.node < 0 || gnode.node >= total_samples {
                 continue;
             }
-            neighbor_buf.fill(-1);
-            if !self.graph.read_neighbors(gnode.node, &mut neighbor_buf) {
+            if !self.graph.read_neighbors(gnode.node, neighbor_buf) {
                 continue;
+            }
+            for &future_node in neighbor_buf.iter() {
+                if future_node < 0 {
+                    break;
+                }
+                if future_node < total_samples {
+                    self.samples.prefetch_row(future_node);
+                }
             }
 
             if max_dist_ratio > 0.0 && best_accepted_dist < MAX_DIST {
@@ -574,7 +591,7 @@ impl<T: VectorElement> KdtInner<T> {
             let upper_bound = query_worst_dist(query).max(gnode.distance);
             let mut local_opt = true;
 
-            for &nn_index in &neighbor_buf {
+            for &nn_index in neighbor_buf.iter() {
                 if nn_index < 0 {
                     break;
                 }

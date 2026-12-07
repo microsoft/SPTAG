@@ -1268,6 +1268,7 @@ dependencies = [
  "crossbeam-queue",
  "dashmap",
  "flate2",
+ "libc",
  "parking_lot",
  "prost",
  "prost-types",

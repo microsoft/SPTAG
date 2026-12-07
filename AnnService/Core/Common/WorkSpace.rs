@@ -549,25 +549,38 @@ pub fn basic_result_less(lhs: &BasicResult, rhs: &BasicResult) -> bool {
 }
 
 #[inline]
+pub fn results_worst_dist(results: &[BasicResult]) -> f32 {
+    results.first().map(|r| r.dist).unwrap_or(MAX_DIST)
+}
+
+#[inline]
+pub fn results_add_point(
+    results: &mut [BasicResult],
+    result_num: usize,
+    index: SizeType,
+    dist: f32,
+) -> bool {
+    let n = result_num.min(results.len());
+    if n == 0 {
+        return false;
+    }
+    if dist < results[0].dist || (dist == results[0].dist && index < results[0].vid) {
+        results[0].vid = index;
+        results[0].dist = dist;
+        query_heapify(results, n);
+        return true;
+    }
+    false
+}
+
+#[inline]
 pub fn query_worst_dist(query: &QueryResult) -> f32 {
-    query.results.first().map(|r| r.dist).unwrap_or(MAX_DIST)
+    results_worst_dist(&query.results)
 }
 
 #[inline]
 pub fn query_add_point(query: &mut QueryResult, index: SizeType, dist: f32) -> bool {
-    let n = query.result_num.min(query.results.len());
-    if n == 0 {
-        return false;
-    }
-    if dist < query.results[0].dist
-        || (dist == query.results[0].dist && index < query.results[0].vid)
-    {
-        query.results[0].vid = index;
-        query.results[0].dist = dist;
-        query_heapify(&mut query.results, n);
-        return true;
-    }
-    false
+    results_add_point(&mut query.results, query.result_num, index, dist)
 }
 
 #[inline]

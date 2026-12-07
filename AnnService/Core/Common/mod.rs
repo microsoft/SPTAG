@@ -57,7 +57,7 @@ pub use dataset::Dataset;
 pub use distance_utils::{
     compute_cosine_distance, compute_distance, compute_distance_bytes, compute_l2_distance,
     convert_cosine_similarity_to_distance, convert_distance_back_to_cosine_similarity,
-    select_distance_fn, DistanceFn,
+    select_distance_bytes_fn, select_distance_fn, DistanceFn, RawBytesDistanceFn,
 };
 pub use fine_grained_lock::{CachePadded, FineGrainedLock, FineGrainedRWLock, ReadMostly};
 pub use instruction_utils::{cpu_features, CpuFeatures, InstructionSet, SimdLevel};

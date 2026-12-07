@@ -28,6 +28,189 @@ fn read_size_type(reader: &mut dyn Read) -> std::io::Result<SizeType> {
     Ok(SizeType::from_le_bytes(buf))
 }
 
+#[cfg(target_os = "linux")]
+#[repr(C, align(4096))]
+#[derive(Clone, Copy)]
+struct AlignedPage([u8; PAGE_SIZE]);
+
+#[cfg(target_os = "linux")]
+impl Default for AlignedPage {
+    fn default() -> Self {
+        Self([0u8; PAGE_SIZE])
+    }
+}
+
+/// Linux kernel native asynchronous I/O (`io_setup` / `io_submit` / `io_getevents`) for `O_DIRECT`
+/// matching `SPTAG::Helper::AsyncFileReader` (`AsyncFileReader.h:638-790`), with zero external C deps.
+#[cfg(target_os = "linux")]
+mod linux_direct_aio {
+    use super::PAGE_SIZE;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub type AioContext = libc::c_ulong;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct IoEvent {
+        pub data: u64,
+        pub obj: u64,
+        pub res: i64,
+        pub res2: i64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct IoCb {
+        pub aio_data: u64,
+        pub aio_key: u32,
+        pub aio_rw_flags: i32,
+        pub aio_lio_opcode: u16,
+        pub aio_reqprio: i16,
+        pub aio_fildes: u32,
+        pub aio_buf: u64,
+        pub aio_nbytes: u64,
+        pub aio_offset: i64,
+        pub aio_reserved2: u64,
+        pub aio_flags: u32,
+        pub aio_resfd: u32,
+    }
+
+    pub const IOCB_CMD_PREAD: u16 = 0;
+    pub const IOCB_CMD_PWRITE: u16 = 1;
+
+    pub struct AioContextPool {
+        contexts: Vec<parking_lot::Mutex<AioContext>>,
+        rr: AtomicUsize,
+    }
+
+    impl AioContextPool {
+        pub fn new(num_contexts: usize, max_events_per_ctx: usize) -> Option<Self> {
+            let mut contexts: Vec<parking_lot::Mutex<AioContext>> =
+                Vec::with_capacity(num_contexts);
+            for _ in 0..num_contexts {
+                let mut ctx: AioContext = 0;
+                let ret = unsafe {
+                    libc::syscall(
+                        libc::SYS_io_setup,
+                        max_events_per_ctx as libc::c_uint,
+                        &mut ctx as *mut AioContext,
+                    )
+                };
+                if ret < 0 {
+                    for c_mtx in contexts {
+                        let c = *c_mtx.lock();
+                        unsafe {
+                            let _ = libc::syscall(libc::SYS_io_destroy, c);
+                        }
+                    }
+                    return None;
+                }
+                contexts.push(parking_lot::Mutex::new(ctx));
+            }
+            if contexts.is_empty() {
+                None
+            } else {
+                Some(Self {
+                    contexts,
+                    rr: AtomicUsize::new(0),
+                })
+            }
+        }
+
+        pub fn submit_batch(&self, cbs: &mut [IoCb], is_write: bool) -> std::io::Result<()> {
+            if cbs.is_empty() {
+                return Ok(());
+            }
+            let idx = self.rr.fetch_add(1, Ordering::Relaxed) % self.contexts.len();
+            let ctx_guard = self.contexts[idx].lock();
+            let ctx = *ctx_guard;
+
+            let total = cbs.len();
+            let mut ptrs: Vec<*mut IoCb> = cbs.iter_mut().map(|cb| cb as *mut IoCb).collect();
+            let mut events = vec![
+                IoEvent {
+                    data: 0,
+                    obj: 0,
+                    res: 0,
+                    res2: 0,
+                };
+                total
+            ];
+
+            let mut submitted = 0usize;
+            while submitted < total {
+                let s = unsafe {
+                    libc::syscall(
+                        libc::SYS_io_submit,
+                        ctx,
+                        (total - submitted) as libc::c_long,
+                        ptrs.as_mut_ptr().add(submitted),
+                    )
+                };
+                if s > 0 {
+                    submitted += s as usize;
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+
+            let mut done = 0usize;
+            while done < total {
+                let wait = (total - done) as libc::c_long;
+                let d = unsafe {
+                    libc::syscall(
+                        libc::SYS_io_getevents,
+                        ctx,
+                        wait,
+                        wait,
+                        events.as_mut_ptr().add(done),
+                        std::ptr::null::<libc::timespec>(),
+                    )
+                };
+                if d >= 0 {
+                    done += d as usize;
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+
+            for ev in &events {
+                if ev.res < 0 {
+                    return Err(std::io::Error::from_raw_os_error((-ev.res) as i32));
+                }
+                if is_write && (ev.res as usize) != PAGE_SIZE {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "short O_DIRECT page write in Linux AIO",
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for AioContextPool {
+        fn drop(&mut self) {
+            for c_mtx in &self.contexts {
+                let c = *c_mtx.lock();
+                if c != 0 {
+                    unsafe {
+                        let _ = libc::syscall(libc::SYS_io_destroy, c);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     #[cfg(windows)]
     {
@@ -502,6 +685,12 @@ impl ShardedLruCache {
 struct BlockController {
     file_path: PathBuf,
     file: File,
+    #[allow(dead_code)]
+    direct_io: bool,
+    #[cfg(target_os = "linux")]
+    aio_pool: Option<linux_direct_aio::AioContextPool>,
+    #[cfg(target_os = "linux")]
+    direct_scratch_pool: SegQueue<Vec<AlignedPage>>,
     free_blocks: SegQueue<AddressType>,
     reserved_blocks: SegQueue<AddressType>,
     free_count: AtomicI64,
@@ -524,12 +713,50 @@ impl BlockController {
             .index_directory
             .join(format!("{mapping_stem}_postings"));
 
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .open(&postings_path)
-            .map_err(|_| ErrorCode::FailedCreateFile)?;
+        #[allow(unused_mut)]
+        let mut direct_io = false;
+        let file = {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                // Match C++ `AsyncFileReader.h:638`: open `_postings` with `O_DIRECT` on Linux,
+                // falling back gracefully only if the underlying filesystem (e.g. tmpfs) rejects `O_DIRECT`.
+                match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .custom_flags(libc::O_DIRECT)
+                    .open(&postings_path)
+                {
+                    Ok(f) => {
+                        direct_io = true;
+                        f
+                    }
+                    Err(_) => OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .open(&postings_path)
+                        .map_err(|_| ErrorCode::FailedCreateFile)?,
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .open(&postings_path)
+                    .map_err(|_| ErrorCode::FailedCreateFile)?
+            }
+        };
+
+        #[cfg(target_os = "linux")]
+        let aio_pool = if direct_io {
+            linux_direct_aio::AioContextPool::new(64, 512)
+        } else {
+            None
+        };
 
         let blockpool_prefix = if opt.recovery {
             let recover_dir = opt
@@ -544,6 +771,11 @@ impl BlockController {
         let controller = Self {
             file_path: postings_path,
             file,
+            direct_io,
+            #[cfg(target_os = "linux")]
+            aio_pool,
+            #[cfg(target_os = "linux")]
+            direct_scratch_pool: SegQueue::new(),
             free_blocks: SegQueue::new(),
             reserved_blocks: SegQueue::new(),
             free_count: AtomicI64::new(0),
@@ -765,6 +997,22 @@ impl BlockController {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn rent_aligned_pages(&self, min_pages: usize) -> Vec<AlignedPage> {
+        let mut pages = self.direct_scratch_pool.pop().unwrap_or_default();
+        if pages.len() < min_pages {
+            pages.resize(min_pages, AlignedPage::default());
+        }
+        pages
+    }
+
+    #[cfg(target_os = "linux")]
+    fn return_aligned_pages(&self, pages: Vec<AlignedPage>) {
+        if self.direct_scratch_pool.len() < 256 {
+            self.direct_scratch_pool.push(pages);
+        }
+    }
+
     fn read_blocks(&self, blocks: &[AddressType], total_size: usize) -> SptagResult<Vec<u8>> {
         if total_size == 0 {
             return Ok(Vec::new());
@@ -773,6 +1021,65 @@ impl BlockController {
         if blocks.len() < expected_blocks {
             return Err(ErrorCode::BlockIDError);
         }
+
+        #[cfg(target_os = "linux")]
+        if self.direct_io {
+            use std::os::unix::io::AsRawFd;
+            let mut aligned = self.rent_aligned_pages(expected_blocks);
+            if let Some(ref pool) = self.aio_pool {
+                let fd = self.file.as_raw_fd() as u32;
+                let mut cbs = Vec::with_capacity(expected_blocks);
+                for (i, &blk) in blocks[..expected_blocks].iter().enumerate() {
+                    if blk < 0 {
+                        self.return_aligned_pages(aligned);
+                        return Err(ErrorCode::BlockIDError);
+                    }
+                    cbs.push(linux_direct_aio::IoCb {
+                        aio_data: i as u64,
+                        aio_key: 0,
+                        aio_rw_flags: 0,
+                        aio_lio_opcode: linux_direct_aio::IOCB_CMD_PREAD,
+                        aio_reqprio: 0,
+                        aio_fildes: fd,
+                        aio_buf: aligned[i].0.as_mut_ptr() as u64,
+                        aio_nbytes: PAGE_SIZE as u64,
+                        aio_offset: blk * (PAGE_SIZE as i64),
+                        aio_reserved2: 0,
+                        aio_flags: 0,
+                        aio_resfd: 0,
+                    });
+                }
+                if let Err(e) = pool.submit_batch(&mut cbs, false) {
+                    self.return_aligned_pages(aligned);
+                    return Err(ErrorCode::from(e));
+                }
+            } else {
+                for (i, &blk) in blocks[..expected_blocks].iter().enumerate() {
+                    if blk < 0 {
+                        self.return_aligned_pages(aligned);
+                        return Err(ErrorCode::BlockIDError);
+                    }
+                    let disk_offset = (blk as u64) * (PAGE_SIZE as u64);
+                    if let Err(e) = read_exact_at(&self.file, &mut aligned[i].0, disk_offset) {
+                        self.return_aligned_pages(aligned);
+                        return Err(ErrorCode::from(e));
+                    }
+                }
+            }
+
+            let mut out = vec![0u8; total_size];
+            let mut offset = 0usize;
+            for i in 0..expected_blocks {
+                let chunk_len = (total_size - offset).min(PAGE_SIZE);
+                out[offset..offset + chunk_len].copy_from_slice(&aligned[i].0[..chunk_len]);
+                offset += chunk_len;
+            }
+            self.return_aligned_pages(aligned);
+            self.read_blocks_submitted
+                .fetch_add(expected_blocks as u64, Ordering::Relaxed);
+            return Ok(out);
+        }
+
         let mut out = vec![0u8; total_size];
         let mut offset = 0usize;
         for &blk in &blocks[..expected_blocks] {
@@ -797,6 +1104,68 @@ impl BlockController {
         if blocks.len() < expected_blocks {
             return Err(ErrorCode::BlockIDError);
         }
+
+        #[cfg(target_os = "linux")]
+        if self.direct_io {
+            use std::os::unix::io::AsRawFd;
+            let mut aligned = self.rent_aligned_pages(expected_blocks);
+            let mut offset = 0usize;
+            for i in 0..expected_blocks {
+                let chunk_len = (data.len() - offset).min(PAGE_SIZE);
+                aligned[i].0[..chunk_len].copy_from_slice(&data[offset..offset + chunk_len]);
+                if chunk_len < PAGE_SIZE {
+                    aligned[i].0[chunk_len..].fill(0);
+                }
+                offset += chunk_len;
+            }
+
+            if let Some(ref pool) = self.aio_pool {
+                let fd = self.file.as_raw_fd() as u32;
+                let mut cbs = Vec::with_capacity(expected_blocks);
+                for (i, &blk) in blocks[..expected_blocks].iter().enumerate() {
+                    if blk < 0 {
+                        self.return_aligned_pages(aligned);
+                        return Err(ErrorCode::BlockIDError);
+                    }
+                    cbs.push(linux_direct_aio::IoCb {
+                        aio_data: i as u64,
+                        aio_key: 0,
+                        aio_rw_flags: 0,
+                        aio_lio_opcode: linux_direct_aio::IOCB_CMD_PWRITE,
+                        aio_reqprio: 0,
+                        aio_fildes: fd,
+                        aio_buf: aligned[i].0.as_ptr() as u64,
+                        aio_nbytes: PAGE_SIZE as u64,
+                        aio_offset: blk * (PAGE_SIZE as i64),
+                        aio_reserved2: 0,
+                        aio_flags: 0,
+                        aio_resfd: 0,
+                    });
+                }
+                if let Err(e) = pool.submit_batch(&mut cbs, true) {
+                    self.return_aligned_pages(aligned);
+                    return Err(ErrorCode::from(e));
+                }
+            } else {
+                for (i, &blk) in blocks[..expected_blocks].iter().enumerate() {
+                    if blk < 0 {
+                        self.return_aligned_pages(aligned);
+                        return Err(ErrorCode::BlockIDError);
+                    }
+                    let disk_offset = (blk as u64) * (PAGE_SIZE as u64);
+                    if let Err(e) = write_all_at(&self.file, &aligned[i].0, disk_offset) {
+                        self.return_aligned_pages(aligned);
+                        return Err(ErrorCode::from(e));
+                    }
+                }
+            }
+
+            self.return_aligned_pages(aligned);
+            self.write_blocks_submitted
+                .fetch_add(expected_blocks as u64, Ordering::Relaxed);
+            return Ok(());
+        }
+
         let mut offset = 0usize;
         let mut page_buf = [0u8; PAGE_SIZE];
         for &blk in &blocks[..expected_blocks] {
@@ -1296,26 +1665,199 @@ impl KeyValueIO for FileIO {
         self.read_unlocked(key, true)
     }
 
-    fn multi_get(&self, keys: &[SizeType], _timeout: Duration) -> SptagResult<Vec<Option<Vec<u8>>>> {
+    fn multi_get(&self, keys: &[SizeType], timeout: Duration) -> SptagResult<Vec<Option<Vec<u8>>>> {
         self.check_available()?;
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-
+        let mut buffers: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
+        buffers.resize_with(keys.len(), Vec::new);
+        let mut lengths: Vec<Option<usize>> = Vec::with_capacity(keys.len());
+        self.multi_get_into(keys, &mut buffers, &mut lengths, timeout)?;
         let mut results = Vec::with_capacity(keys.len());
-        for &key in keys {
-            // Per-key scoped read guard on cache-padded stripe: zero Vec/HashMap/Arc allocation,
-            // zero multi-key lock holding across unrelated postings, and deadlock-free by construction.
+        for (buf, len_opt) in buffers.into_iter().zip(lengths.into_iter()) {
+            match len_opt {
+                Some(n) => {
+                    let mut b = buf;
+                    b.truncate(n);
+                    results.push(Some(b));
+                }
+                None => results.push(None),
+            }
+        }
+        Ok(results)
+    }
+
+    fn multi_get_into(
+        &self,
+        keys: &[SizeType],
+        buffers: &mut [Vec<u8>],
+        lengths: &mut Vec<Option<usize>>,
+        _timeout: Duration,
+    ) -> SptagResult<()> {
+        self.check_available()?;
+        lengths.clear();
+        if keys.is_empty() {
+            return Ok(());
+        }
+        lengths.resize(keys.len(), None);
+
+        #[cfg(target_os = "linux")]
+        if self.block_controller.direct_io && !self.enable_compression {
+            use std::os::unix::io::AsRawFd;
+            struct PendingPosting {
+                key_idx: usize,
+                key: SizeType,
+                stored_size: usize,
+                checksum: u32,
+                first_page: usize,
+                num_pages: usize,
+            }
+
+            let mut pending: Vec<PendingPosting> = Vec::with_capacity(keys.len());
+            let mut all_blocks: Vec<AddressType> = Vec::with_capacity(keys.len() * 4);
+
+            for (i, &key) in keys.iter().enumerate() {
+                if let Some(cache) = &self.cache {
+                    if let Some(hit) = cache.get(key) {
+                        let n = hit.len();
+                        if i < buffers.len() {
+                            if buffers[i].len() < n {
+                                buffers[i].resize(n, 0);
+                            }
+                            buffers[i][..n].copy_from_slice(&hit);
+                        }
+                        lengths[i] = Some(n);
+                        continue;
+                    }
+                }
+
+                // Short scoped read guard per key to snapshot `PostingMapping` metadata safely.
+                let entry_opt = {
+                    let _rg = self.key_locks.read(key);
+                    self.mapping.get(&key).map(|e| e.value().clone())
+                };
+                let Some(entry) = entry_opt else {
+                    continue;
+                };
+                if entry.stored_size == 0 {
+                    lengths[i] = Some(0);
+                    continue;
+                }
+                let expected_blocks = entry.stored_size.div_ceil(PAGE_SIZE);
+                if entry.blocks.len() < expected_blocks {
+                    return Err(ErrorCode::BlockIDError);
+                }
+                let first_page = all_blocks.len();
+                all_blocks.extend_from_slice(&entry.blocks[..expected_blocks]);
+                pending.push(PendingPosting {
+                    key_idx: i,
+                    key,
+                    stored_size: entry.stored_size,
+                    checksum: entry.checksum,
+                    first_page,
+                    num_pages: expected_blocks,
+                });
+            }
+
+            if !pending.is_empty() {
+                let total_pages = all_blocks.len();
+                let mut aligned = self.block_controller.rent_aligned_pages(total_pages);
+                if let Some(ref pool) = self.block_controller.aio_pool {
+                    let fd = self.block_controller.file.as_raw_fd() as u32;
+                    let mut cbs = Vec::with_capacity(total_pages);
+                    for (pi, &blk) in all_blocks.iter().enumerate() {
+                        if blk < 0 {
+                            self.block_controller.return_aligned_pages(aligned);
+                            return Err(ErrorCode::BlockIDError);
+                        }
+                        cbs.push(linux_direct_aio::IoCb {
+                            aio_data: pi as u64,
+                            aio_key: 0,
+                            aio_rw_flags: 0,
+                            aio_lio_opcode: linux_direct_aio::IOCB_CMD_PREAD,
+                            aio_reqprio: 0,
+                            aio_fildes: fd,
+                            aio_buf: aligned[pi].0.as_mut_ptr() as u64,
+                            aio_nbytes: PAGE_SIZE as u64,
+                            aio_offset: blk * (PAGE_SIZE as i64),
+                            aio_reserved2: 0,
+                            aio_flags: 0,
+                            aio_resfd: 0,
+                        });
+                    }
+                    if let Err(e) = pool.submit_batch(&mut cbs, false) {
+                        self.block_controller.return_aligned_pages(aligned);
+                        return Err(ErrorCode::from(e));
+                    }
+                } else {
+                    for (pi, &blk) in all_blocks.iter().enumerate() {
+                        if blk < 0 {
+                            self.block_controller.return_aligned_pages(aligned);
+                            return Err(ErrorCode::BlockIDError);
+                        }
+                        let disk_offset = (blk as u64) * (PAGE_SIZE as u64);
+                        if let Err(e) =
+                            read_exact_at(&self.block_controller.file, &mut aligned[pi].0, disk_offset)
+                        {
+                            self.block_controller.return_aligned_pages(aligned);
+                            return Err(ErrorCode::from(e));
+                        }
+                    }
+                }
+
+                self.block_controller
+                    .read_blocks_submitted
+                    .fetch_add(total_pages as u64, Ordering::Relaxed);
+
+                for p in pending {
+                    let dst_idx = p.key_idx;
+                    if dst_idx < buffers.len() {
+                        if buffers[dst_idx].len() < p.stored_size {
+                            buffers[dst_idx].resize(p.stored_size, 0);
+                        }
+                        let mut off = 0usize;
+                        for page_i in 0..p.num_pages {
+                            let clen = (p.stored_size - off).min(PAGE_SIZE);
+                            buffers[dst_idx][off..off + clen]
+                                .copy_from_slice(&aligned[p.first_page + page_i].0[..clen]);
+                            off += clen;
+                        }
+                        let slice = &buffers[dst_idx][..p.stored_size];
+                        if self.checksum_in_multiget && !self.validate_checksum(slice, p.checksum) {
+                            self.block_controller.return_aligned_pages(aligned);
+                            return Err(ErrorCode::PostingChecksumError);
+                        }
+                        if let Some(cache) = &self.cache {
+                            cache.put(p.key, slice);
+                        }
+                    }
+                    lengths[dst_idx] = Some(p.stored_size);
+                }
+
+                self.block_controller.return_aligned_pages(aligned);
+            }
+
+            return Ok(());
+        }
+
+        for (i, &key) in keys.iter().enumerate() {
             let _rg = self.key_locks.read(key);
             if let Some(cache) = &self.cache {
                 if let Some(hit) = cache.get(key) {
-                    results.push(Some(hit));
+                    let n = hit.len();
+                    if i < buffers.len() {
+                        if buffers[i].len() < n {
+                            buffers[i].resize(n, 0);
+                        }
+                        buffers[i][..n].copy_from_slice(&hit);
+                    }
+                    lengths[i] = Some(n);
                     continue;
                 }
             }
 
             let Some(entry) = self.mapping.get(&key).map(|e| e.value().clone()) else {
-                results.push(None);
                 continue;
             };
 
@@ -1329,10 +1871,17 @@ impl KeyValueIO for FileIO {
             if let Some(cache) = &self.cache {
                 cache.put(key, &logical);
             }
-            results.push(Some(logical));
+            let n = logical.len();
+            if i < buffers.len() {
+                if buffers[i].len() < n {
+                    buffers[i].resize(n, 0);
+                }
+                buffers[i][..n].copy_from_slice(&logical);
+            }
+            lengths[i] = Some(n);
         }
 
-        Ok(results)
+        Ok(())
     }
 
     fn put_str(&self, key: &str, value: &[u8], timeout: Duration) -> SptagResult<()> {

@@ -53,6 +53,7 @@ pub struct ExtraWorkSpace {
     pub deduper: OptHashPosVector,
     pub active_iterator_layer: Option<usize>,
     pub page_buffers: Vec<Vec<u8>>,
+    pub posting_lengths: Vec<Option<usize>>,
     pub block_io: bool,
     pub enable_data_compression: bool,
     pub decompress_buffer: Vec<u8>,
@@ -75,6 +76,7 @@ impl Default for ExtraWorkSpace {
             deduper: OptHashPosVector::new(),
             active_iterator_layer: None,
             page_buffers: Vec::new(),
+            posting_lengths: Vec::new(),
             block_io: false,
             enable_data_compression: false,
             decompress_buffer: Vec::new(),
@@ -137,6 +139,7 @@ impl ExtraWorkSpace {
                 .unwrap_or(true);
         if need_resize {
             self.posting_ids.reserve(internal_result_num);
+            self.posting_lengths.reserve(internal_result_num);
             self.page_buffers.resize_with(internal_result_num, Vec::new);
             for buf in &mut self.page_buffers {
                 if buf.len() < max_page_bytes {

@@ -117,6 +117,37 @@ pub trait KeyValueIO: Send + Sync {
     fn get(&self, key: SizeType, timeout: Duration) -> SptagResult<Option<Vec<u8>>>;
 
     fn multi_get(&self, keys: &[SizeType], timeout: Duration) -> SptagResult<Vec<Option<Vec<u8>>>>;
+
+    /// Zero-allocation batch read into caller-owned reusable `buffers` (`lengths[i] = Some(n)` on hit, `None` on miss).
+    /// `FileIO` overrides this to submit a single batched `O_DIRECT` `libaio` (`io_submit` / `io_getevents`) request
+    /// across all postings directly into 4096-byte-aligned workspace buffers.
+    fn multi_get_into(
+        &self,
+        keys: &[SizeType],
+        buffers: &mut [Vec<u8>],
+        lengths: &mut Vec<Option<usize>>,
+        timeout: Duration,
+    ) -> SptagResult<()> {
+        let res = self.multi_get(keys, timeout)?;
+        lengths.clear();
+        lengths.reserve(res.len());
+        for (i, opt) in res.into_iter().enumerate() {
+            match opt {
+                Some(bytes) => {
+                    let n = bytes.len();
+                    if i < buffers.len() {
+                        if buffers[i].len() < n {
+                            buffers[i].resize(n, 0);
+                        }
+                        buffers[i][..n].copy_from_slice(&bytes);
+                    }
+                    lengths.push(Some(n));
+                }
+                None => lengths.push(None),
+            }
+        }
+        Ok(())
+    }
     fn multi_get_str(&self, keys: &[String], timeout: Duration) -> SptagResult<Vec<Option<Vec<u8>>>> {
         keys.iter().map(|k| self.get_str(k, timeout)).collect()
     }

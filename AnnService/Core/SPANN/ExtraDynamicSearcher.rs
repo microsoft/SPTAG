@@ -17,6 +17,7 @@ use crate::Core::{
     Storage, VectorElement, VectorIndex, VectorSetReader, VectorValueType, VersionReadPolicy,
     EPSILON, MAX_DIST, MAX_SIZE, PAGE_SIZE, VERSION_DELETED,
 };
+use crate::Core::Common::workspace::results_add_point;
 use crate::Core::Graph::{
     approximate_rng, kmeans_clustering, prepare_query_quantized_target, query_add_point,
     query_sort_result, sort_selections, Edge, KmeansArgs,
@@ -73,6 +74,7 @@ struct DynamicSearcherInner<T: VectorElement> {
     parent: Arc<dyn SpannParentOps>,
     db: Arc<dyn KeyValueIO>,
     version_map: Arc<dyn IVersionMap>,
+    local_version_map: Option<Arc<LocalVersionMap>>,
     is_distributed_vm: bool,
     posting_sizes: PostingSizeRecord,
     head_vectors: DashMap<SizeType, Vec<u8>>,
@@ -164,15 +166,21 @@ impl<T: VectorElement> ExtraDynamicSearcher<T> {
             None => parent.prepare_db(layer)?,
         };
 
-        let (version_map, is_distributed_vm): (Arc<dyn IVersionMap>, bool) =
-            if opts.storage == Storage::TIKVIO && opts.distributed_version_map {
-                (
-                    Arc::new(TikvVersionMap::new(Arc::clone(&resolved_db), layer as i32)),
-                    true,
-                )
-            } else {
-                (Arc::new(LocalVersionMap::new()), false)
-            };
+        let (version_map, local_version_map, is_distributed_vm): (
+            Arc<dyn IVersionMap>,
+            Option<Arc<LocalVersionMap>>,
+            bool,
+        ) = if opts.storage == Storage::TIKVIO && opts.distributed_version_map {
+            (
+                Arc::new(TikvVersionMap::new(Arc::clone(&resolved_db), layer as i32)),
+                None,
+                true,
+            )
+        } else {
+            let lvm = Arc::new(LocalVersionMap::new());
+            let vm_dyn: Arc<dyn IVersionMap> = Arc::clone(&lvm) as Arc<dyn IVersionMap>;
+            (vm_dyn, Some(lvm), false)
+        };
 
         let latency_us = ((opts.latency_limit.max(1.0) * 1000.0) as u64).max(1000);
 
@@ -181,6 +189,7 @@ impl<T: VectorElement> ExtraDynamicSearcher<T> {
             parent,
             db: resolved_db,
             version_map,
+            local_version_map,
             is_distributed_vm,
             posting_sizes: PostingSizeRecord::new(),
             head_vectors: DashMap::new(),
@@ -2421,41 +2430,40 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         let vec_data_size = self.inner.vec_data_size();
         let merge_thresh = self.inner.merge_threshold.load(Ordering::Acquire);
 
+        let posting_list_count = ws.posting_ids.len();
+        if ws.page_buffers.len() < posting_list_count {
+            ws.page_buffers.resize_with(posting_list_count, Vec::new);
+        }
+
         let read_start = Instant::now();
         let db_ks = self.inner.db_keys(&ws.posting_ids);
-        let postings = self
-            .inner
+        self.inner
             .db
-            .multi_get(&db_ks, self.inner.io_timeout())
+            .multi_get_into(
+                &db_ks,
+                &mut ws.page_buffers,
+                &mut ws.posting_lengths,
+                self.inner.io_timeout(),
+            )
             .map_err(|_| ErrorCode::DiskIOFail)?;
         let read_us = read_start.elapsed().as_secs_f64() * 1_000_000.0;
 
-        let eval_target_buf: Vec<u8> = query_results
-            .quantized_target
-            .clone()
-            .unwrap_or_else(|| query_results.target.clone());
-        let eval_target: &[u8] = &eval_target_buf;
+        let QueryResult {
+            ref target,
+            ref quantized_target,
+            ref mut results,
+            result_num,
+            ..
+        } = *query_results;
+        let eval_target: &[u8] = quantized_target.as_deref().unwrap_or(target);
         let q_opt = self.inner.parent.quantizer_ref();
         let dist_method = opts.dist_calc_method;
         let feat_dim = opts.dim.max(0) as usize;
-        let eval_dist = |px: &[u8], py: &[u8]| -> f32 {
-            if let Some(ref q) = q_opt {
-                match dist_method {
-                    crate::Core::DistCalcMethod::L2 => q.l2_distance(px, py),
-                    _ => q.cosine_distance(px, py),
-                }
-            } else {
-                crate::Core::Common::compute_distance_bytes(
-                    T::VALUE_TYPE,
-                    dist_method,
-                    px,
-                    py,
-                    feat_dim,
-                )
-            }
-        };
+        let raw_dist_fn = crate::Core::Common::select_distance_bytes_fn(T::VALUE_TYPE, dist_method);
+        let eval_target_ptr = eval_target.as_ptr();
+        let local_vm_opt = self.inner.local_version_map.as_deref();
+        let need_stale_count = opts.async_merge_in_search && !opts.in_place;
 
-        let posting_list_count = ws.posting_ids.len();
         let mut disk_read: i32 = 0;
         let mut disk_io: i32 = 0;
         let mut list_elements: i32 = 0;
@@ -2465,12 +2473,29 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
 
         let mut tikv_overflow_candidates: Vec<(SizeType, f32)> = Vec::new();
 
+        // Split borrow `ws` so `page_buffers`, `posting_lengths`, `posting_ids`, `deduper`, and `iterator_layer_states`
+        // coexist with zero per-query heap allocations!
+        let ExtraWorkSpace {
+            ref posting_ids,
+            ref page_buffers,
+            ref posting_lengths,
+            ref mut deduper,
+            active_iterator_layer,
+            ref mut iterator_layer_states,
+            version_read_policy,
+            ..
+        } = *ws;
+
+        let mut active_deduper_opt = active_iterator_layer
+            .and_then(|idx| iterator_layer_states.get_mut(idx))
+            .map(|st| &mut st.deduper);
+
         for pi in 0..posting_list_count {
-            let cur_posting_id = ws.posting_ids[pi];
-            let posting_slice: &[u8] = postings
-                .get(pi)
-                .and_then(|o| o.as_deref())
-                .unwrap_or(&[]);
+            let cur_posting_id = posting_ids[pi];
+            let Some(Some(posting_len)) = posting_lengths.get(pi).copied() else {
+                continue;
+            };
+            let posting_slice: &[u8] = &page_buffers[pi][..posting_len];
             let vector_num = posting_slice.len() / vec_info_size;
 
             disk_io += posting_slice.len().div_ceil(PAGE_SIZE) as i32;
@@ -2480,7 +2505,22 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             list_elements += vector_num as i32;
 
             let comp_start = Instant::now();
-            for chunk in posting_slice.chunks_exact(vec_info_size) {
+            let num_chunks = vector_num;
+            for ci in 0..num_chunks {
+                // Prefetch next posting entry into L1 while computing current SIMD distance!
+                #[cfg(target_arch = "x86_64")]
+                if ci + 2 < num_chunks {
+                    unsafe {
+                        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+                        let pf = posting_slice.as_ptr().add((ci + 2) * vec_info_size) as *const i8;
+                        _mm_prefetch(pf, _MM_HINT_T0);
+                        if vec_info_size > 64 {
+                            _mm_prefetch(pf.add(64), _MM_HINT_T0);
+                        }
+                    }
+                }
+
+                let chunk = &posting_slice[ci * vec_info_size..(ci + 1) * vec_info_size];
                 let (vid, entry_ver, vec_bytes) = parse_entry(chunk, vec_data_size);
                 if vid < 0 {
                     real_num -= 1;
@@ -2488,41 +2528,56 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                     continue;
                 }
 
+                // Preserve exact delete-first visibility semantics (`DedupCandidateTest`):
+                // a deleted entry must NOT mark `deduper` so a later re-added live entry remains visible!
                 if !is_tikv {
-                    let cur_ver = self
-                        .inner
-                        .version_map
-                        .get_version_with_policy(vid, ws.version_read_policy);
+                    let cur_ver = match local_vm_opt {
+                        Some(lvm) => lvm.fast_get_version(vid),
+                        None => self
+                            .inner
+                            .version_map
+                            .get_version_with_policy(vid, version_read_policy),
+                    };
                     if cur_ver == VERSION_DELETED {
                         real_num -= 1;
                         list_elements -= 1;
                         continue;
                     }
-                    if cur_ver != entry_ver {
+                    if need_stale_count && cur_ver != entry_ver {
                         real_num -= 1;
                     }
                 }
 
-                if ws.check_and_set(vid) {
+                let is_dup = match active_deduper_opt.as_deref_mut() {
+                    Some(d) => d.check_and_set(vid),
+                    None => deduper.check_and_set(vid),
+                };
+                if is_dup {
                     list_elements -= 1;
                     continue;
                 }
 
-                let dist = eval_dist(eval_target, vec_bytes);
+                let dist = if let Some(ref q) = q_opt {
+                    match dist_method {
+                        crate::Core::DistCalcMethod::L2 => q.l2_distance(eval_target, vec_bytes),
+                        _ => q.cosine_distance(eval_target, vec_bytes),
+                    }
+                } else {
+                    unsafe { raw_dist_fn(eval_target_ptr, vec_bytes.as_ptr(), feat_dim) }
+                };
                 if is_tikv && check_vm {
-                    if !query_add_point(query_results, vid, dist) {
+                    if !results_add_point(results, result_num, vid, dist) {
                         tikv_overflow_candidates.push((vid, dist));
                     } else {
-                        // Also keep in backup pool in case top-K slots are invalidated by deleted VIDs.
                         tikv_overflow_candidates.push((vid, dist));
                     }
                 } else {
-                    query_add_point(query_results, vid, dist);
+                    results_add_point(results, result_num, vid, dist);
                 }
             }
             comp_us += comp_start.elapsed().as_secs_f64() * 1_000_000.0;
 
-            if opts.async_merge_in_search && !opts.in_place && real_num <= merge_thresh {
+            if need_stale_count && real_num <= merge_thresh {
                 self.inner.merge_async(cur_posting_id);
             }
 
