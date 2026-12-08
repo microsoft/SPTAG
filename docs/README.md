@@ -35,6 +35,7 @@ in-memory ANN.
 - Additional [Python tutorial](Tutorial.ipynb) and
   [notebook examples](examples/QuickstartGuide.ipynb), outside the SDK smoke-test contract.
 - [OPQ tools](../Tools/OPQ/README.md).
+- [Centroid shift vector preprocessing (`center_vectors.py`)](../Tools/preprocessing/README.md).
 - [Legacy NNI parameter-tuning experiment](../Tools/nni-auto-tune/README.md).
 
 ## Development

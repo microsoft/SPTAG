@@ -70,6 +70,12 @@ Before running, verify the configured input files really exist. Do not infer
 that a successful process used the intended dataset. The generator's fallback
 behavior is not an acceptable substitute for a named benchmark corpus.
 
+For `Int8` embedding corpora with non-zero mean bias (or where queries are
+already zero-centered while raw base vectors are unshifted), run the streaming
+[centroid shift preprocessing tool (`Tools/preprocessing/center_vectors.py`)](../Tools/preprocessing/README.md)
+before slicing or building the index—omitting centroid alignment can drop SPANN
+`Recall@5` by nearly 10 percentage points (e.g. `~0.85` vs `0.94+` on 256D `Int8`).
+
 ### Extract a SIFT1B prefix safely
 
 For `bigann_base.u8bin`, a DEFAULT UInt8 file with two little-endian 32-bit
