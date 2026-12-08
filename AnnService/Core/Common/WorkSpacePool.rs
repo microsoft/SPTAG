@@ -926,6 +926,12 @@ impl<T> WorkSpacePool<T> {
         self.queue.pop().unwrap_or_else(|| (self.factory)())
     }
 
+    /// Attempts to pop a pooled workspace without calling `factory` when empty.
+    #[inline]
+    pub fn try_rent(&self) -> Option<T> {
+        self.queue.pop()
+    }
+
     /// Returns a rented workspace back to the lock-free pool (`WorkSpacePool::Return`).
     #[inline]
     pub fn return_workspace(&self, ws: T) {

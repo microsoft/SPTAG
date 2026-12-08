@@ -1,4 +1,4 @@
-use parking_lot::Mutex;
+use crossbeam_queue::SegQueue;
 use crate::Core::{BasicResult, IQuantizer, QueryResult, SizeType, VectorElement, MAX_DIST};
 use std::sync::Arc;
 
@@ -97,80 +97,93 @@ impl<T: Default + Copy + PartialOrd> Heap<T> {
 
     #[inline]
     pub fn top(&self) -> &T {
-        if self.count == 0 {
-            &self.heap[0]
-        } else {
-            &self.heap[1]
-        }
+        let idx = usize::from(self.count != 0);
+        unsafe { self.heap.get_unchecked(idx) }
     }
 
     #[inline]
     pub fn top_mut(&mut self) -> &mut T {
-        if self.count == 0 {
-            &mut self.heap[0]
-        } else {
-            &mut self.heap[1]
-        }
+        let idx = usize::from(self.count != 0);
+        unsafe { self.heap.get_unchecked_mut(idx) }
     }
 
+    #[inline]
     pub fn insert(&mut self, value: T) {
         if self.length == 0 {
             self.resize(16);
         }
-        let mut loc: usize;
-        if self.count == self.length {
-            let mut maxi = self.lastlevel;
-            for i in (self.lastlevel + 1)..=self.length {
-                if self.heap[maxi] < self.heap[i] {
-                    maxi = i;
+        unsafe {
+            let h = self.heap.as_mut_ptr();
+            let mut loc: usize;
+            if self.count == self.length {
+                let mut maxi = self.lastlevel;
+                let mut i = self.lastlevel + 1;
+                let len = self.length;
+                while i <= len {
+                    if *h.add(maxi) < *h.add(i) {
+                        maxi = i;
+                    }
+                    i += 1;
                 }
+                if value > *h.add(maxi) {
+                    return;
+                }
+                loc = maxi;
+            } else {
+                self.count += 1;
+                loc = self.count;
             }
-            if value > self.heap[maxi] {
-                return;
-            }
-            loc = maxi;
-        } else {
-            self.count += 1;
-            loc = self.count;
-        }
 
-        let mut par = loc >> 1;
-        while par > 0 && value < self.heap[par] {
-            self.heap[loc] = self.heap[par];
-            loc = par;
-            par >>= 1;
+            let mut par = loc >> 1;
+            while par > 0 && value < *h.add(par) {
+                *h.add(loc) = *h.add(par);
+                loc = par;
+                par >>= 1;
+            }
+            *h.add(loc) = value;
         }
-        self.heap[loc] = value;
     }
 
+    #[inline]
     pub fn pop(&mut self) -> Option<T> {
         if self.count == 0 {
             return None;
         }
-        let out = self.heap[1];
-        self.heap.swap(1, self.count);
-        self.count -= 1;
-        self.heapify();
-        Some(out)
+        unsafe {
+            let h = self.heap.as_mut_ptr();
+            let out = *h.add(1);
+            *h.add(1) = *h.add(self.count);
+            self.count -= 1;
+            self.heapify();
+            Some(out)
+        }
     }
 
+    #[inline]
     fn heapify(&mut self) {
-        let mut parent = 1usize;
-        let mut next = 2usize;
-        while next < self.count {
-            if self.heap[next] > self.heap[next + 1] {
-                next += 1;
-            }
-            if self.heap[next] < self.heap[parent] {
-                self.heap.swap(parent, next);
-                parent = next;
-                next <<= 1;
-            } else {
-                break;
-            }
+        let cnt = self.count;
+        if cnt <= 1 {
+            return;
         }
-        if next == self.count && self.heap[next] < self.heap[parent] {
-            self.heap.swap(parent, next);
+        unsafe {
+            let h = self.heap.as_mut_ptr();
+            let mut parent = 1usize;
+            let mut next = 2usize;
+            while next < cnt {
+                if *h.add(next) > *h.add(next + 1) {
+                    next += 1;
+                }
+                if *h.add(next) < *h.add(parent) {
+                    std::ptr::swap(h.add(parent), h.add(next));
+                    parent = next;
+                    next <<= 1;
+                } else {
+                    return;
+                }
+            }
+            if next == cnt && *h.add(next) < *h.add(parent) {
+                std::ptr::swap(h.add(parent), h.add(next));
+            }
         }
     }
 }
@@ -221,46 +234,51 @@ impl DistPriorityQueue {
         self.count = cnt;
     }
 
+    #[inline]
     pub fn insert(&mut self, dist: f32) -> bool {
-        if dist > self.data[1] {
-            return false;
-        }
-        if self.length == self.count {
-            self.data[1] = dist;
-            let mut parent = 1usize;
-            let mut next = 2usize;
-            while next < self.length {
-                if self.data[next] < self.data[next + 1] {
-                    next += 1;
+        unsafe {
+            let d = self.data.as_mut_ptr();
+            if dist > *d.add(1) {
+                return false;
+            }
+            if self.length == self.count {
+                *d.add(1) = dist;
+                let len = self.length;
+                let mut parent = 1usize;
+                let mut next = 2usize;
+                while next < len {
+                    if *d.add(next) < *d.add(next + 1) {
+                        next += 1;
+                    }
+                    if *d.add(next) > *d.add(parent) {
+                        std::ptr::swap(d.add(parent), d.add(next));
+                        parent = next;
+                        next <<= 1;
+                    } else {
+                        return true;
+                    }
                 }
-                if self.data[next] > self.data[parent] {
-                    self.data.swap(parent, next);
-                    parent = next;
-                    next <<= 1;
-                } else {
-                    break;
+                if next == len && *d.add(next) > *d.add(parent) {
+                    std::ptr::swap(d.add(parent), d.add(next));
                 }
+            } else {
+                self.length += 1;
+                let mut next = self.length;
+                let mut parent = next >> 1;
+                while parent > 0 && dist > *d.add(parent) {
+                    *d.add(next) = *d.add(parent);
+                    next = parent;
+                    parent >>= 1;
+                }
+                *d.add(next) = dist;
             }
-            if next == self.length && self.data[next] > self.data[parent] {
-                self.data.swap(parent, next);
-            }
-        } else {
-            self.length += 1;
-            let mut next = self.length;
-            let mut parent = next >> 1;
-            while parent > 0 && dist > self.data[parent] {
-                self.data[next] = self.data[parent];
-                next = parent;
-                parent >>= 1;
-            }
-            self.data[next] = dist;
+            true
         }
-        true
     }
 
     #[inline]
     pub fn worst(&self) -> f32 {
-        self.data[1]
+        unsafe { *self.data.get_unchecked(1) }
     }
 }
 
@@ -380,24 +398,30 @@ impl OptHashPosVector {
         }
     }
 
+    #[inline]
     fn check_and_set_inner(&mut self, is_first_table: bool, idx: SizeType) -> i32 {
+        let mask = self.pool_size;
         let offset = if is_first_table {
             0usize
         } else {
-            (self.pool_size + 1) as usize
+            (mask + 1) as usize
         };
-        let mut index = Self::hash_func(idx as u64, self.pool_size);
-        for loop_idx in 0..Self::MAX_LOOP {
-            let slot = offset + (index as usize);
-            let entry = self.hash_table[slot];
-            if entry == 0 {
-                self.hash_table[slot] = idx;
-                return 1;
+        let mut index = Self::hash_func(idx as u64, mask);
+        unsafe {
+            let tbl = self.hash_table.as_mut_ptr();
+            for loop_idx in 0..Self::MAX_LOOP {
+                let slot = offset + (index as usize);
+                let entry_ptr = tbl.add(slot);
+                let entry = *entry_ptr;
+                if entry == 0 {
+                    *entry_ptr = idx;
+                    return 1;
+                }
+                if entry == idx {
+                    return 0;
+                }
+                index = Self::hash_func2(index, mask, loop_idx);
             }
-            if entry == idx {
-                return 0;
-            }
-            index = Self::hash_func2(index, self.pool_size, loop_idx);
         }
 
         if is_first_table {
@@ -502,16 +526,19 @@ impl WorkSpace {
     }
 }
 
-/// Thread-safe reusable workspace pool matching `SPTAG::COMMON::SharedPoolWorkSpaceFactory`.
+/// Thread-safe reusable workspace pool matching `SPTAG::COMMON::SharedPoolWorkSpaceFactory`,
+/// backed by lock-free `SegQueue` so 32+ search threads never contend on a global `Mutex`.
 #[derive(Default)]
 pub struct WorkSpacePool {
-    pool: Mutex<Vec<Box<WorkSpace>>>,
+    pool: SegQueue<Box<WorkSpace>>,
+    last_hash_exp: std::sync::atomic::AtomicI32,
 }
 
 impl WorkSpacePool {
     pub fn new() -> Self {
         Self {
-            pool: Mutex::new(Vec::new()),
+            pool: SegQueue::new(),
+            last_hash_exp: std::sync::atomic::AtomicI32::new(-1),
         }
     }
 
@@ -523,7 +550,7 @@ impl WorkSpacePool {
         batch: usize,
         filter: Option<FilterFn>,
     ) -> Box<WorkSpace> {
-        let mut ws = self.pool.lock().pop().unwrap_or_else(|| {
+        let mut ws = self.pool.pop().unwrap_or_else(|| {
             let mut w = Box::new(WorkSpace::new());
             w.initialize(init_max_check, hash_exp);
             w
@@ -534,12 +561,17 @@ impl WorkSpacePool {
     }
 
     pub fn release(&self, mut ws: Box<WorkSpace>) {
+        self.last_hash_exp
+            .store(ws.hash_table_exponent(), std::sync::atomic::Ordering::Release);
         ws.filter_func = None;
-        self.pool.lock().push(ws);
+        self.pool.push(ws);
     }
 
     pub fn peek_hash_exp(&self) -> Option<i32> {
-        self.pool.lock().last().map(|w| w.hash_table_exponent())
+        let v = self
+            .last_hash_exp
+            .load(std::sync::atomic::Ordering::Acquire);
+        (v >= 0).then_some(v)
     }
 }
 
@@ -549,25 +581,38 @@ pub fn basic_result_less(lhs: &BasicResult, rhs: &BasicResult) -> bool {
 }
 
 #[inline]
+pub fn results_worst_dist(results: &[BasicResult]) -> f32 {
+    results.first().map(|r| r.dist).unwrap_or(MAX_DIST)
+}
+
+#[inline]
+pub fn results_add_point(
+    results: &mut [BasicResult],
+    result_num: usize,
+    index: SizeType,
+    dist: f32,
+) -> bool {
+    let n = result_num.min(results.len());
+    if n == 0 {
+        return false;
+    }
+    if dist < results[0].dist || (dist == results[0].dist && index < results[0].vid) {
+        results[0].vid = index;
+        results[0].dist = dist;
+        query_heapify(results, n);
+        return true;
+    }
+    false
+}
+
+#[inline]
 pub fn query_worst_dist(query: &QueryResult) -> f32 {
-    query.results.first().map(|r| r.dist).unwrap_or(MAX_DIST)
+    results_worst_dist(&query.results)
 }
 
 #[inline]
 pub fn query_add_point(query: &mut QueryResult, index: SizeType, dist: f32) -> bool {
-    let n = query.result_num.min(query.results.len());
-    if n == 0 {
-        return false;
-    }
-    if dist < query.results[0].dist
-        || (dist == query.results[0].dist && index < query.results[0].vid)
-    {
-        query.results[0].vid = index;
-        query.results[0].dist = dist;
-        query_heapify(&mut query.results, n);
-        return true;
-    }
-    false
+    results_add_point(&mut query.results, query.result_num, index, dist)
 }
 
 #[inline]

@@ -666,9 +666,9 @@ impl BKTree {
         self.load_trees_from_reader(&mut cursor)
     }
 
-    pub fn init_search_trees<T: VectorElement, F>(
+    pub fn init_search_trees_fast<T: VectorElement, F>(
         &self,
-        data: &Dataset<T>,
+        data: &crate::Core::Common::DatasetFastView<'_, T>,
         compute_dist: &F,
         space: &mut WorkSpace,
     ) where
@@ -693,6 +693,9 @@ impl BKTree {
                 space.curr_bspt_queue.top_mut().distance = 1e9;
 
                 for begin in node.child_start..node.child_end {
+                    data.prefetch_row(self.tree_roots[begin as usize].centerid);
+                }
+                for begin in node.child_start..node.child_end {
                     let index = self.tree_roots[begin as usize].centerid;
                     if let Some(dist) = data.with_row(index, compute_dist) {
                         if dist <= FACTOR_Q * space.curr_bspt_queue.top().distance
@@ -716,6 +719,9 @@ impl BKTree {
                                 space
                                     .ng_queue
                                     .insert(NodeDistPair::new(tnode.centerid, tmp.distance));
+                            }
+                            for begin in tnode.child_start..tnode.child_end {
+                                data.prefetch_row(self.tree_roots[begin as usize].centerid);
                             }
                             for begin in tnode.child_start..tnode.child_end {
                                 let index = self.tree_roots[begin as usize].centerid;
@@ -744,6 +750,9 @@ impl BKTree {
                 }
             } else {
                 for begin in node.child_start..node.child_end {
+                    data.prefetch_row(self.tree_roots[begin as usize].centerid);
+                }
+                for begin in node.child_start..node.child_end {
                     let index = self.tree_roots[begin as usize].centerid;
                     if let Some(dist) = data.with_row(index, compute_dist) {
                         space.spt_queue.insert(NodeDistPair::new(begin, dist));
@@ -753,17 +762,18 @@ impl BKTree {
         }
     }
 
-    pub fn search_trees<T: VectorElement, F>(
+    pub fn search_trees_fast<T: VectorElement, F>(
         &self,
-        data: &Dataset<T>,
+        data: &crate::Core::Common::DatasetFastView<'_, T>,
         compute_dist: &F,
         space: &mut WorkSpace,
         limits: i32,
     ) where
         F: Fn(&[T]) -> f32,
     {
+        let roots = self.tree_roots.as_slice();
         while let Some(bcell) = space.spt_queue.pop() {
-            let tnode = self.tree_roots[bcell.node as usize];
+            let tnode = unsafe { *roots.get_unchecked(bcell.node as usize) };
             if tnode.child_start < 0 {
                 if !space.check_and_set(tnode.centerid) {
                     space.number_of_checked_leaves += 1;
@@ -781,13 +791,42 @@ impl BKTree {
                         .insert(NodeDistPair::new(tnode.centerid, bcell.distance));
                 }
                 for begin in tnode.child_start..tnode.child_end {
-                    let index = self.tree_roots[begin as usize].centerid;
+                    let index = unsafe { roots.get_unchecked(begin as usize).centerid };
+                    data.prefetch_row(index);
+                }
+                for begin in tnode.child_start..tnode.child_end {
+                    let index = unsafe { roots.get_unchecked(begin as usize).centerid };
                     if let Some(dist) = data.with_row(index, compute_dist) {
                         space.spt_queue.insert(NodeDistPair::new(begin, dist));
                     }
                 }
             }
         }
+    }
+
+    pub fn init_search_trees<T: VectorElement, F>(
+        &self,
+        data: &Dataset<T>,
+        compute_dist: &F,
+        space: &mut WorkSpace,
+    ) where
+        F: Fn(&[T]) -> f32,
+    {
+        let fast = data.fast_view();
+        self.init_search_trees_fast(&fast, compute_dist, space);
+    }
+
+    pub fn search_trees<T: VectorElement, F>(
+        &self,
+        data: &Dataset<T>,
+        compute_dist: &F,
+        space: &mut WorkSpace,
+        limits: i32,
+    ) where
+        F: Fn(&[T]) -> f32,
+    {
+        let fast = data.fast_view();
+        self.search_trees_fast(&fast, compute_dist, space, limits);
     }
 
     pub fn get_priority_id<T: VectorElement, F>(

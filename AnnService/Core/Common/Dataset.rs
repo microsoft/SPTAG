@@ -118,6 +118,142 @@ unsafe fn atomic_copy_store<T: Pod>(src: &[T], dst: *mut T) {
     }
 }
 
+/// Lock-free cached snapshot of a `Dataset<T>` acquired once at the start of a query,
+/// turning every inner-loop `row_ptr` lookup into pure register arithmetic (`0` atomic loads
+/// on the `0..base_rows` fast path, matching C++ `m_pSamples[idx]` / `m_pGraph[idx]`).
+pub struct DatasetFastView<'a, T: Pod> {
+    st: &'a DatasetStorage<T>,
+    base_ptr: *mut T,
+    base_rows: SizeType,
+    total_rows: SizeType,
+    cols: usize,
+}
+
+impl<'a, T: Pod> Copy for DatasetFastView<'a, T> {}
+impl<'a, T: Pod> Clone for DatasetFastView<'a, T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a, T: Pod> DatasetFastView<'a, T> {
+    #[inline]
+    pub fn total_rows(&self) -> SizeType {
+        self.total_rows
+    }
+
+    #[inline]
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    #[inline]
+    fn row_ptr(&self, index: SizeType) -> Option<*mut T> {
+        if index < 0 || index >= self.total_rows {
+            return None;
+        }
+        if index < self.base_rows {
+            if self.cols == 0 {
+                return Some(ptr::NonNull::<T>::dangling().as_ptr());
+            }
+            Some(unsafe { self.base_ptr.add((index as usize) * self.cols) })
+        } else {
+            let inc_idx = (index - self.base_rows) as usize;
+            let blk = inc_idx >> self.st.rows_in_block_ex;
+            let blk_ptr = self.st.inc_blocks.get(blk)?.load(Ordering::Acquire);
+            if blk_ptr.is_null() {
+                return None;
+            }
+            if self.cols == 0 {
+                return Some(ptr::NonNull::<T>::dangling().as_ptr());
+            }
+            let pos = (inc_idx & self.st.rows_in_block_mask) * self.cols;
+            Some(unsafe { (*blk_ptr.add(pos)).get() })
+        }
+    }
+
+    #[inline]
+    pub fn row_raw_const(&self, index: SizeType) -> Option<*const T> {
+        self.row_ptr(index).map(|p| p as *const T)
+    }
+
+    #[inline]
+    pub fn with_row<R>(&self, index: SizeType, f: impl FnOnce(&[T]) -> R) -> Option<R> {
+        let ptr = self.row_ptr(index)?;
+        let slice = unsafe { std::slice::from_raw_parts(ptr as *const T, self.cols) };
+        Some(f(slice))
+    }
+
+    #[inline]
+    pub fn prefetch_row(&self, index: SizeType) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if let Some(ptr) = self.row_ptr(index) {
+                if self.cols > 0 {
+                    unsafe {
+                        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+                        let p = ptr as *const i8;
+                        _mm_prefetch(p, _MM_HINT_T0);
+                        let byte_len = self.cols * std::mem::size_of::<T>();
+                        if byte_len > 64 {
+                            _mm_prefetch(p.add(64), _MM_HINT_T0);
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = index;
+        }
+    }
+}
+
+impl<'a> DatasetFastView<'a, SizeType> {
+    /// Reads `col` of `row` using a single `Relaxed` atomic load directly in place
+    /// (zero stack-buffer copy, 100% ASAN / Rust memory-model race-free with concurrent `AddIndex` updates).
+    #[inline]
+    pub fn load_size_type(&self, row: SizeType, col: usize) -> Option<SizeType> {
+        if col >= self.cols {
+            return None;
+        }
+        let ptr = self.row_ptr(row)?;
+        #[cfg(not(feature = "large-vid"))]
+        unsafe {
+            let cell_ptr = ptr.add(col) as *mut u32;
+            Some(AtomicU32::from_ptr(cell_ptr).load(Ordering::Relaxed) as SizeType)
+        }
+        #[cfg(feature = "large-vid")]
+        unsafe {
+            let cell_ptr = ptr.add(col) as *mut u64;
+            Some(AtomicU64::from_ptr(cell_ptr).load(Ordering::Relaxed) as SizeType)
+        }
+    }
+
+    /// Returns the raw row base pointer so the caller can load `col` slots directly after a single bounds check.
+    #[inline]
+    pub fn row_base_ptr(&self, row: SizeType) -> Option<*mut SizeType> {
+        self.row_ptr(row)
+    }
+
+    /// Unchecked `Relaxed` atomic load from a row base pointer previously obtained from `row_base_ptr`.
+    ///
+    /// # Safety
+    /// `col < self.cols()` and `base_ptr` must come from `self.row_base_ptr(...)`.
+    #[inline]
+    pub unsafe fn load_at_unchecked(base_ptr: *mut SizeType, col: usize) -> SizeType {
+        #[cfg(not(feature = "large-vid"))]
+        {
+            AtomicU32::from_ptr(base_ptr.add(col) as *mut u32).load(Ordering::Relaxed) as SizeType
+        }
+        #[cfg(feature = "large-vid")]
+        {
+            AtomicU64::from_ptr(base_ptr.add(col) as *mut u64).load(Ordering::Relaxed) as SizeType
+        }
+    }
+}
+
 /// Lock-free block-segmented 2D dataset matching `SPTAG::COMMON::Dataset<T>`.
 pub struct Dataset<T: Pod> {
     storage: AtomicPtr<DatasetStorage<T>>,
@@ -310,6 +446,24 @@ impl<T: Pod> Dataset<T> {
     }
 
     #[inline]
+    pub fn fast_view(&self) -> DatasetFastView<'_, T> {
+        let st = self.storage_ref();
+        let inc = st.inc_rows.load(Ordering::Acquire) as SizeType;
+        let base_ptr = if st.base_data.is_empty() {
+            ptr::NonNull::<T>::dangling().as_ptr()
+        } else {
+            st.base_data[0].get()
+        };
+        DatasetFastView {
+            st,
+            base_ptr,
+            base_rows: st.rows,
+            total_rows: st.rows + inc,
+            cols: st.cols.max(0) as usize,
+        }
+    }
+
+    #[inline]
     pub fn rows(&self) -> SizeType {
         let st = self.storage_ref();
         st.rows + (st.inc_rows.load(Ordering::Acquire) as SizeType)
@@ -367,6 +521,32 @@ impl<T: Pod> Dataset<T> {
         Some(out)
     }
 
+    /// Issues an L1 temporal cache prefetch (`_MM_HINT_T0`) for the start of `row = index`.
+    #[inline]
+    pub fn prefetch_row(&self, index: SizeType) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let st = self.storage_ref();
+            if let Some((ptr, cols)) = Self::row_ptr(st, index) {
+                if cols > 0 {
+                    unsafe {
+                        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+                        let p = ptr as *const i8;
+                        _mm_prefetch(p, _MM_HINT_T0);
+                        let byte_len = cols * std::mem::size_of::<T>();
+                        if byte_len > 64 {
+                            _mm_prefetch(p.add(64), _MM_HINT_T0);
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = index;
+        }
+    }
+
     /// Zero-copy slice borrow for immutable / write-once vector datasets (`samples`, `HeadVectors`).
     #[inline]
     pub fn with_row<R>(&self, index: SizeType, f: impl FnOnce(&[T]) -> R) -> Option<R> {
@@ -374,6 +554,19 @@ impl<T: Pod> Dataset<T> {
         let (ptr, cols) = Self::row_ptr(st, index)?;
         let slice = unsafe { std::slice::from_raw_parts(ptr as *const T, cols) };
         Some(f(slice))
+    }
+
+    /// Lock-free inline row read into a stack buffer of up to `N` elements without heap allocation.
+    #[inline]
+    pub fn read_row_stack<const N: usize>(&self, index: SizeType, fill: T) -> Option<([T; N], usize)> {
+        let st = self.storage_ref();
+        let (ptr, cols) = Self::row_ptr(st, index)?;
+        let mut buf = [fill; N];
+        let n = cols.min(N);
+        unsafe {
+            atomic_copy_load(ptr, &mut buf[..n]);
+        }
+        Some((buf, n))
     }
 
     /// Sharded per-row atomic read-modify-write (never blocks other rows or readers).

@@ -151,6 +151,7 @@ name = "TiKVIOTest"
 path = "Test/src/TiKVIOTest.rs"
 
 [dependencies]
+libc = "0.2"
 parking_lot = "0.12"
 dashmap = "6.1"
 rayon = "1.10"

@@ -45,10 +45,19 @@ pub trait SpannParentOps: Send + Sync {
     fn prepare_db(&self, layer: usize) -> SptagResult<Arc<dyn KeyValueIO>>;
 
     fn top_index(&self) -> Option<Arc<dyn VectorIndex>>;
+    fn set_top_index(&self, _idx: Option<Arc<dyn VectorIndex>>) {}
     fn get_top_sample_bytes(&self, local_or_global_vid: SizeType, by_global_id: bool) -> Option<Vec<u8>>;
 
     fn contain_sample_in_layer(&self, vid: SizeType, layer: usize) -> bool;
     fn get_head_index_mapping(&self, to_layer: usize) -> SptagResult<Vec<SizeType>>;
+
+    /// Returns a snapshot of every `top_local_to_global_id` slot (`len == top_local_to_global_id.rows()`,
+    /// including `-1` for deleted local head slots) so `head_id_file` stays 1:1 indexed by `HeadIndex` local VIDs.
+    fn snapshot_top_local_to_global_slots(&self) -> Vec<SizeType> {
+        self.get_head_index_mapping(usize::MAX).unwrap_or_default()
+    }
+
+    fn replace_top_local_to_global_slots(&self, _new_slots: &[SizeType]) {}
 
     fn add_head_index(
         &self,

@@ -9,7 +9,7 @@ use crate::Core::Common::labelset::{InvalidIDBehavior, LabelSet};
 use crate::Core::mem_metadata::MemMetadataSet;
 use crate::Core::Common::workspace::{
     normalize_slice_exact, prepare_query_quantized_target, query_add_point, query_sort_result,
-    query_worst_dist, FilterFn, NodeDistPair, WorkSpace, WorkSpacePool,
+    results_add_point, results_worst_dist, FilterFn, NodeDistPair, WorkSpace, WorkSpacePool,
 };
 use parking_lot::{Mutex, RwLock};
 use crate::Core::{
@@ -476,25 +476,24 @@ impl<T: VectorElement> BktInner<T> {
             prepare_query_quantized_target(query, qr);
         }
 
-        let eval_bytes: Vec<u8> = query
-            .quantized_target
-            .as_ref()
-            .cloned()
-            .unwrap_or_else(|| query.target.clone());
+        let QueryResult {
+            ref target,
+            ref quantized_target,
+            ref mut results,
+            result_num,
+            ..
+        } = *query;
+        let eval_bytes: &[u8] = quantized_target.as_deref().unwrap_or(target);
 
-        let (num_init_pivots, num_other_pivots, max_dist_ratio, method) = {
-            let p = self.params.read();
-            (
-                p.num_initial_dynamic_pivots,
-                p.num_other_dynamic_pivots,
-                p.max_dist_ratio,
-                p.dist_calc_method,
-            )
-        };
+        let p = self.params.load();
+        let num_init_pivots = p.num_initial_dynamic_pivots;
+        let num_other_pivots = p.num_other_dynamic_pivots;
+        let max_dist_ratio = p.max_dist_ratio;
+        let method = p.dist_calc_method;
 
         let check_deleted = self.deleted_id.count() > 0 && !search_deleted;
         let meta_opt = if filter_fn.is_some() {
-            self.metadata.read().clone()
+            self.metadata.load().as_ref()
         } else {
             None
         };
@@ -503,7 +502,7 @@ impl<T: VectorElement> BktInner<T> {
             let Some(f) = filter_fn else {
                 return true;
             };
-            if let Some(m) = &meta_opt {
+            if let Some(m) = meta_opt {
                 let bytes = m.get_metadata(vid).unwrap_or_default();
                 f(&bytes)
             } else {
@@ -520,37 +519,67 @@ impl<T: VectorElement> BktInner<T> {
         };
 
         let fast_fn = crate::Core::Common::select_distance_fn::<T>(method);
+        let eval_typed: &[T] = if q_ref.is_none() {
+            bytemuck::cast_slice(eval_bytes)
+        } else {
+            &[]
+        };
         let dist_fn = |stored_row: &[T]| -> f32 {
             if let Some(q) = q_ref {
                 let yb = bytemuck::cast_slice(stored_row);
                 match method {
-                    DistCalcMethod::L2 => q.l2_distance(&eval_bytes, yb),
-                    _ => q.cosine_distance(&eval_bytes, yb),
+                    DistCalcMethod::L2 => q.l2_distance(eval_bytes, yb),
+                    _ => q.cosine_distance(eval_bytes, yb),
                 }
             } else {
-                let xs: &[T] = bytemuck::cast_slice(&eval_bytes);
-                fast_fn(xs, stored_row)
+                fast_fn(eval_typed, stored_row)
             }
         };
 
-        let tree_guard = self.trees.read();
-        tree_guard.init_search_trees(&self.samples, &dist_fn, space);
-        tree_guard.search_trees(&self.samples, &dist_fn, space, num_init_pivots);
-
-        let nb_size = self.graph.neighborhood_size().max(1) as usize;
+        let samples_view = self.samples.fast_view();
+        let graph_view = self.graph.dataset().fast_view();
+        let nb_size = (self.graph.neighborhood_size().max(1) as usize).min(graph_view.cols());
+        if nb_size == 0 {
+            query_sort_result(query);
+            return;
+        }
         let check_pos = nb_size - 1;
-        let mut neighbor_buf = vec![-1 as SizeType; nb_size];
+        let total_samples = samples_view.total_rows();
+        let raw_dist_fn = crate::Core::Common::select_distance_bytes_fn(T::VALUE_TYPE, method);
+        let eval_ptr = eval_bytes.as_ptr();
+        let feat_dim = samples_view.cols();
+
+        let tree_guard = self.trees.load();
+        tree_guard.init_search_trees_fast(&samples_view, &dist_fn, space);
+        tree_guard.search_trees_fast(&samples_view, &dist_fn, space, num_init_pivots);
+
         let mut best_accepted_dist = MAX_DIST;
-        let total_samples = self.samples.rows();
 
         while let Some(gnode) = space.ng_queue.pop() {
             let tmp_node = gnode.node;
             if tmp_node < 0 || tmp_node >= total_samples {
                 continue;
             }
-            neighbor_buf.fill(-1);
-            if !self.graph.read_neighbors(tmp_node, &mut neighbor_buf) {
+            let Some(node_base_ptr) = graph_view.row_base_ptr(tmp_node) else {
                 continue;
+            };
+
+            // Zero-copy neighbor prefetch (matching `BKTIndex.cpp:309-316`):
+            // read neighbor IDs in-place via single `Relaxed` atomic loads with zero stack buffer copy!
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+                _mm_prefetch(node_base_ptr as *const i8, _MM_HINT_T0);
+                for col in 0..=check_pos {
+                    let future_node = crate::Core::Common::DatasetFastView::load_at_unchecked(
+                        node_base_ptr,
+                        col,
+                    );
+                    if future_node < 0 {
+                        break;
+                    }
+                    samples_view.prefetch_row(future_node);
+                }
             }
 
             if max_dist_ratio > 0.0 && best_accepted_dist < MAX_DIST {
@@ -561,8 +590,13 @@ impl<T: VectorElement> BktInner<T> {
                 }
             }
 
-            if gnode.distance <= query_worst_dist(query) {
-                let check_node = neighbor_buf[check_pos];
+            if gnode.distance <= results_worst_dist(results) {
+                let check_node = unsafe {
+                    crate::Core::Common::DatasetFastView::load_at_unchecked(
+                        node_base_ptr,
+                        check_pos,
+                    )
+                };
                 if check_node < -1 {
                     let latest_trees = self.trees.load();
                     let tnode_idx = (-2 - check_node) as usize;
@@ -576,7 +610,8 @@ impl<T: VectorElement> BktInner<T> {
                             if gnode.distance < best_accepted_dist {
                                 best_accepted_dist = gnode.distance;
                             }
-                            let added = query_add_point(query, tmp_node, gnode.distance);
+                            let added =
+                                results_add_point(results, result_num, tmp_node, gnode.distance);
                             if !search_duplicated || !added {
                                 stop_dup = true;
                             }
@@ -595,7 +630,12 @@ impl<T: VectorElement> BktInner<T> {
                                     if gnode.distance < best_accepted_dist {
                                         best_accepted_dist = gnode.distance;
                                     }
-                                    let added = query_add_point(query, cand_id, gnode.distance);
+                                    let added = results_add_point(
+                                        results,
+                                        result_num,
+                                        cand_id,
+                                        gnode.distance,
+                                    );
                                     if !search_duplicated || !added {
                                         break;
                                     }
@@ -607,7 +647,7 @@ impl<T: VectorElement> BktInner<T> {
                     if gnode.distance < best_accepted_dist {
                         best_accepted_dist = gnode.distance;
                     }
-                    query_add_point(query, tmp_node, gnode.distance);
+                    results_add_point(results, result_num, tmp_node, gnode.distance);
                 }
             } else if is_live(tmp_node) {
                 if gnode.distance > space.results.worst()
@@ -618,29 +658,63 @@ impl<T: VectorElement> BktInner<T> {
                 }
             }
 
-            for &nn_index in &neighbor_buf[..=check_pos] {
-                if nn_index < 0 {
-                    break;
+            if let Some(q) = q_ref {
+                for col in 0..=check_pos {
+                    let nn_index = unsafe {
+                        crate::Core::Common::DatasetFastView::load_at_unchecked(node_base_ptr, col)
+                    };
+                    if nn_index < 0 {
+                        break;
+                    }
+                    if nn_index >= total_samples || space.check_and_set(nn_index) {
+                        continue;
+                    }
+                    if let Some(yb_ptr) = samples_view.row_raw_const(nn_index) {
+                        let yb = unsafe {
+                            std::slice::from_raw_parts(
+                                yb_ptr as *const u8,
+                                feat_dim * std::mem::size_of::<T>(),
+                            )
+                        };
+                        let distance2leaf = match method {
+                            DistCalcMethod::L2 => q.l2_distance(eval_bytes, yb),
+                            _ => q.cosine_distance(eval_bytes, yb),
+                        };
+                        space.number_of_checked_leaves += 1;
+                        if space.results.insert(distance2leaf) {
+                            space
+                                .ng_queue
+                                .insert(NodeDistPair::new(nn_index, distance2leaf));
+                        }
+                    }
                 }
-                if nn_index >= total_samples {
-                    continue;
-                }
-                if space.check_and_set(nn_index) {
-                    continue;
-                }
-                if let Some(distance2leaf) = self.samples.with_row(nn_index, &dist_fn) {
-                    space.number_of_checked_leaves += 1;
-                    if space.results.insert(distance2leaf) {
-                        space
-                            .ng_queue
-                            .insert(NodeDistPair::new(nn_index, distance2leaf));
+            } else {
+                for col in 0..=check_pos {
+                    let nn_index = unsafe {
+                        crate::Core::Common::DatasetFastView::load_at_unchecked(node_base_ptr, col)
+                    };
+                    if nn_index < 0 {
+                        break;
+                    }
+                    if nn_index >= total_samples || space.check_and_set(nn_index) {
+                        continue;
+                    }
+                    if let Some(row_ptr) = samples_view.row_raw_const(nn_index) {
+                        let distance2leaf =
+                            unsafe { raw_dist_fn(eval_ptr, row_ptr as *const u8, feat_dim) };
+                        space.number_of_checked_leaves += 1;
+                        if space.results.insert(distance2leaf) {
+                            space
+                                .ng_queue
+                                .insert(NodeDistPair::new(nn_index, distance2leaf));
+                        }
                     }
                 }
             }
 
             if space.ng_queue.top().distance > space.spt_queue.top().distance {
                 let next_limit = num_other_pivots + space.number_of_checked_leaves;
-                tree_guard.search_trees(&self.samples, &dist_fn, space, next_limit);
+                tree_guard.search_trees_fast(&samples_view, &dist_fn, space, next_limit);
             }
         }
 
@@ -717,9 +791,16 @@ impl<T: VectorElement> BktInner<T> {
             if tmp_node < 0 || tmp_node >= total_samples {
                 continue;
             }
-            neighbor_buf.fill(-1);
             if !self.graph.read_neighbors(tmp_node, &mut neighbor_buf) {
                 continue;
+            }
+            for &future_node in &neighbor_buf[..=check_pos] {
+                if future_node < 0 {
+                    break;
+                }
+                if future_node < total_samples {
+                    self.samples.prefetch_row(future_node);
+                }
             }
 
             if is_live(tmp_node) {
@@ -2193,12 +2274,23 @@ impl<T: VectorElement> VectorIndex for BktIndex<T> {
     }
 
     fn save_index_to_folder(&self, folder: &Path) -> SptagResult<()> {
+        self.save_index_to_folder_with_mapping(folder, None)
+    }
+
+    fn save_index_to_folder_with_mapping(
+        &self,
+        folder: &Path,
+        old_to_new: Option<&mut Vec<SizeType>>,
+    ) -> SptagResult<()> {
         if !self.is_ready() || self.get_num_samples() - self.get_num_deleted() <= 0 {
             return Err(ErrorCode::EmptyIndex);
         }
         if self.need_refine() {
-            let refined = self.refine_index_typed(None)?;
+            let refined = self.refine_index_typed(old_to_new)?;
             return refined.save_index_to_folder(folder);
+        }
+        if let Some(out) = old_to_new {
+            out.clear();
         }
 
         fs::create_dir_all(folder).map_err(|_| ErrorCode::FailedCreateFile)?;

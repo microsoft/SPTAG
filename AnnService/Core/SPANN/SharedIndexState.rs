@@ -11,8 +11,7 @@ use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use crate::Core::{
     BasicResult, BasicVectorSet, Dataset, DimensionType, DistCalcMethod, ErrorCode, IQuantizer,
-    KeyValueIO, MetadataSet, OptHashPosVector, QueryResult, ReadMostly, SizeType, SptagResult,
-    Storage, VectorElement, VectorIndex, VectorValueType, VersionReadPolicy, WorkSpacePool,
+    KeyValueIO, MetadataSet, QueryResult, ReadMostly, SizeType, SptagResult, Storage, VectorElement, VectorIndex, VectorValueType, VersionReadPolicy, WorkSpacePool,
     PAGE_SIZE, PAGE_SIZE_EX,
 };
 use crate::Core::Graph::{prepare_query_quantized_target, query_add_point, query_sort_result};
@@ -163,14 +162,16 @@ impl<T: VectorElement> SharedIndexState<T> {
     }
 
     pub fn rent_extra_workspace(&self) -> ExtraWorkSpace {
-        if self.workspace_pool.available() > 0 {
-            let mut ws = self.workspace_pool.rent();
-            self.init_workspace(&mut ws, true);
-            ws
-        } else {
-            let mut ws = ExtraWorkSpace::default();
-            self.init_workspace(&mut ws, false);
-            ws
+        match self.workspace_pool.try_rent() {
+            Some(mut ws) => {
+                self.init_workspace(&mut ws, true);
+                ws
+            }
+            None => {
+                let mut ws = ExtraWorkSpace::default();
+                self.init_workspace(&mut ws, false);
+                ws
+            }
         }
     }
 
@@ -241,8 +242,6 @@ impl<T: VectorElement> SharedIndexState<T> {
         }
 
         let g = self.options.load();
-        let max_check = g.max_check.max(16);
-        let hash_exp = g.hash_exp.max(0) as usize;
         let internal_num = g.search_internal_result_num.max(1) as usize;
         let storage = g.storage;
         let quantizer = self.quantizer.load();
@@ -258,7 +257,6 @@ impl<T: VectorElement> SharedIndexState<T> {
             }
         };
 
-        let mut result_dedup = OptHashPosVector::with_init(max_check as SizeType, hash_exp);
         let mut local_results = QueryResult::new(&query.target, internal_num, query.with_meta);
         local_results.quantized_target = query.quantized_target.clone();
         if let Some(ref q) = quantizer {
@@ -319,20 +317,30 @@ impl<T: VectorElement> SharedIndexState<T> {
             }
         }
 
-        // Re-insert head candidates that are still alive in `to_layer` (prevents returning
-        // deleted base VIDs that still serve as routing centroids in an upper head layer).
+        // Re-insert head candidates that are still alive in `to_layer` only if not already
+        // evaluated inside `to_layer` postings (`ex_ws.deduper`), eliminating a 2 MB per-query `OptHashPosVector` alloc!
         if !head_candidates.is_empty() {
             if storage == Storage::STATIC {
                 for head in &head_candidates {
-                    query_add_point(&mut local_results, head.vid, head.dist);
+                    if !ex_ws.deduper.check_and_set(head.vid) {
+                        query_add_point(&mut local_results, head.vid, head.dist);
+                    }
                 }
             } else {
-                let head_ids: Vec<SizeType> = head_candidates.iter().map(|h| h.vid).collect();
-                let alive_flags =
-                    searchers[to_layer].contain_samples(&head_ids, ex_ws.version_read_policy);
-                for (head, &alive) in head_candidates.iter().zip(alive_flags.iter()) {
-                    if alive != 0 {
-                        query_add_point(&mut local_results, head.vid, head.dist);
+                let mut unchecked_heads: Vec<BasicResult> = Vec::new();
+                for head in &head_candidates {
+                    if !ex_ws.deduper.check_and_set(head.vid) {
+                        unchecked_heads.push(head.clone());
+                    }
+                }
+                if !unchecked_heads.is_empty() {
+                    let head_ids: Vec<SizeType> = unchecked_heads.iter().map(|h| h.vid).collect();
+                    let alive_flags =
+                        searchers[to_layer].contain_samples(&head_ids, ex_ws.version_read_policy);
+                    for (head, &alive) in unchecked_heads.iter().zip(alive_flags.iter()) {
+                        if alive != 0 {
+                            query_add_point(&mut local_results, head.vid, head.dist);
+                        }
                     }
                 }
             }
@@ -345,9 +353,6 @@ impl<T: VectorElement> SharedIndexState<T> {
         for i in 0..internal_num.min(local_results.results.len()) {
             let res = &local_results.results[i];
             if res.vid == -1 {
-                continue;
-            }
-            if result_dedup.check_and_set(res.vid) {
                 continue;
             }
             query_add_point(query, res.vid, res.dist);
@@ -662,6 +667,10 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
         self.top_index.read().clone()
     }
 
+    fn set_top_index(&self, idx: Option<Arc<dyn VectorIndex>>) {
+        self.top_index.store(idx);
+    }
+
     fn get_top_sample_bytes(
         &self,
         local_or_global_vid: SizeType,
@@ -718,6 +727,38 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
             }
         }
         Ok(gids)
+    }
+
+    fn snapshot_top_local_to_global_slots(&self) -> Vec<SizeType> {
+        let _wg = self.top_local_to_global_write_lock.lock();
+        let rows = self.top_local_to_global_id.rows();
+        let mut slots = Vec::with_capacity(rows.max(0) as usize);
+        for i in 0..rows {
+            slots.push(
+                self.top_local_to_global_id
+                    .with_row(i, |r| r[0])
+                    .unwrap_or(-1),
+            );
+        }
+        slots
+    }
+
+    fn replace_top_local_to_global_slots(&self, new_slots: &[SizeType]) {
+        let _wg = self.top_local_to_global_write_lock.lock();
+        let opts = self.options.read();
+        self.top_local_to_global_id.initialize(
+            new_slots.len() as SizeType,
+            1,
+            opts.dataset_rows_in_block,
+            opts.dataset_capacity,
+            Some(new_slots),
+        );
+        self.top_global_to_local_id.clear();
+        for (i, &gid) in new_slots.iter().enumerate() {
+            if gid >= 0 {
+                self.top_global_to_local_id.insert(gid, i as SizeType);
+            }
+        }
     }
 
     fn add_head_index(
@@ -942,6 +983,10 @@ impl<T: VectorElement> SpannParentOps for WeakParentOps<T> {
         self.top_index.load().clone()
     }
 
+    fn set_top_index(&self, idx: Option<Arc<dyn VectorIndex>>) {
+        self.top_index.store(idx);
+    }
+
     fn get_top_sample_bytes(
         &self,
         local_or_global_vid: SizeType,
@@ -960,6 +1005,18 @@ impl<T: VectorElement> SpannParentOps for WeakParentOps<T> {
         self.upgrade()
             .ok_or(ErrorCode::EmptyIndex)?
             .get_head_index_mapping(to_layer)
+    }
+
+    fn snapshot_top_local_to_global_slots(&self) -> Vec<SizeType> {
+        self.upgrade()
+            .map(|s| s.snapshot_top_local_to_global_slots())
+            .unwrap_or_default()
+    }
+
+    fn replace_top_local_to_global_slots(&self, new_slots: &[SizeType]) {
+        if let Some(s) = self.upgrade() {
+            s.replace_top_local_to_global_slots(new_slots);
+        }
     }
 
     fn add_head_index(

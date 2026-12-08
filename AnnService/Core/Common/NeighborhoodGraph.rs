@@ -225,6 +225,12 @@ impl NeighborhoodGraph {
         self.graph_data.read_row_into(node, dst)
     }
 
+    /// Prefetches the neighbor list cache lines for `node` into L1 (`_MM_HINT_T0`).
+    #[inline]
+    pub fn prefetch_node(&self, node: SizeType) {
+        self.graph_data.prefetch_row(node);
+    }
+
     pub fn update(&self, row: SizeType, col: DimensionType, val: SizeType) {
         let _guard = self.data_update_lock.get(row).lock();
         self.graph_data.with_row_mut(row, |r| {

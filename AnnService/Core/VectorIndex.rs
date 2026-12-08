@@ -117,6 +117,37 @@ pub trait KeyValueIO: Send + Sync {
     fn get(&self, key: SizeType, timeout: Duration) -> SptagResult<Option<Vec<u8>>>;
 
     fn multi_get(&self, keys: &[SizeType], timeout: Duration) -> SptagResult<Vec<Option<Vec<u8>>>>;
+
+    /// Zero-allocation batch read into caller-owned reusable `buffers` (`lengths[i] = Some(n)` on hit, `None` on miss).
+    /// `FileIO` overrides this to submit a single batched `O_DIRECT` `libaio` (`io_submit` / `io_getevents`) request
+    /// across all postings directly into 4096-byte-aligned workspace buffers.
+    fn multi_get_into(
+        &self,
+        keys: &[SizeType],
+        buffers: &mut [Vec<u8>],
+        lengths: &mut Vec<Option<usize>>,
+        timeout: Duration,
+    ) -> SptagResult<()> {
+        let res = self.multi_get(keys, timeout)?;
+        lengths.clear();
+        lengths.reserve(res.len());
+        for (i, opt) in res.into_iter().enumerate() {
+            match opt {
+                Some(bytes) => {
+                    let n = bytes.len();
+                    if i < buffers.len() {
+                        if buffers[i].len() < n {
+                            buffers[i].resize(n, 0);
+                        }
+                        buffers[i][..n].copy_from_slice(&bytes);
+                    }
+                    lengths.push(Some(n));
+                }
+                None => lengths.push(None),
+            }
+        }
+        Ok(())
+    }
     fn multi_get_str(&self, keys: &[String], timeout: Duration) -> SptagResult<Vec<Option<Vec<u8>>>> {
         keys.iter().map(|k| self.get_str(k, timeout)).collect()
     }
@@ -280,6 +311,19 @@ pub trait VectorIndex: Send + Sync {
     fn get_metadata(&self) -> Option<Arc<dyn MetadataSet>>;
 
     fn save_index_to_folder(&self, folder: &Path) -> SptagResult<()>;
+
+    /// Saves the index to `folder`, optionally populating `old_to_new` (`reverse_indices`)
+    /// when `need_refine()` compacts deleted slots during save (matching C++ `VectorIndex::SaveIndex(folder, &mapping)`).
+    fn save_index_to_folder_with_mapping(
+        &self,
+        folder: &Path,
+        old_to_new: Option<&mut Vec<SizeType>>,
+    ) -> SptagResult<()> {
+        if let Some(out) = old_to_new {
+            out.clear();
+        }
+        self.save_index_to_folder(folder)
+    }
 }
 
 pub trait SeekableReadWrite: Read + Write + Seek + Send + Sync {}

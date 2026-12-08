@@ -1591,6 +1591,117 @@ pub fn compute_distance_bytes(
     }
 }
 
+pub type RawBytesDistanceFn = unsafe fn(*const u8, *const u8, usize) -> f32;
+
+unsafe fn zero_bytes_dist(_px: *const u8, _py: *const u8, _len: usize) -> f32 {
+    0.0
+}
+
+/// Pre-selects a branch-free raw byte-pointer SIMD distance function (`AVX-512` / `AVX2` / `SSE2` / scalar)
+/// once outside hot loops, eliminating per-vector ISA and `(ValueType, DistCalcMethod)` dispatch.
+#[inline]
+pub fn select_distance_bytes_fn(vt: VectorValueType, method: DistCalcMethod) -> RawBytesDistanceFn {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f = cpu_features();
+        if f.has_avx512() {
+            return match (vt, method) {
+                (VectorValueType::Int8, DistCalcMethod::L2) => avx512::l2_i8_ptr,
+                (VectorValueType::UInt8, DistCalcMethod::L2) => avx512::l2_u8_ptr,
+                (VectorValueType::Int16, DistCalcMethod::L2) => avx512::l2_i16_ptr,
+                (VectorValueType::Float, DistCalcMethod::L2) => avx512::l2_f32_ptr,
+                (
+                    VectorValueType::Int8,
+                    DistCalcMethod::Cosine | DistCalcMethod::InnerProduct,
+                ) => avx512::cosine_i8_ptr,
+                (
+                    VectorValueType::UInt8,
+                    DistCalcMethod::Cosine | DistCalcMethod::InnerProduct,
+                ) => avx512::cosine_u8_ptr,
+                (
+                    VectorValueType::Int16,
+                    DistCalcMethod::Cosine | DistCalcMethod::InnerProduct,
+                ) => avx512::cosine_i16_ptr,
+                (
+                    VectorValueType::Float,
+                    DistCalcMethod::Cosine | DistCalcMethod::InnerProduct,
+                ) => avx512::cosine_f32_ptr,
+                _ => zero_bytes_dist,
+            };
+        }
+        if f.has_avx2_fma() {
+            return match (vt, method) {
+                (VectorValueType::Int8, DistCalcMethod::L2) => avx2::l2_i8_ptr,
+                (VectorValueType::UInt8, DistCalcMethod::L2) => avx2::l2_u8_ptr,
+                (VectorValueType::Int16, DistCalcMethod::L2) => avx2::l2_i16_ptr,
+                (VectorValueType::Float, DistCalcMethod::L2) => avx2::l2_f32_ptr,
+                (
+                    VectorValueType::Int8,
+                    DistCalcMethod::Cosine | DistCalcMethod::InnerProduct,
+                ) => avx2::cosine_i8_ptr,
+                (
+                    VectorValueType::UInt8,
+                    DistCalcMethod::Cosine | DistCalcMethod::InnerProduct,
+                ) => avx2::cosine_u8_ptr,
+                (
+                    VectorValueType::Int16,
+                    DistCalcMethod::Cosine | DistCalcMethod::InnerProduct,
+                ) => avx2::cosine_i16_ptr,
+                (
+                    VectorValueType::Float,
+                    DistCalcMethod::Cosine | DistCalcMethod::InnerProduct,
+                ) => avx2::cosine_f32_ptr,
+                _ => zero_bytes_dist,
+            };
+        }
+        if f.has_sse2() {
+            return match (vt, method) {
+                (VectorValueType::Int8, DistCalcMethod::L2) => sse2::l2_i8_ptr,
+                (VectorValueType::UInt8, DistCalcMethod::L2) => sse2::l2_u8_ptr,
+                (VectorValueType::Int16, DistCalcMethod::L2) => sse2::l2_i16_ptr,
+                (VectorValueType::Float, DistCalcMethod::L2) => sse2::l2_f32_ptr,
+                (
+                    VectorValueType::Int8,
+                    DistCalcMethod::Cosine | DistCalcMethod::InnerProduct,
+                ) => sse2::cosine_i8_ptr,
+                (
+                    VectorValueType::UInt8,
+                    DistCalcMethod::Cosine | DistCalcMethod::InnerProduct,
+                ) => sse2::cosine_u8_ptr,
+                (
+                    VectorValueType::Int16,
+                    DistCalcMethod::Cosine | DistCalcMethod::InnerProduct,
+                ) => sse2::cosine_i16_ptr,
+                (
+                    VectorValueType::Float,
+                    DistCalcMethod::Cosine | DistCalcMethod::InnerProduct,
+                ) => sse2::cosine_f32_ptr,
+                _ => zero_bytes_dist,
+            };
+        }
+    }
+
+    match (vt, method) {
+        (VectorValueType::Int8, DistCalcMethod::L2) => raw_scalar::l2_i8_ptr,
+        (VectorValueType::UInt8, DistCalcMethod::L2) => raw_scalar::l2_u8_ptr,
+        (VectorValueType::Int16, DistCalcMethod::L2) => raw_scalar::l2_i16_ptr,
+        (VectorValueType::Float, DistCalcMethod::L2) => raw_scalar::l2_f32_ptr,
+        (VectorValueType::Int8, DistCalcMethod::Cosine | DistCalcMethod::InnerProduct) => {
+            raw_scalar::cosine_i8_ptr
+        }
+        (VectorValueType::UInt8, DistCalcMethod::Cosine | DistCalcMethod::InnerProduct) => {
+            raw_scalar::cosine_u8_ptr
+        }
+        (VectorValueType::Int16, DistCalcMethod::Cosine | DistCalcMethod::InnerProduct) => {
+            raw_scalar::cosine_i16_ptr
+        }
+        (VectorValueType::Float, DistCalcMethod::Cosine | DistCalcMethod::InnerProduct) => {
+            raw_scalar::cosine_f32_ptr
+        }
+        _ => zero_bytes_dist,
+    }
+}
+
 /// Converts cosine similarity in `[-1, 1]` to SPTAG distance, matching `DistanceUtils::ConvertCosineSimilarityToDistance`.
 #[inline]
 pub fn convert_cosine_similarity_to_distance<T: VectorElement>(cs: f32) -> f32 {

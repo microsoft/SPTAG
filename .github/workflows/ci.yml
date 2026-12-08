@@ -17,10 +17,10 @@ jobs:
   documentation:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         env:
           GIT_LFS_SKIP_SMUDGE: '1'
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
       - name: Test documentation checker
@@ -41,12 +41,12 @@ jobs:
     env:
       RUSTFLAGS: '-D warnings'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         env:
           GIT_LFS_SKIP_SMUDGE: '1'
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
       - name: Build release binaries and test suites
@@ -77,13 +77,13 @@ jobs:
       ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1:strict_string_checks=1'
       RUSTFLAGS: '-Zsanitizer=address'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         env:
           GIT_LFS_SKIP_SMUDGE: '1'
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
         with:
           components: rust-src
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: nightly-asan
       - name: Run core, concurrent, and visibility suites under AddressSanitizer
@@ -107,11 +107,11 @@ jobs:
           - name: rabitq
             suites: '--only-suite RaBitQQuantizerTest --only-suite ReconstructIndexSimilarityTest'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         env:
           GIT_LFS_SKIP_SMUDGE: '1'
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build SPTAGTest and feature suites (${{ matrix.name }})
         run: |
           cargo build --release --bin SPTAGTest
@@ -127,7 +127,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository with history
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         env:
           GIT_LFS_SKIP_SMUDGE: '1'
         with:
@@ -166,7 +166,7 @@ jobs:
 
       - name: Upload verified SIFT10M performance summary
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sift10m-perf-evidence-report
           path: |
@@ -189,7 +189,7 @@ jobs:
       NEEDS_JSON: ${{ toJSON(needs) }}
     steps:
       - name: Checkout PR head
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         env:
           GIT_LFS_SKIP_SMUDGE: '1'
         with:
@@ -197,7 +197,7 @@ jobs:
           fetch-depth: 0
 
       - name: Checkout target base branch for trusted policy baseline
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         env:
           GIT_LFS_SKIP_SMUDGE: '1'
         with:
@@ -206,7 +206,7 @@ jobs:
 
       - name: Set up Node.js and GitHub Copilot CLI
         if: ${{ vars.AI_MERGE_API_URL == '' }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
 
@@ -215,7 +215,7 @@ jobs:
         run: npm install -g @github/copilot
 
       - name: Download benchmark artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         continue-on-error: true
         with:
           name: sift10m-perf-evidence-report
@@ -263,7 +263,7 @@ jobs:
 
       - name: Upload AI merge audit verdict
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ai-merge-verdict
           path: |

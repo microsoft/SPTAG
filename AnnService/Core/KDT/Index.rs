@@ -526,22 +526,42 @@ impl<T: VectorElement> KdtInner<T> {
             }
         };
 
+        let samples_view = self.samples.fast_view();
+        let graph_view = self.graph.dataset().fast_view();
+        let nb_size = (self.graph.neighborhood_size().max(1) as usize).min(graph_view.cols());
+        if nb_size == 0 {
+            query_sort_result(query);
+            return;
+        }
+        let total_samples = samples_view.total_rows();
+
         let tree_guard = self.trees.read();
         tree_guard.init_search_trees(&self.samples, &target_q_vec, &dist_fn, space);
         tree_guard.search_trees(&self.samples, &target_q_vec, &dist_fn, space, num_init_pivots);
 
-        let nb_size = self.graph.neighborhood_size().max(1) as usize;
-        let mut neighbor_buf = vec![-1 as SizeType; nb_size];
         let mut best_accepted_dist = MAX_DIST;
-        let total_samples = self.samples.rows();
 
         while let Some(gnode) = space.ng_queue.pop() {
             if gnode.node < 0 || gnode.node >= total_samples {
                 continue;
             }
-            neighbor_buf.fill(-1);
-            if !self.graph.read_neighbors(gnode.node, &mut neighbor_buf) {
+            let Some(node_base_ptr) = graph_view.row_base_ptr(gnode.node) else {
                 continue;
+            };
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+                _mm_prefetch(node_base_ptr as *const i8, _MM_HINT_T0);
+                for col in 0..nb_size {
+                    let future_node = crate::Core::Common::DatasetFastView::load_at_unchecked(
+                        node_base_ptr,
+                        col,
+                    );
+                    if future_node < 0 {
+                        break;
+                    }
+                    samples_view.prefetch_row(future_node);
+                }
             }
 
             if max_dist_ratio > 0.0 && best_accepted_dist < MAX_DIST {
@@ -574,7 +594,10 @@ impl<T: VectorElement> KdtInner<T> {
             let upper_bound = query_worst_dist(query).max(gnode.distance);
             let mut local_opt = true;
 
-            for &nn_index in &neighbor_buf {
+            for col in 0..nb_size {
+                let nn_index = unsafe {
+                    crate::Core::Common::DatasetFastView::load_at_unchecked(node_base_ptr, col)
+                };
                 if nn_index < 0 {
                     break;
                 }
@@ -584,7 +607,7 @@ impl<T: VectorElement> KdtInner<T> {
                 if space.check_and_set(nn_index) {
                     continue;
                 }
-                if let Some(distance2leaf) = self.samples.with_row(nn_index, &dist_fn) {
+                if let Some(distance2leaf) = samples_view.with_row(nn_index, &dist_fn) {
                     if distance2leaf <= upper_bound {
                         local_opt = false;
                     }
@@ -2084,12 +2107,23 @@ impl<T: VectorElement> VectorIndex for KdtIndex<T> {
     }
 
     fn save_index_to_folder(&self, folder: &Path) -> SptagResult<()> {
+        self.save_index_to_folder_with_mapping(folder, None)
+    }
+
+    fn save_index_to_folder_with_mapping(
+        &self,
+        folder: &Path,
+        old_to_new: Option<&mut Vec<SizeType>>,
+    ) -> SptagResult<()> {
         if !self.is_ready() || self.get_num_samples() - self.get_num_deleted() <= 0 {
             return Err(ErrorCode::EmptyIndex);
         }
         if self.need_refine() {
-            let refined = self.refine_index_typed(None)?;
+            let refined = self.refine_index_typed(old_to_new)?;
             return refined.save_index_to_folder(folder);
+        }
+        if let Some(out) = old_to_new {
+            out.clear();
         }
 
         fs::create_dir_all(folder).map_err(|_| ErrorCode::FailedCreateFile)?;
