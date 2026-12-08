@@ -17,8 +17,8 @@ jobs:
   documentation:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
       - name: Test documentation checker
@@ -40,8 +40,8 @@ jobs:
       PYTHONPATH: ${{ github.workspace }}/Release
       OMP_NUM_THREADS: '2'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
       - name: Install baseline dependencies
@@ -113,7 +113,7 @@ jobs:
           echo "Known DedupCandidateTest failure; baseline success does not mean the full suite passes." >> "$GITHUB_STEP_SUMMARY"
       - name: Preserve visibility diagnostic
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: visibility-diagnostic
           path: Release/dedup-diagnostic.log
@@ -125,7 +125,7 @@ jobs:
       OMP_NUM_THREADS: '2'
       ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1:strict_string_checks=1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -164,7 +164,7 @@ jobs:
             cmake_flags: '-DTIKV=OFF -DRABITQ=ON'
             test_filter: 'RaBitQQuantizerTest'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install dependencies (${{ matrix.name }})
         run: |
           sudo apt-get update
@@ -201,7 +201,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository with history
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -224,7 +224,7 @@ jobs:
 
       - name: Upload verified SIFT10M performance summary
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sift10m-perf-evidence-report
           path: |
@@ -247,20 +247,20 @@ jobs:
       NEEDS_JSON: ${{ toJSON(needs) }}
     steps:
       - name: Checkout PR head
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: pr-src
           fetch-depth: 0
 
       - name: Checkout target base branch for trusted policy baseline
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: base-policy
 
       - name: Set up Node.js and GitHub Copilot CLI
         if: ${{ vars.AI_MERGE_API_URL == '' }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
 
@@ -269,7 +269,7 @@ jobs:
         run: npm install -g @github/copilot
 
       - name: Download benchmark artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         continue-on-error: true
         with:
           name: sift10m-perf-evidence-report
@@ -317,7 +317,7 @@ jobs:
 
       - name: Upload AI merge audit verdict
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ai-merge-verdict
           path: |
