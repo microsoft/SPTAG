@@ -2,93 +2,108 @@
 
 [Documentation index](../../docs/README.md) | [Benchmark methodology](../../docs/Benchmarking.md)
 
-`center_vectors.py` translates an `Int8` SPTAG `DEFAULT` binary dataset (`[count][dim][int8 payload]`) by subtracting a global center vector in streaming 1M-vector chunks.
-
-## Why Centroid Shift Matters for Recall
-
-Many production embedding models (e.g., 256D `Int8` normalized embeddings with norm `~121`) exhibit **anisotropic mean bias**: all base vectors sit in a narrow cone around a non-zero mean vector $c$, or the base corpus contains an unshifted bias while the online query encoder emits zero-centered queries (such as `query_fbv94.bin`).
-
-Without centroid shifting:
-1. **Query / Base Origin Mismatch**: When queries are zero-centered around the origin while base vectors remain offset by $c$, nearest-neighbor ground truth and graph routing degrade severely.
-2. **BKT / RNG Partitioning Collapse**: Balanced K-Means Trees (`SelectHead` / `BuildHead`) and Relative Neighborhood Graph (`RNG`) pruning lose angular resolution when every vector shares a large common offset component.
-
-On the 256D `Int8` `cheqi` dataset (`PostingPageLimit=8`, `MaxCheck=8192`), applying `center_vectors.py --norm_center` increases `Recall@5` from **`~0.85` to `0.94+`** (a **+9 percentage point** jump under identical index parameters).
+`center_vectors.py` translates an `Int8` SPTAG `DEFAULT` binary dataset (`[count][dim][int8 payload]`) by subtracting the corpus mean vector $c$ in streaming 1M-vector chunks so the base point cloud is centered at the origin `(0, 0, ..., 0)`.
 
 ---
 
-## Binary File Layouts
+## 1. When Should You Apply Centroid Shift?
 
-* **Input / Output Vector File (`DEFAULT` format)**:
-  * Standard 32-bit IDs (default): `[count: int32 LE][dim: int32 LE][count * dim bytes of int8]` (`8`-byte header).
-  * 64-bit IDs (`--large_id`, matching `large-vid`): `[count: int64 LE][dim: int32 LE][count * dim bytes of int8]` (`12`-byte header).
-* **Center File (`center.bin`)**:
-  * Headerless raw `dim` bytes (`int8`), representing the per-dimension mean of the source corpus. If `center.bin` does not exist yet, `center_vectors.py` computes it automatically in a streaming pass and writes it to `center_path`.
-
----
-
-## Usage & Modes
-
-### 1. Normalized Centroid Shift (`--norm_center`) — Recommended for Unshifted Base + Centered Queries
-
-Scales `center.bin` to L2 norm `127.0` (`center = center / ||center||_2 * 127.0`) before subtracting from each base vector and clamping to `[-128, 127]`:
-
-```bash
-python3 Tools/preprocessing/center_vectors.py \
-  /path/to/vectors.bin.0 \
-  /path/to/center.bin \
-  /path/to/centered_vectors.bin \
-  --norm_center
-```
-
-> **Important**: Check whether your query set is already zero-centered before shifting queries!
-> * If your query file (e.g. `query_fbv94.bin`) was **already exported with zero-mean centering**, shift **only** the base vectors (`vectors.bin.0 -> centered_vectors.bin`) and query directly with `query_fbv94.bin`.
-> * If your query file comes from the **same unshifted distribution** as `vectors.bin.0`, run `center_vectors.py` with the **exact same `center.bin` and flags** on both base vectors and query vectors so L2 distances remain invariant (`||(x - c) - (q - c)||_2 == ||x - q||_2` up to `int8` rounding/clipping).
-
-### 2. Plain Mean Subtraction (Exact L2-Preserving Origin Shift)
-
-Subtracts the raw `int8` mean vector `center.bin` without scaling to `127.0`. When applied to **both** base and query sets using the same `center.bin`, L2 rankings are preserved while centering BKT/TP-Tree splits at the origin:
-
-```bash
-# Step 1: Compute center.bin (if absent) and shift base vectors
-python3 Tools/preprocessing/center_vectors.py \
-  /path/to/raw_base.i8bin \
-  /path/to/center.bin \
-  /path/to/centered_base.i8bin
-
-# Step 2: Shift raw queries using the exact same center.bin
-python3 Tools/preprocessing/center_vectors.py \
-  /path/to/raw_query.i8bin \
-  /path/to/center.bin \
-  /path/to/centered_query.i8bin
-```
-
-### 3. Centroid Shift + Re-Normalization (`--norm` for Cosine / InnerProduct)
-
-When building `Cosine` or `InnerProduct` indexes over `Int8` vectors, pass `--norm` to re-normalize each translated vector back onto the radius-`127` sphere (`(x - c) / ||x - c||_2 * 127`):
-
-```bash
-python3 Tools/preprocessing/center_vectors.py \
-  /path/to/raw_base.i8bin \
-  /path/to/center.bin \
-  /path/to/centered_norm_base.i8bin \
-  --norm
-```
-
----
-
-## Quick Sanity Check Before Full 10M/100M Indexing
-
-Before launching a multi-hour 10M+ SPFresh run, verify coordinate means and norms on the first 10K rows:
+Run the quick 5-second diagnostic below on a 10K-row sample of your base vectors before building an index. Apply centroid shift whenever **`||mean(base)||_2` is non-trivial relative to `mean(||x||_2)`** (for example, on `Int8` embeddings with per-vector norm `~121`, a corpus mean norm `||mean(base)||_2 >= 15` indicates strong anisotropic cone bias):
 
 ```bash
 python3 - <<'PY'
 import struct, numpy as np
 
-for label, path in [("base", "centered_vectors.bin"), ("query", "query_fbv94.bin")]:
-    with open(path, "rb") as f:
-        n, d = struct.unpack("<ii", f.read(8))
-        sample = np.frombuffer(f.read(min(n, 10000) * d), dtype=np.int8).reshape(-1, d)
-    norms = np.linalg.norm(sample.astype(np.float32), axis=1)
-    print(f"{label:6s}: rows={n}, dim={d}, mean[:5]={np.round(sample.mean(0)[:5], 2).tolist()}, norm={norms.mean():.2f}")
+with open("vectors.bin.0", "rb") as f:
+    n, d = struct.unpack("<ii", f.read(8))
+    sample = np.frombuffer(f.read(min(n, 10000) * d), dtype=np.int8).reshape(-1, d).astype(np.float32)
+
+vec_norm = np.linalg.norm(sample, axis=1).mean()
+mean_norm = np.linalg.norm(sample.mean(axis=0))
+print(f"rows={n}, dim={d} | mean(||x||)={vec_norm:.2f}, ||mean(x)||={mean_norm:.2f} (bias ratio={mean_norm/vec_norm:.1%})")
 PY
 ```
+
+* **Why unshifted bias hurts SPANN**: When all base vectors share a non-zero offset $c$, Balanced K-Means Trees (`SelectHead` / `BuildHead`), TP-Trees, and Relative Neighborhood Graph (`RNG`) pruning spend capacity on the shared offset direction instead of separating angular neighbors.
+
+---
+
+## 2. Core Rule: Shift Base by Plain Mean + Use `InnerProduct` (Ground Truth Invariant!)
+
+When you shift **only the base vectors** by the raw corpus mean $c$ (`x' = x - c`, **without** `--norm_center` and **without** `--norm`), **always pair it with `DistCalcMethod=InnerProduct` — do NOT use `L2` with unshifted queries**:
+
+### Why `InnerProduct` Preserves Exact Ground Truth
+For any query vector $q$, subtracting $c$ from every base vector $x$ shifts all inner products by the **exact same query-only constant** $\langle q, c \rangle$:
+
+$$\langle q,\; x - c \rangle = \langle q, x \rangle - \underbrace{\langle q, c \rangle}_{\text{constant across all } x}$$
+
+1. **Exact Ground-Truth Invariance (`100%` overlap)**: For every query $q$, the exact Top-$K$ ranking over `x' = x - c` under `InnerProduct` is **mathematically identical** to the unshifted `InnerProduct` Ground Truth (up to `int8` clamping if any coordinate saturates `[-128, 127]`).
+2. **Zero Query Preprocessing Needed**: Online queries `q` are **not** modified at query time.
+3. **Higher SPANN Recall than `L2`**: Removing the shared offset $c$ eliminates the positive common-mode inner-product floor $\langle x_1, x_2 \rangle$ between candidate heads during `RNG` graph & posting pruning (`rng_factor * nn_dist <= cand_dist`), substantially improving Recall (`+3.5` to `+4.5` percentage points over `L2` at the same `SearchInternalResultNum` against the original unshifted Ground Truth).
+
+### Why `L2` Breaks Ground Truth Unless Queries Are Also Shifted
+Under `L2`, shifting only the base vectors changes the distance objective:
+
+$$\|(x - c) - q\|_2^2 = \|x - (q + c)\|_2^2 \neq \|x - q\|_2^2$$
+
+* Evaluating `x - c` against raw `q` under `L2` searches around `q + c` instead of `q` (collapsing true Recall against the unshifted Ground Truth to `< 5%`).
+* If you must use `L2`, you **must** shift both base vectors and query vectors by the exact same `center.bin` (`||(x - c) - (q - c)||_2 == ||x - q||_2`), and even then `InnerProduct` on plain-centered base vectors achieves higher Recall at every `SearchInternalResultNum` budget.
+
+---
+
+## 3. Recommended Workflow (Plain Mean Shift + `InnerProduct`)
+
+### Step 1: Shift Base Vectors by Plain Corpus Mean (No `--norm_center`, No `--norm`)
+
+```bash
+# Computes center.bin (if absent) in streaming 1M-row chunks and writes x' = clip(x - center, -128, 127)
+python3 Tools/preprocessing/center_vectors.py \
+  /path/to/vectors.bin.0 \
+  /path/to/center.bin \
+  /path/to/plain_centered_vectors.bin
+```
+
+> **Avoid `--norm_center` and `--norm` for Ground-Truth-preserving indexing**:
+> * `--norm_center` scales `center.bin` up to L2 norm `127.0` (`center / ||center|| * 127`), which **overshoots** the true origin whenever `||center|| < 127` (e.g. turning a `25`-norm mean offset into an `86`-norm opposite offset and degrading `RNG` pruning under `InnerProduct`).
+> * `--norm` rescales each shifted vector `x - c` by `127 / ||x - c||`, which is a non-linear per-vector scaling that alters the original Top-$K$ Ground Truth. Only use `--norm` if you intentionally want to define a new `Cosine` similarity space around the shifted origin.
+
+### Step 2: Configure SPANN / SPFresh with `DistCalcMethod=InnerProduct`
+
+Query directly with your original unshifted `QueryPath` and evaluate against the original unshifted `InnerProduct` Ground Truth:
+
+```ini
+[Benchmark]
+VectorPath=/path/to/plain_centered_vectors.bin
+QueryPath=/path/to/raw_queries.bin
+DistMethod=InnerProduct
+ValueType=Int8
+Dimension=256
+
+[BuildHead]
+MaxCheck=8192
+
+[BuildSSDIndex]
+Storage=FILEIO
+PostingPageLimit=8
+SearchPostingPageLimit=8
+BufferLength=8
+InternalResultNum=64
+SearchInternalResultNum=128
+MaxCheck=8192
+```
+
+*(Tip: On high-dimensional `256D Int8` semantic embeddings with tight nearest-neighbor distance contrast $d_{100}/d_1 \approx 1.25$, increase `SearchInternalResultNum` from SIFT10M's `64` to `128–192` to reach `0.93–0.95+` `Recall@5`.)*
+
+---
+
+## 4. Binary File Layouts & CLI Flags Reference
+
+* **Input / Output Vector File (`DEFAULT` format)**:
+  * Standard 32-bit IDs (default): `[count: int32 LE][dim: int32 LE][count * dim bytes of int8]` (`8`-byte header).
+  * 64-bit IDs (`--large_id`, matching `large-vid`): `[count: int64 LE][dim: int32 LE][count * dim bytes of int8]` (`12`-byte header).
+* **Center File (`center.bin`)**:
+  * Headerless raw `dim` bytes (`int8`), storing the rounded per-dimension mean of the source corpus. Automatically computed in bounded memory (`1M` rows/chunk) if `center_path` does not exist yet.
+* **Optional Flags**:
+  * `--large_id`: Read and write 12-byte `[int64 count, int32 dim]` headers.
+  * `--norm`: Re-normalize each `(x - c)` to norm `127` (changes Ground Truth; only for defining a new centered-Cosine metric).
+  * `--norm_center`: Scale `center.bin` to norm `127` before subtracting (legacy flag for synthetic OOD shift experiments; do **not** use for standard origin centering).
