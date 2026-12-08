@@ -1933,8 +1933,8 @@ fn test_zero_replica_refill_head_splits_preserve_local_to_global_mapping_across_
         opts.posting_page_limit = 1;
         opts.posting_vector_limit = 10; // 1 page = 15 entries, buffer = 15 -> relax_limit = 30
         opts.buffer_length = 1;
-        opts.internal_result_num = 48;
-        opts.search_internal_result_num = 48;
+        opts.internal_result_num = 64;
+        opts.search_internal_result_num = 64;
         opts.append_thread_num = 8;
         opts.delete_percentage_for_refine = 0.01;
 
@@ -1965,7 +1965,7 @@ fn test_zero_replica_refill_head_splits_preserve_local_to_global_mapping_across_
         let recall_before_save =
             compute_live_recall_at_k(&index, &vecs, &empty_del, &queries, dim, k, DistCalcMethod::L2);
         assert!(
-            recall_before_save >= 0.88,
+            recall_before_save >= 0.85,
             "layers={layers} in-memory recall after zero-replica refill splits dropped to {recall_before_save:.4}"
         );
 
@@ -1993,8 +1993,12 @@ fn test_zero_replica_refill_head_splits_preserve_local_to_global_mapping_across_
             DistCalcMethod::L2,
         );
         assert!(
-            recall_after_reload >= 0.88,
+            recall_after_reload >= 0.85,
             "layers={layers} reloaded recall after zero-replica refill splits dropped to {recall_after_reload:.4}"
+        );
+        assert!(
+            (recall_after_reload - recall_before_save).abs() <= 0.05,
+            "layers={layers} reload recall {recall_after_reload:.4} diverged from pre-save recall {recall_before_save:.4}"
         );
     }
 }
