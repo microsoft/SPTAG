@@ -162,6 +162,24 @@ MaxCheck=8192
 2. **`NeighborhoodSize=64` beats `128` when `MaxCheck=8192` is fixed**: Comparing `S1/S2/S3` (`48/64/128` at `12rep`) and `S5/S6` (`64/128` at `16rep`), `NeighborhoodSize=64` achieves slightly higher `Recall@10` at `SIR <= 128` while building **23% faster** (`3,312s` vs `4,319s`), because `128` neighbors per node exhausts the fixed `8,192` `MaxCheck` budget in fewer graph hops.
 3. **`PostingPageLimit` only needs to match `ReplicaCount`**: `S2` (`12pg`) and `S4` (`16pg`) are identical (`0.9061` vs `0.9061`) at `ReplicaCount=12`; `16pg` is only needed when `ReplicaCount=16` (`S5`).
 
+### 50M Dynamic Scale-Up Verification (`40M Build + 10 × 1M Insert`, `S5`: `64nb / 16rep / 16pg`, `SIR=128`)
+
+* **Workload**: First `50,000,000 × 256D Int8` plain-centered vectors (`40M` initial build in `17,762.6s` (`4.93h`), followed by `10 × 1,000,000` dynamic SPFresh insertions with `NumInsertThreads=16`, `NumSearchThreads=32`, `SearchInternalResultNum=128`, `MaxCheck=8192`), evaluated at every `1M` milestone against the exact unshifted `40M..50M` `InnerProduct` `TopK=10` Ground Truth.
+
+| Scale (Round 2 Warm) | **Recall@10** | **Mean** (ms) | **P50** (ms) | **P95** (ms) | **P99** (ms) | **QPS** (32T) | `Head / Disk / Comp` (ms) | Scanned Vecs / Query | `1M` Insert Time | Insert Throughput |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`40M`** (Initial) | **`0.9319`** | `27.53` | `27.58` | `40.56` | `42.96` | `1,126` | `4.16 / 20.26 / 3.08` | `10,047` | — | — |
+| **`41M`** (`+1M`) | **`0.9336`** | `29.66` | `30.33` | `38.15` | `41.31` | `1,062` | `2.71 / 24.48 / 2.45` | `10,277` | `1,606.7s` | `622 /s` |
+| **`42M`** (`+2M`) | **`0.9337`** | `31.37` | `31.92` | `40.69` | `44.33` | `1,007` | `3.36 / 25.45 / 2.53` | `10,515` | `885.6s` | `1,129 /s` |
+| **`43M`** (`+3M`) | **`0.9331`** | `32.32` | `32.79` | `41.20` | `44.84` | `965` | `2.75 / 27.20 / 2.34` | `10,756` | `966.3s` | `1,035 /s` |
+| **`44M`** (`+4M`) | **`0.9245`** | `33.22` | `33.96` | `40.93` | `44.21` | `947` | `2.57 / 28.43 / 2.20` | `10,917` | `1,152.9s` | `867 /s` |
+| **`45M`** (`+5M`) | **`0.9274`** | `34.24` | `34.77` | `43.20` | `46.99` | `917` | `2.91 / 28.91 / 2.40` | `11,167` | `1,982.5s` | `504 /s` |
+| **`46M`** (`+6M`) | **`0.9274`** | `35.44` | `36.16` | `44.87` | `48.87` | `890` | `3.05 / 29.88 / 2.49` | `11,383` | `1,490.1s` | `671 /s` |
+| **`47M`** (`+7M`) | **`0.9302`** | `36.71` | `37.19` | `46.06` | `50.36` | `861` | `3.08 / 31.14 / 2.47` | `11,638` | `1,745.5s` | `573 /s` |
+| **`48M`** (`+8M`) | **`0.9291`** | `37.70` | `38.13` | `48.13` | `52.67` | `837` | `2.89 / 32.18 / 2.60` | `11,833` | `1,953.3s` | `512 /s` |
+| **`49M`** (`+9M`) | **`0.9331`** | `38.85` | `39.14` | `48.62` | `53.10` | `808` | `2.71 / 33.64 / 2.48` | `12,061` | `2,128.8s` | `470 /s` |
+| **`50M`** (`+10M`) | **`0.9334`** | `39.75` | `40.23` | `48.92` | `53.73` | `792` | `2.59 / 34.58 / 2.56` | `12,280` | `3,115.7s` | `321 /s` |
+
 ---
 
 ## 5. Binary File Layouts & CLI Flags Reference
