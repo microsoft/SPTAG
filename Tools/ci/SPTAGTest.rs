@@ -701,15 +701,41 @@ fn run_benchmark_typed<T: VectorElement>(
 
     let insert_batch_size = insert_vector_count / batches;
     let total_vecs = base_vector_count + insert_vector_count;
-    let (all_vecs, queryset) = load_or_generate_dataset::<T>(
-        &vector_path,
-        &query_path,
-        dimension,
-        total_vecs,
-        num_queries,
-    )?;
-
     let want_truth = !truth_path.is_empty() && !truth_path.eq_ignore_ascii_case("none");
+    let has_precomputed_truth = !want_truth || Path::new(&truth_path).is_file();
+    let can_stream_slices = !vector_path.is_empty()
+        && Path::new(&vector_path).is_file()
+        && !query_path.is_empty()
+        && Path::new(&query_path).is_file()
+        && has_precomputed_truth;
+
+    let (all_vecs_opt, queryset) = if can_stream_slices {
+        let queries = BasicVectorSet::load_range(
+            Path::new(&query_path),
+            T::VALUE_TYPE,
+            0,
+            num_queries as SizeType,
+        )
+        .map_err(|e| format!("Failed to load QueryPath {query_path}: {e:?}"))?;
+        if (queries.count() as usize) < num_queries {
+            return Err(format!(
+                "Query dataset smaller than requested count ({} < {})",
+                queries.count(),
+                num_queries
+            ));
+        }
+        (None, queries)
+    } else {
+        let (all_vecs, queries) = load_or_generate_dataset::<T>(
+            &vector_path,
+            &query_path,
+            dimension,
+            total_vecs,
+            num_queries,
+        )?;
+        (Some(all_vecs), queries)
+    };
+
     let truth_opt: Option<BasicVectorSet> = if want_truth {
         if Path::new(&truth_path).is_file() {
             Some(
@@ -717,8 +743,11 @@ fn run_benchmark_typed<T: VectorElement>(
                     .map_err(|e| format!("Failed to load TruthPath {truth_path}: {e:?}"))?,
             )
         } else {
+            let all_vecs = all_vecs_opt
+                .as_ref()
+                .ok_or_else(|| "Missing base vectors for truth generation".to_string())?;
             let generated = generate_phase_truth::<T>(
-                &all_vecs,
+                all_vecs,
                 &queryset,
                 base_vector_count,
                 insert_batch_size,
@@ -991,7 +1020,25 @@ fn run_benchmark_typed<T: VectorElement>(
             }
         }
 
-        let base_vs = all_vecs.slice_range(0, base_vector_count as SizeType);
+        let base_vs = if let Some(ref all_vecs) = all_vecs_opt {
+            all_vecs.slice_range(0, base_vector_count as SizeType)
+        } else {
+            let vs = BasicVectorSet::load_range(
+                Path::new(&vector_path),
+                T::VALUE_TYPE,
+                0,
+                base_vector_count as SizeType,
+            )
+            .map_err(|e| format!("Failed to load base slice from {vector_path}: {e:?}"))?;
+            if (vs.count() as usize) < base_vector_count {
+                return Err(format!(
+                    "Base slice smaller than requested ({} < {})",
+                    vs.count(),
+                    base_vector_count
+                ));
+            }
+            vs
+        };
         let base_meta = Arc::new(MemMetadataSet::new());
         for vid in 0..base_vector_count {
             base_meta.add(vid.to_string().as_bytes());
@@ -1004,6 +1051,7 @@ fn run_benchmark_typed<T: VectorElement>(
             false,
         )
         .map_err(|e| format!("BuildIndex failed: {e:?}"))?;
+        drop(base_vs);
 
             println!("SPFresh: initialize p_localToGlobal(0) and versionMap ({base_vector_count})");
             built_seconds = build_start.elapsed().as_secs_f64().max(1e-6);
@@ -1140,10 +1188,31 @@ fn run_benchmark_typed<T: VectorElement>(
             let clone_sec = t_clone.elapsed().as_secs_f64();
 
             let batch_vec_start = base_vector_count + iter * insert_batch_size;
-            let batch_vs = all_vecs.slice_range(
-                batch_vec_start as SizeType,
-                (batch_vec_start + insert_batch_size) as SizeType,
-            );
+            let batch_vs = if let Some(ref all_vecs) = all_vecs_opt {
+                all_vecs.slice_range(
+                    batch_vec_start as SizeType,
+                    (batch_vec_start + insert_batch_size) as SizeType,
+                )
+            } else {
+                let vs = BasicVectorSet::load_range(
+                    Path::new(&vector_path),
+                    T::VALUE_TYPE,
+                    batch_vec_start as SizeType,
+                    (batch_vec_start + insert_batch_size) as SizeType,
+                )
+                .map_err(|e| {
+                    format!("Failed to load batch {} slice from {vector_path}: {e:?}", iter + 1)
+                })?;
+                if (vs.count() as usize) < insert_batch_size {
+                    return Err(format!(
+                        "Batch {} slice smaller than requested ({} < {})",
+                        iter + 1,
+                        vs.count(),
+                        insert_batch_size
+                    ));
+                }
+                vs
+            };
 
             let sent = AtomicUsize::new(0);
             let add_failed = AtomicUsize::new(0);
