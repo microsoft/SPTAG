@@ -10,9 +10,10 @@ use sptag::Core::Graph::MemMetadataSet;
 use sptag::Core::SPANN::stats::SEARCH_LATENCY_BREAKDOWN_LAYERS;
 use sptag::Core::SPANN::{SearchStats, SpannIndex, SpannParentOps};
 use sptag::Core::{
-    BasicVectorSet, DimensionType, DistCalcMethod, IniReader, MetadataSet, QueryResult, SizeType,
-    Storage, VectorElement, VectorIndex, VectorValueType,
+    BasicVectorSet, DimensionType, DistCalcMethod, IQuantizer, IniReader, MetadataSet, QueryResult,
+    SizeType, Storage, VectorElement, VectorIndex, VectorValueType,
 };
+use sptag::Quantizer::load_quantizer_from_file;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -169,6 +170,7 @@ fn evaluate_batch_recall(
     search_k: usize,
     batch: usize,
     total_batches: usize,
+    id_only_match: bool,
 ) -> f64 {
     let queries = results.len();
     if queries == 0 || top_k == 0 {
@@ -182,7 +184,7 @@ fn evaluate_batch_recall(
         return 0.0;
     }
     let id_slice: &[SizeType] = bytemuck::cast_slice(&truth.data()[..id_bytes]);
-    let dist_slice_opt: Option<&[f32]> = if truth.data().len() >= id_bytes * 2 {
+    let dist_slice_opt: Option<&[f32]> = if !id_only_match && truth.data().len() >= id_bytes * 2 {
         Some(bytemuck::cast_slice(&truth.data()[id_bytes..id_bytes * 2]))
     } else {
         None
@@ -201,7 +203,8 @@ fn evaluate_batch_recall(
             for r in qr.results.iter().take(check_l) {
                 if r.vid >= 0
                     && (r.vid == truth_vid
-                        || (truth_dist - r.dist).abs() <= eps * (truth_dist.abs() + eps))
+                        || (!id_only_match
+                            && (truth_dist - r.dist).abs() <= eps * (truth_dist.abs() + eps)))
                 {
                     hits += 1;
                     break;
@@ -458,6 +461,7 @@ fn benchmark_query_performance<T: VectorElement>(
     } else {
         match truth_opt {
             Some(truth) => {
+                let id_only = index.get_quantizer().is_some();
                 let r = evaluate_batch_recall(
                     &results,
                     truth,
@@ -465,10 +469,12 @@ fn benchmark_query_performance<T: VectorElement>(
                     search_k,
                     batch_idx,
                     total_batches,
+                    id_only,
                 );
                 json!({
                     "recallAtK": r,
                     "k": top_k,
+                    "searchK": search_k,
                     "numQueries": q_count,
                 })
             }
@@ -676,6 +682,46 @@ fn run_benchmark_typed<T: VectorElement>(
     let delete_vector_count = ini.get_parameter::<usize>("Benchmark", "DeleteVectorCount", 0);
     let batches = ini.get_parameter::<usize>("Benchmark", "BatchNum", 10).max(1);
     let top_k = ini.get_parameter::<usize>("Benchmark", "TopK", 5).max(1);
+    let quantizer_opt: Option<Arc<dyn IQuantizer>> = if !quantizer_path.is_empty() {
+        Some(
+            load_quantizer_from_file(Path::new(&quantizer_path))
+                .map_err(|e| format!("Failed to load QuantizerFilePath {quantizer_path}: {e:?}"))?
+                .ok_or_else(|| format!("Empty quantizer in {quantizer_path}"))?,
+        )
+    } else {
+        None
+    };
+    let default_search_k = if quantizer_opt.is_some() {
+        top_k * 4
+    } else {
+        top_k
+    };
+    let search_k = ini
+        .get_parameter::<usize>("Benchmark", "SearchK", default_search_k)
+        .max(top_k);
+    let vec_load_type = if quantizer_opt.is_some() {
+        // Probe header cols: if equal to quantizer.num_subvectors(), VectorPath holds pre-encoded UInt8 codes!
+        let mut is_encoded = false;
+        if let Ok(mut f) = File::open(&vector_path) {
+            use std::io::Read;
+            let mut hdr = [0u8; 8];
+            if f.read_exact(&mut hdr).is_ok() {
+                let cols = i32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                if let Some(ref q) = quantizer_opt {
+                    if cols == q.num_subvectors() && cols != dimension {
+                        is_encoded = true;
+                    }
+                }
+            }
+        }
+        if is_encoded {
+            VectorValueType::UInt8
+        } else {
+            T::VALUE_TYPE
+        }
+    } else {
+        T::VALUE_TYPE
+    };
     let default_threads = ini.get_parameter::<usize>("Benchmark", "NumThreads", 8);
     let num_search_threads =
         ini.get_parameter::<usize>("Benchmark", "NumSearchThreads", default_threads).max(1);
@@ -949,8 +995,13 @@ fn run_benchmark_typed<T: VectorElement>(
             .unwrap();
         idx.set_parameter("ExcludeHead", "false", Some("BuildSSDIndex"))
             .unwrap();
-        idx.set_parameter("ResultNum", "10", Some("BuildSSDIndex"))
+        idx.set_parameter("ResultNum", &search_k.to_string(), Some("BuildSSDIndex"))
             .unwrap();
+        if let Some(ref q) = quantizer_opt {
+            let _ = idx.set_parameter("QuantizerFilePath", &quantizer_path, Some("Base"));
+            let _ = idx.set_parameter("EnableADC", "true", Some("BuildSSDIndex"));
+            idx.set_quantizer(Some(Arc::clone(q)));
+        }
         idx.set_parameter(
             "SearchThreadNum",
             &num_search_threads.to_string(),
@@ -1025,7 +1076,7 @@ fn run_benchmark_typed<T: VectorElement>(
         } else {
             let vs = BasicVectorSet::load_range(
                 Path::new(&vector_path),
-                T::VALUE_TYPE,
+                vec_load_type,
                 0,
                 base_vector_count as SizeType,
             )
@@ -1071,7 +1122,7 @@ fn run_benchmark_typed<T: VectorElement>(
             &queryset,
             None,
             top_k,
-            top_k,
+            search_k,
             num_search_threads,
             num_queries,
             0,
@@ -1084,7 +1135,7 @@ fn run_benchmark_typed<T: VectorElement>(
             &queryset,
             truth_opt.as_ref(),
             top_k,
-            top_k,
+            search_k,
             num_search_threads,
             num_queries,
             0,
@@ -1097,7 +1148,7 @@ fn run_benchmark_typed<T: VectorElement>(
             &queryset,
             None,
             top_k,
-            top_k,
+            search_k,
             num_search_threads,
             num_queries,
             0,
@@ -1110,7 +1161,7 @@ fn run_benchmark_typed<T: VectorElement>(
             &queryset,
             truth_opt.as_ref(),
             top_k,
-            top_k,
+            search_k,
             num_search_threads,
             num_queries,
             0,
@@ -1196,7 +1247,7 @@ fn run_benchmark_typed<T: VectorElement>(
             } else {
                 let vs = BasicVectorSet::load_range(
                     Path::new(&vector_path),
-                    T::VALUE_TYPE,
+                    vec_load_type,
                     batch_vec_start as SizeType,
                     (batch_vec_start + insert_batch_size) as SizeType,
                 )
@@ -1236,7 +1287,7 @@ fn run_benchmark_typed<T: VectorElement>(
                         while !stop_ref.load(Ordering::Relaxed) {
                             let qi = qcur_ref.fetch_add(1, Ordering::Relaxed) % q_cnt;
                             let q_bytes = qset_ref.get_vector(qi as SizeType).unwrap();
-                            let mut qr = QueryResult::new(q_bytes, top_k, false);
+                            let mut qr = QueryResult::new(q_bytes, search_k, false);
                             let t0 = Instant::now();
                             if idx_ref.search_index(&mut qr, false).is_ok() {
                                 local_lats.push(t0.elapsed().as_secs_f64() * 1000.0);
@@ -1304,7 +1355,7 @@ fn run_benchmark_typed<T: VectorElement>(
                 &queryset,
                 None,
                 top_k,
-                top_k,
+                search_k,
                 num_search_threads,
                 num_queries,
                 iter + 1,
@@ -1317,7 +1368,7 @@ fn run_benchmark_typed<T: VectorElement>(
                 &queryset,
                 truth_opt.as_ref(),
                 top_k,
-                top_k,
+                search_k,
                 num_search_threads,
                 num_queries,
                 iter + 1,
@@ -1330,7 +1381,7 @@ fn run_benchmark_typed<T: VectorElement>(
                 &queryset,
                 None,
                 top_k,
-                top_k,
+                search_k,
                 num_search_threads,
                 num_queries,
                 iter + 1,
@@ -1343,7 +1394,7 @@ fn run_benchmark_typed<T: VectorElement>(
                 &queryset,
                 truth_opt.as_ref(),
                 top_k,
-                top_k,
+                search_k,
                 num_search_threads,
                 num_queries,
                 iter + 1,
