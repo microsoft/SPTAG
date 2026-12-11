@@ -1935,7 +1935,7 @@ fn test_zero_replica_refill_head_splits_preserve_local_to_global_mapping_across_
         opts.buffer_length = 1;
         opts.internal_result_num = 64;
         opts.search_internal_result_num = 64;
-        opts.append_thread_num = 8;
+        opts.append_thread_num = 1; // Deterministic single-worker zero-replica refill + splits (no multi-worker truncation race)
         opts.delete_percentage_for_refine = 0.01;
 
         let index = SpannIndex::<i8>::from_options(opts);

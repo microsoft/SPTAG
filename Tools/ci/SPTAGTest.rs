@@ -10,9 +10,10 @@ use sptag::Core::Graph::MemMetadataSet;
 use sptag::Core::SPANN::stats::SEARCH_LATENCY_BREAKDOWN_LAYERS;
 use sptag::Core::SPANN::{SearchStats, SpannIndex, SpannParentOps};
 use sptag::Core::{
-    BasicVectorSet, DimensionType, DistCalcMethod, IniReader, MetadataSet, QueryResult, SizeType,
-    Storage, VectorElement, VectorIndex, VectorValueType,
+    BasicVectorSet, DimensionType, DistCalcMethod, IQuantizer, IniReader, MetadataSet, QueryResult,
+    SizeType, Storage, VectorElement, VectorIndex, VectorValueType,
 };
+use sptag::Quantizer::load_quantizer_from_file;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -169,6 +170,7 @@ fn evaluate_batch_recall(
     search_k: usize,
     batch: usize,
     total_batches: usize,
+    id_only_match: bool,
 ) -> f64 {
     let queries = results.len();
     if queries == 0 || top_k == 0 {
@@ -182,7 +184,7 @@ fn evaluate_batch_recall(
         return 0.0;
     }
     let id_slice: &[SizeType] = bytemuck::cast_slice(&truth.data()[..id_bytes]);
-    let dist_slice_opt: Option<&[f32]> = if truth.data().len() >= id_bytes * 2 {
+    let dist_slice_opt: Option<&[f32]> = if !id_only_match && truth.data().len() >= id_bytes * 2 {
         Some(bytemuck::cast_slice(&truth.data()[id_bytes..id_bytes * 2]))
     } else {
         None
@@ -201,7 +203,8 @@ fn evaluate_batch_recall(
             for r in qr.results.iter().take(check_l) {
                 if r.vid >= 0
                     && (r.vid == truth_vid
-                        || (truth_dist - r.dist).abs() <= eps * (truth_dist.abs() + eps))
+                        || (!id_only_match
+                            && (truth_dist - r.dist).abs() <= eps * (truth_dist.abs() + eps)))
                 {
                     hits += 1;
                     break;
@@ -458,6 +461,7 @@ fn benchmark_query_performance<T: VectorElement>(
     } else {
         match truth_opt {
             Some(truth) => {
+                let id_only = index.get_quantizer().is_some();
                 let r = evaluate_batch_recall(
                     &results,
                     truth,
@@ -465,10 +469,12 @@ fn benchmark_query_performance<T: VectorElement>(
                     search_k,
                     batch_idx,
                     total_batches,
+                    id_only,
                 );
                 json!({
                     "recallAtK": r,
                     "k": top_k,
+                    "searchK": search_k,
                     "numQueries": q_count,
                 })
             }
@@ -595,6 +601,70 @@ fn load_or_generate_dataset<T: VectorElement>(
     Ok((all_vecs, queries))
 }
 
+fn log_benchmark_search_summary(label: &str, res: &Value) {
+    let recall_str = res
+        .get("recall")
+        .and_then(|r| r.get("recallAtK"))
+        .and_then(|v| v.as_f64())
+        .map(|v| format!("{v:.4}"))
+        .unwrap_or_else(|| "n/a".to_string());
+    let mean = res.get("meanLatency").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let p50 = res.get("p50").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let p95 = res.get("p95").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let p99 = res.get("p99").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let qps = res.get("qps").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    println!(
+        "[Benchmark] {label}: Recall={recall_str} | Mean={mean:.2}ms P50={p50:.2}ms P95={p95:.2}ms P99={p99:.2}ms | QPS={qps:.1}"
+    );
+    let _ = std::io::stdout().flush();
+}
+
+fn write_benchmark_json_incremental(
+    output_file: &str,
+    config_json: &Value,
+    build_seconds: f64,
+    b0_r1: &Value,
+    b0_r2: &Value,
+    insert_batches_json: &Map<String, Value>,
+) -> Result<(), String> {
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let root_json = json!({
+        "timestamp": format!("{unix_secs}"),
+        "config": config_json,
+        "results": {
+            "build timeSeconds": build_seconds,
+            "benchmark0_query_before_insert": b0_r1,
+            "benchmark0b_query_before_insert_round2": b0_r2,
+            "benchmark1_insert": Value::Object(insert_batches_json.clone()),
+        }
+    });
+
+    let tmp_path = format!("{output_file}.tmp");
+    {
+        let mut out = BufWriter::new(
+            File::create(&tmp_path)
+                .map_err(|e| format!("Failed to create temp output JSON {tmp_path}: {e}"))?,
+        );
+        serde_json::to_writer_pretty(&mut out, &root_json).map_err(|e| e.to_string())?;
+        writeln!(&mut out).map_err(|e| e.to_string())?;
+        out.flush().map_err(|e| e.to_string())?;
+        if let Ok(inner) = out.into_inner() {
+            let _ = inner.sync_all();
+        }
+    }
+    if let Err(rename_err) = fs::rename(&tmp_path, output_file) {
+        fs::copy(&tmp_path, output_file).map_err(|e| {
+            format!("Failed to write output JSON {output_file} (rename err: {rename_err}): {e}")
+        })?;
+        let _ = fs::remove_file(&tmp_path);
+    }
+    Ok(())
+}
+
 fn run_benchmark_typed<T: VectorElement>(
     ini: &IniReader,
     output_file: &str,
@@ -612,6 +682,46 @@ fn run_benchmark_typed<T: VectorElement>(
     let delete_vector_count = ini.get_parameter::<usize>("Benchmark", "DeleteVectorCount", 0);
     let batches = ini.get_parameter::<usize>("Benchmark", "BatchNum", 10).max(1);
     let top_k = ini.get_parameter::<usize>("Benchmark", "TopK", 5).max(1);
+    let quantizer_opt: Option<Arc<dyn IQuantizer>> = if !quantizer_path.is_empty() {
+        Some(
+            load_quantizer_from_file(Path::new(&quantizer_path))
+                .map_err(|e| format!("Failed to load QuantizerFilePath {quantizer_path}: {e:?}"))?
+                .ok_or_else(|| format!("Empty quantizer in {quantizer_path}"))?,
+        )
+    } else {
+        None
+    };
+    let default_search_k = if quantizer_opt.is_some() {
+        top_k * 4
+    } else {
+        top_k
+    };
+    let search_k = ini
+        .get_parameter::<usize>("Benchmark", "SearchK", default_search_k)
+        .max(top_k);
+    let vec_load_type = if quantizer_opt.is_some() {
+        // Probe header cols: if equal to quantizer.num_subvectors(), VectorPath holds pre-encoded UInt8 codes!
+        let mut is_encoded = false;
+        if let Ok(mut f) = File::open(&vector_path) {
+            use std::io::Read;
+            let mut hdr = [0u8; 8];
+            if f.read_exact(&mut hdr).is_ok() {
+                let cols = i32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                if let Some(ref q) = quantizer_opt {
+                    if cols == q.num_subvectors() && cols != dimension {
+                        is_encoded = true;
+                    }
+                }
+            }
+        }
+        if is_encoded {
+            VectorValueType::UInt8
+        } else {
+            T::VALUE_TYPE
+        }
+    } else {
+        T::VALUE_TYPE
+    };
     let default_threads = ini.get_parameter::<usize>("Benchmark", "NumThreads", 8);
     let num_search_threads =
         ini.get_parameter::<usize>("Benchmark", "NumSearchThreads", default_threads).max(1);
@@ -637,15 +747,41 @@ fn run_benchmark_typed<T: VectorElement>(
 
     let insert_batch_size = insert_vector_count / batches;
     let total_vecs = base_vector_count + insert_vector_count;
-    let (all_vecs, queryset) = load_or_generate_dataset::<T>(
-        &vector_path,
-        &query_path,
-        dimension,
-        total_vecs,
-        num_queries,
-    )?;
-
     let want_truth = !truth_path.is_empty() && !truth_path.eq_ignore_ascii_case("none");
+    let has_precomputed_truth = !want_truth || Path::new(&truth_path).is_file();
+    let can_stream_slices = !vector_path.is_empty()
+        && Path::new(&vector_path).is_file()
+        && !query_path.is_empty()
+        && Path::new(&query_path).is_file()
+        && has_precomputed_truth;
+
+    let (all_vecs_opt, queryset) = if can_stream_slices {
+        let queries = BasicVectorSet::load_range(
+            Path::new(&query_path),
+            T::VALUE_TYPE,
+            0,
+            num_queries as SizeType,
+        )
+        .map_err(|e| format!("Failed to load QueryPath {query_path}: {e:?}"))?;
+        if (queries.count() as usize) < num_queries {
+            return Err(format!(
+                "Query dataset smaller than requested count ({} < {})",
+                queries.count(),
+                num_queries
+            ));
+        }
+        (None, queries)
+    } else {
+        let (all_vecs, queries) = load_or_generate_dataset::<T>(
+            &vector_path,
+            &query_path,
+            dimension,
+            total_vecs,
+            num_queries,
+        )?;
+        (Some(all_vecs), queries)
+    };
+
     let truth_opt: Option<BasicVectorSet> = if want_truth {
         if Path::new(&truth_path).is_file() {
             Some(
@@ -653,8 +789,11 @@ fn run_benchmark_typed<T: VectorElement>(
                     .map_err(|e| format!("Failed to load TruthPath {truth_path}: {e:?}"))?,
             )
         } else {
+            let all_vecs = all_vecs_opt
+                .as_ref()
+                .ok_or_else(|| "Missing base vectors for truth generation".to_string())?;
             let generated = generate_phase_truth::<T>(
-                &all_vecs,
+                all_vecs,
                 &queryset,
                 base_vector_count,
                 insert_batch_size,
@@ -671,14 +810,106 @@ fn run_benchmark_typed<T: VectorElement>(
     };
 
     let index_path = PathBuf::from(&index_path_str);
-    let build_seconds: f64;
+    let checkpoint_file = index_path.join("checkpoint.txt");
 
-    let index = if rebuild || !index_path.is_dir() {
-        if index_path.exists() {
-            let _ = fs::remove_dir_all(&index_path);
+    let mut effective_resume = resume;
+    if !rebuild && effective_resume < 0 && checkpoint_file.is_file() {
+        if let Ok(txt) = fs::read_to_string(&checkpoint_file) {
+            if let Ok(last_batch) = txt.trim().parse::<i32>() {
+                let saved_dir = PathBuf::from(format!("{index_path_str}_{last_batch}"));
+                if last_batch >= 0 && saved_dir.is_dir() {
+                    effective_resume = last_batch;
+                }
+            }
         }
-        fs::create_dir_all(&index_path)
-            .map_err(|e| format!("Failed to create {index_path_str}: {e}"))?;
+    }
+
+    let existing_results = if !rebuild && Path::new(output_file).is_file() {
+        fs::read_to_string(output_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.get("results").cloned())
+    } else {
+        None
+    };
+
+    let value_type_str = match T::VALUE_TYPE {
+        VectorValueType::Float => "Float",
+        VectorValueType::Int8 => "Int8",
+        VectorValueType::UInt8 => "UInt8",
+        VectorValueType::Int16 => "Int16",
+        VectorValueType::Undefined => "Undefined",
+    };
+
+    let config_json = json!({
+        "vectorPath": vector_path,
+        "queryPath": query_path,
+        "truthPath": truth_path,
+        "indexPath": index_path_str,
+        "quantizerPath": quantizer_path,
+        "ValueType": value_type_str,
+        "dimension": dimension,
+        "baseVectorCount": base_vector_count,
+        "insertVectorCount": insert_vector_count,
+        "DeleteVectorCount": delete_vector_count,
+        "BatchNum": batches,
+        "topK": top_k,
+        "numQueries": num_queries,
+        "numSearchThreads": num_search_threads,
+        "numInsertThreads": num_insert_threads,
+        "layers": layers,
+        "DistMethod": dist_str,
+    });
+
+    let mut insert_batches_json = Map::new();
+    if let Some(prev_batches) = existing_results
+        .as_ref()
+        .and_then(|r| r.get("benchmark1_insert"))
+        .and_then(|b| b.as_object())
+    {
+        for (k, v) in prev_batches {
+            insert_batches_json.insert(k.clone(), v.clone());
+        }
+    }
+
+    let can_skip_b0 = !rebuild
+        && effective_resume >= 0
+        && PathBuf::from(format!("{index_path_str}_{effective_resume}")).is_dir()
+        && existing_results
+            .as_ref()
+            .and_then(|r| r.get("benchmark0_query_before_insert"))
+            .is_some();
+
+    let (build_seconds, b0_r1, b0_r2) = if can_skip_b0 {
+        let r = existing_results.as_ref().unwrap();
+        let bs = r
+            .get("build timeSeconds")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1e-4);
+        let r1 = r
+            .get("benchmark0_query_before_insert")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let r2 = r
+            .get("benchmark0b_query_before_insert_round2")
+            .cloned()
+            .unwrap_or_else(|| r1.clone());
+        println!(
+            "[Benchmark] Resuming after batch {}/{}; reusing initial results from {}",
+            effective_resume + 1,
+            batches,
+            output_file
+        );
+        let _ = std::io::stdout().flush();
+        (bs, r1, r2)
+    } else {
+        let built_seconds: f64;
+        let index = if rebuild || !index_path.is_dir() {
+            if index_path.exists() {
+                let _ = fs::remove_dir_all(&index_path);
+            }
+            fs::create_dir_all(&index_path)
+                .map_err(|e| format!("Failed to create {index_path_str}: {e}"))?;
 
         let build_start = Instant::now();
         let posting_limit = (4 * std::mem::size_of::<T>()).to_string();
@@ -764,8 +995,13 @@ fn run_benchmark_typed<T: VectorElement>(
             .unwrap();
         idx.set_parameter("ExcludeHead", "false", Some("BuildSSDIndex"))
             .unwrap();
-        idx.set_parameter("ResultNum", "10", Some("BuildSSDIndex"))
+        idx.set_parameter("ResultNum", &search_k.to_string(), Some("BuildSSDIndex"))
             .unwrap();
+        if let Some(ref q) = quantizer_opt {
+            let _ = idx.set_parameter("QuantizerFilePath", &quantizer_path, Some("Base"));
+            let _ = idx.set_parameter("EnableADC", "true", Some("BuildSSDIndex"));
+            idx.set_quantizer(Some(Arc::clone(q)));
+        }
         idx.set_parameter(
             "SearchThreadNum",
             &num_search_threads.to_string(),
@@ -835,104 +1071,154 @@ fn run_benchmark_typed<T: VectorElement>(
             }
         }
 
-        let base_vs = all_vecs.slice_range(0, base_vector_count as SizeType);
-        let base_meta = Arc::new(MemMetadataSet::new());
-        for vid in 0..base_vector_count {
-            base_meta.add(vid.to_string().as_bytes());
-        }
-        idx.set_metadata(Some(base_meta));
-        idx.build_index(
-            base_vs.data(),
-            base_vector_count as SizeType,
-            dimension,
-            false,
-        )
-        .map_err(|e| format!("BuildIndex failed: {e:?}"))?;
+        let direct_file_build = if all_vecs_opt.is_none()
+            && insert_vector_count == 0
+            && delete_vector_count == 0
+            && !vector_path.is_empty()
+        {
+            if let Ok(mut f) = File::open(&vector_path) {
+                use std::io::Read;
+                let mut hdr = [0u8; 8];
+                if f.read_exact(&mut hdr).is_ok() {
+                    let file_rows = i32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                    file_rows > 0 && (file_rows as usize) == base_vector_count
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
 
-        println!("SPFresh: initialize p_localToGlobal(0) and versionMap ({base_vector_count})");
-        build_seconds = build_start.elapsed().as_secs_f64().max(1e-6);
-        idx
-    } else {
-        build_seconds = 1e-4;
-        SpannIndex::<T>::load_index_from_folder(&index_path)
-            .map_err(|e| format!("LoadIndex({index_path_str}) failed: {e:?}"))?
+        if direct_file_build {
+            let _ = idx.set_parameter("VectorPath", &vector_path, Some("Base"));
+            let _ = idx.set_parameter("VectorType", "DEFAULT", Some("Base"));
+            let _ = idx.set_parameter("VectorSize", &base_vector_count.to_string(), Some("Base"));
+            idx.build_index_from_options(false)
+                .map_err(|e| format!("BuildIndexFromOptions failed: {e:?}"))?;
+        } else {
+            let base_vs = if let Some(ref all_vecs) = all_vecs_opt {
+                all_vecs.slice_range(0, base_vector_count as SizeType)
+            } else {
+                let vs = BasicVectorSet::load_range(
+                    Path::new(&vector_path),
+                    vec_load_type,
+                    0,
+                    base_vector_count as SizeType,
+                )
+                .map_err(|e| format!("Failed to load base slice from {vector_path}: {e:?}"))?;
+                if (vs.count() as usize) < base_vector_count {
+                    return Err(format!(
+                        "Base slice smaller than requested ({} < {})",
+                        vs.count(),
+                        base_vector_count
+                    ));
+                }
+                vs
+            };
+            let base_meta = Arc::new(MemMetadataSet::new());
+            for vid in 0..base_vector_count {
+                base_meta.add(vid.to_string().as_bytes());
+            }
+            idx.set_metadata(Some(base_meta));
+            idx.build_index(
+                base_vs.data(),
+                base_vector_count as SizeType,
+                dimension,
+                false,
+            )
+            .map_err(|e| format!("BuildIndex failed: {e:?}"))?;
+            drop(base_vs);
+        }
+
+            println!("SPFresh: initialize p_localToGlobal(0) and versionMap ({base_vector_count})");
+            built_seconds = build_start.elapsed().as_secs_f64().max(1e-6);
+            idx
+        } else {
+            built_seconds = existing_results
+                .as_ref()
+                .and_then(|r| r.get("build timeSeconds"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1e-4);
+            SpannIndex::<T>::load_index_from_folder(&index_path)
+                .map_err(|e| format!("LoadIndex({index_path_str}) failed: {e:?}"))?
+        };
+
+        let _ = benchmark_query_performance(
+            &index,
+            &queryset,
+            None,
+            top_k,
+            search_k,
+            num_search_threads,
+            num_queries,
+            0,
+            batches,
+            layers,
+            false,
+        );
+        let r1 = benchmark_query_performance(
+            &index,
+            &queryset,
+            truth_opt.as_ref(),
+            top_k,
+            search_k,
+            num_search_threads,
+            num_queries,
+            0,
+            batches,
+            layers,
+            true,
+        );
+        let _ = benchmark_query_performance(
+            &index,
+            &queryset,
+            None,
+            top_k,
+            search_k,
+            num_search_threads,
+            num_queries,
+            0,
+            batches,
+            layers,
+            false,
+        );
+        let r2 = benchmark_query_performance(
+            &index,
+            &queryset,
+            truth_opt.as_ref(),
+            top_k,
+            search_k,
+            num_search_threads,
+            num_queries,
+            0,
+            batches,
+            layers,
+            true,
+        );
+
+        index
+            .save_index_to_folder(&index_path)
+            .map_err(|e| format!("SaveIndex({index_path_str}) failed: {e:?}"))?;
+        println!("Save MetaIndex({})", index.get_num_samples());
+        drop(index);
+
+        log_benchmark_search_summary("Initial R1", &r1);
+        log_benchmark_search_summary("Initial R2", &r2);
+        write_benchmark_json_incremental(
+            output_file,
+            &config_json,
+            built_seconds,
+            &r1,
+            &r2,
+            &insert_batches_json,
+        )?;
+        (built_seconds, r1, r2)
     };
 
-    let _ = benchmark_query_performance(
-        &index,
-        &queryset,
-        None,
-        top_k,
-        top_k,
-        num_search_threads,
-        num_queries,
-        0,
-        batches,
-        layers,
-        false,
-    );
-    let b0_r1 = benchmark_query_performance(
-        &index,
-        &queryset,
-        truth_opt.as_ref(),
-        top_k,
-        top_k,
-        num_search_threads,
-        num_queries,
-        0,
-        batches,
-        layers,
-        true,
-    );
-    let _ = benchmark_query_performance(
-        &index,
-        &queryset,
-        None,
-        top_k,
-        top_k,
-        num_search_threads,
-        num_queries,
-        0,
-        batches,
-        layers,
-        false,
-    );
-    let b0_r2 = benchmark_query_performance(
-        &index,
-        &queryset,
-        truth_opt.as_ref(),
-        top_k,
-        top_k,
-        num_search_threads,
-        num_queries,
-        0,
-        batches,
-        layers,
-        true,
-    );
-
-    index
-        .save_index_to_folder(&index_path)
-        .map_err(|e| format!("SaveIndex({index_path_str}) failed: {e:?}"))?;
-    println!("Save MetaIndex({})", index.get_num_samples());
-    drop(index);
-
-    let mut insert_batches_json = Map::new();
-    let checkpoint_file = index_path.join("checkpoint.txt");
-
     if insert_batch_size > 0 {
-        let mut effective_resume = resume;
-        if effective_resume < 0 && checkpoint_file.is_file() {
-            if let Ok(txt) = fs::read_to_string(&checkpoint_file) {
-                if let Ok(last_batch) = txt.trim().parse::<i32>() {
-                    let saved_dir = PathBuf::from(format!("{index_path_str}_{last_batch}"));
-                    if last_batch >= 0 && saved_dir.is_dir() {
-                        effective_resume = last_batch;
-                    }
-                }
-            }
-        }
-
         let mut prev_path = if effective_resume >= 0 {
             PathBuf::from(format!("{index_path_str}_{effective_resume}"))
         } else {
@@ -940,6 +1226,9 @@ fn run_benchmark_typed<T: VectorElement>(
         };
 
         let start_iter = (effective_resume + 1).max(0) as usize;
+        let inplace_batches = std::env::var("BENCHMARK_INPLACE_BATCHES")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
         for iter in start_iter..batches {
             let clone_path = PathBuf::from(format!("{index_path_str}_{iter}"));
             if clone_path.exists() {
@@ -957,7 +1246,15 @@ fn run_benchmark_typed<T: VectorElement>(
 
             let t_clone = Instant::now();
             drop(prev_index);
-            copy_dir_recursive(&prev_path, &clone_path)?;
+            if inplace_batches {
+                if prev_path != clone_path {
+                    fs::rename(&prev_path, &clone_path)
+                        .map_err(|e| format!("rename {:?} -> {:?}: {e}", prev_path, clone_path))?;
+                    let _ = fs::create_dir_all(&index_path);
+                }
+            } else {
+                copy_dir_recursive(&prev_path, &clone_path)?;
+            }
             let clone_index = SpannIndex::<T>::load_index_from_folder(&clone_path)
                 .map_err(|e| format!("Clone load {:?} failed: {e:?}", clone_path))?;
             let _ = clone_index.set_parameter(
@@ -971,10 +1268,31 @@ fn run_benchmark_typed<T: VectorElement>(
             let clone_sec = t_clone.elapsed().as_secs_f64();
 
             let batch_vec_start = base_vector_count + iter * insert_batch_size;
-            let batch_vs = all_vecs.slice_range(
-                batch_vec_start as SizeType,
-                (batch_vec_start + insert_batch_size) as SizeType,
-            );
+            let batch_vs = if let Some(ref all_vecs) = all_vecs_opt {
+                all_vecs.slice_range(
+                    batch_vec_start as SizeType,
+                    (batch_vec_start + insert_batch_size) as SizeType,
+                )
+            } else {
+                let vs = BasicVectorSet::load_range(
+                    Path::new(&vector_path),
+                    vec_load_type,
+                    batch_vec_start as SizeType,
+                    (batch_vec_start + insert_batch_size) as SizeType,
+                )
+                .map_err(|e| {
+                    format!("Failed to load batch {} slice from {vector_path}: {e:?}", iter + 1)
+                })?;
+                if (vs.count() as usize) < insert_batch_size {
+                    return Err(format!(
+                        "Batch {} slice smaller than requested ({} < {})",
+                        iter + 1,
+                        vs.count(),
+                        insert_batch_size
+                    ));
+                }
+                vs
+            };
 
             let sent = AtomicUsize::new(0);
             let add_failed = AtomicUsize::new(0);
@@ -998,7 +1316,7 @@ fn run_benchmark_typed<T: VectorElement>(
                         while !stop_ref.load(Ordering::Relaxed) {
                             let qi = qcur_ref.fetch_add(1, Ordering::Relaxed) % q_cnt;
                             let q_bytes = qset_ref.get_vector(qi as SizeType).unwrap();
-                            let mut qr = QueryResult::new(q_bytes, top_k, false);
+                            let mut qr = QueryResult::new(q_bytes, search_k, false);
                             let t0 = Instant::now();
                             if idx_ref.search_index(&mut qr, false).is_ok() {
                                 local_lats.push(t0.elapsed().as_secs_f64() * 1000.0);
@@ -1066,7 +1384,7 @@ fn run_benchmark_typed<T: VectorElement>(
                 &queryset,
                 None,
                 top_k,
-                top_k,
+                search_k,
                 num_search_threads,
                 num_queries,
                 iter + 1,
@@ -1079,7 +1397,7 @@ fn run_benchmark_typed<T: VectorElement>(
                 &queryset,
                 truth_opt.as_ref(),
                 top_k,
-                top_k,
+                search_k,
                 num_search_threads,
                 num_queries,
                 iter + 1,
@@ -1092,7 +1410,7 @@ fn run_benchmark_typed<T: VectorElement>(
                 &queryset,
                 None,
                 top_k,
-                top_k,
+                search_k,
                 num_search_threads,
                 num_queries,
                 iter + 1,
@@ -1105,7 +1423,7 @@ fn run_benchmark_typed<T: VectorElement>(
                 &queryset,
                 truth_opt.as_ref(),
                 top_k,
-                top_k,
+                search_k,
                 num_search_threads,
                 num_queries,
                 iter + 1,
@@ -1143,6 +1461,25 @@ fn run_benchmark_typed<T: VectorElement>(
             }
             insert_batches_json.insert(format!("batch_{}", iter + 1), batch_entry);
 
+            println!(
+                "[Benchmark] Batch {}/{}: inserted={} in {:.1}s ({:.1} vec/s)",
+                iter + 1,
+                batches,
+                insert_batch_size,
+                ins_sec,
+                ins_tput
+            );
+            log_benchmark_search_summary(&format!("Batch {}/{} R1", iter + 1, batches), &search_r1);
+            log_benchmark_search_summary(&format!("Batch {}/{} R2", iter + 1, batches), &search_r2);
+            write_benchmark_json_incremental(
+                output_file,
+                &config_json,
+                build_seconds,
+                &b0_r1,
+                &b0_r2,
+                &insert_batches_json,
+            )?;
+
             drop(clone_index);
             prev_path = clone_path;
             if iter > 0 {
@@ -1152,55 +1489,14 @@ fn run_benchmark_typed<T: VectorElement>(
         }
     }
 
-    let value_type_str = match T::VALUE_TYPE {
-        VectorValueType::Float => "Float",
-        VectorValueType::Int8 => "Int8",
-        VectorValueType::UInt8 => "UInt8",
-        VectorValueType::Int16 => "Int16",
-        VectorValueType::Undefined => "Undefined",
-    };
-
-    let unix_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
-    let root_json = json!({
-        "timestamp": format!("{unix_secs}"),
-        "config": {
-            "vectorPath": vector_path,
-            "queryPath": query_path,
-            "truthPath": truth_path,
-            "indexPath": index_path_str,
-            "quantizerPath": quantizer_path,
-            "ValueType": value_type_str,
-            "dimension": dimension,
-            "baseVectorCount": base_vector_count,
-            "insertVectorCount": insert_vector_count,
-            "DeleteVectorCount": delete_vector_count,
-            "BatchNum": batches,
-            "topK": top_k,
-            "numQueries": num_queries,
-            "numSearchThreads": num_search_threads,
-            "numInsertThreads": num_insert_threads,
-            "layers": layers,
-            "DistMethod": dist_str,
-        },
-        "results": {
-            "build timeSeconds": build_seconds,
-            "benchmark0_query_before_insert": b0_r1,
-            "benchmark0b_query_before_insert_round2": b0_r2,
-            "benchmark1_insert": Value::Object(insert_batches_json),
-        }
-    });
-
-    let mut out = BufWriter::new(
-        File::create(output_file)
-            .map_err(|e| format!("Failed to create output JSON {output_file}: {e}"))?,
-    );
-    serde_json::to_writer_pretty(&mut out, &root_json).map_err(|e| e.to_string())?;
-    writeln!(&mut out).map_err(|e| e.to_string())?;
-    out.flush().map_err(|e| e.to_string())?;
+    write_benchmark_json_incremental(
+        output_file,
+        &config_json,
+        build_seconds,
+        &b0_r1,
+        &b0_r2,
+        &insert_batches_json,
+    )?;
     Ok(())
 }
 
