@@ -19,9 +19,9 @@ runs the following pipeline automatically:
 | Stage | Job | Where it runs | What it verifies |
 | --- | --- | --- | --- |
 | **Tier 1: Correctness** | `documentation` | GitHub Cloud | Markdown link/heading/fence checks (`Tools/check-docs.mjs`), shell syntax, offline SHA256 & metric verification of published SIFT10M/1M reports, and CI unit tests |
-| **Tier 1: Correctness** | `linux-baseline` | GitHub Cloud | Release build, C++/Python SDKs & CLI cross-process reload, `exact_truth` tie-breaking, **auto-discovered C++ unit suites**, and the **SPANN `FILEIO` dynamic-layer grow/shrink/merge suite** |
-| **Tier 1: Correctness** | `linux-asan` | GitHub Cloud | AddressSanitizer (`-DUSE_ASAN=ON`) across concurrent containers and SPANN dynamic-layer workloads to catch overflows and use-after-free bugs |
-| **Tier 1: Correctness** | `linux-feature-matrix` | GitHub Cloud | Parallel builds and tests for `TIKV=ON` (`TiKVIOTest` + `DynamicLayerTest` with regenerated `kvproto`) and `RABITQ=ON` (`RaBitQQuantizerTest`) |
+| **Tier 1: Correctness** | `linux-baseline` | GitHub Cloud | Release default build (`MULTITENANT=OFF`), C++/Python SDKs & CLI cross-process reload, `MULTITENANT=OFF` legacy server & unsupported-RPC rejection (`Test/python/test_multitenant_off.py`), `exact_truth` tie-breaking, **auto-discovered C++ unit suites**, and the **SPANN `FILEIO` dynamic-layer grow/shrink/merge suite** |
+| **Tier 1: Correctness** | `linux-asan` | GitHub Cloud | AddressSanitizer (`-DUSE_ASAN=ON`) across concurrent containers, SPANN dynamic-layer workloads, and `-DMULTITENANT=ON` concurrent `ReadEpoch` / LRU eviction / delete-reclaim tests |
+| **Tier 1: Correctness** | `linux-feature-matrix` | GitHub Cloud | Parallel builds and tests for `TIKV=ON` (`TiKVIOTest` + `DynamicLayerTest`), `RABITQ=ON` (`RaBitQQuantizerTest`), and `MULTITENANT=ON` (`SPTAGTenantTest`, `SPTAGTiKVClientTest`, and `Test/tenant_smoke.py`) |
 | **Tier 2: Performance Evidence** | `sift10m-perf-evidence-gate` | Committer host $\rightarrow$ Cloud verification | When core engine paths change, verifies `ci-evidence/sift10m-fileio/` (**same-host Pre-PR Base vs Post-PR Candidate** across `sift10m-fileio-layer1-matched` and `sift10m-fileio-layer2`): checks `base_source_tree_sha256` & `source_tree_sha256`, canonical BigANN 10M hashes, all 22 query rounds, 10 insert batches, and `check_count` 10M bijection |
 | **Final Audit & Merge** | `ai-merge-gate` | GitHub Cloud (`github-copilot-cli`) | Evaluates all job statuses and the 11-phase / 10-batch paired SIFT10M series against [`.github/ci-merge-instructions.md`](../.github/ci-merge-instructions.md): **filters isolated single-batch host jitter and rejects any genuine recall, search-latency, QPS, or insertion regression**, updating a sticky PR comment and auto-merging passing PRs |
 
@@ -202,6 +202,30 @@ Run locally or in CI:
 ./Tools/ci/run_local_ci.sh --suite sift --profile my-custom-bench
 ```
 
+#### Built-in Multi-Tenant Suites & Performance Gate
+
+Because `-DMULTITENANT=ON` is an opt-in CMake feature requiring RocksDB, CI
+verifies both the default `MULTITENANT=OFF` path (`linux-baseline`) and explicit
+`MULTITENANT=ON` builds (`linux-feature-matrix` + `linux-asan`), plus an
+in-process `tenantperf` query & dynamic `Insert` resource/recall/A-B benchmark
+profile
+([`Tools/ci/profiles/multitenant-sift-gate.json`](../Tools/ci/profiles/multitenant-sift-gate.json))
+covering all-resident vs single-tenant `Legacy` SPANN, constrained-LRU dirty
+snapshot eviction, uncheckpointed `_exit(0)` crash + WAL (`recovery_log`) replay,
+read-only reopen thread reclamation, and same-host `Base` vs `PR` A/B query and
+insert ratios:
+
+```bash
+# Full C++ MultiTenant + PostingBackends + TiKVPostingClient + CLI/server smoke:
+./Tools/ci/run_local_ci.sh --suite multitenant
+
+# Multi-tenant ASAN concurrency, ReadEpoch retirement, and LRU eviction checks:
+./Tools/ci/run_local_ci.sh --suite multitenant-asan
+
+# In-process tenantperf query + dynamic Insert + LRU/WAL + Base-vs-PR A-B gate:
+./Tools/ci/run_local_ci.sh --suite multitenant-ab --perf-mode hard
+```
+
 ---
 
 ## 4. Customizing Metrics & AI Auto-Merge Criteria
@@ -240,6 +264,7 @@ Unattended PR review and auto-merge are controlled by two versioned files:
      - `linux-asan`
      - `linux-feature-matrix (tikv-mock, -DTIKV=ON -DRABITQ=OFF, TiKVIOTest:DynamicLayerTest)`
      - `linux-feature-matrix (rabitq, -DTIKV=OFF -DRABITQ=ON, RaBitQQuantizerTest)`
+     - `linux-feature-matrix (multitenant, -DROCKSDB=ON -DMULTITENANT=ON -DTIKV=ON -DRABITQ=ON, MultiTenant:PostingBackends:TiKVPostingClient)`
      - `sift10m-perf-evidence-gate`
      - `ai-merge-gate`
 

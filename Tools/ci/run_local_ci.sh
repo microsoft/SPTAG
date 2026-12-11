@@ -33,7 +33,8 @@ Usage: ./Tools/ci/run_local_ci.sh [options]
 
 Options:
   --suite <name>         Suite to run: quick (default), all, docs, unit, dynamic-layer,
-                         asan, tikv-mock, rabitq, record-sift10m, verify-sift10m, ab, sift
+                         asan, multitenant, multitenant-asan, multitenant-ab,
+                         tikv-mock, rabitq, record-sift10m, verify-sift10m, ab, sift
   --profile <name>       Benchmark profile name in Tools/ci/profiles/ (for --suite sift)
   --profile-file <path>  Custom benchmark profile JSON file (for --suite sift)
   --scratch-dir <dir>    Temporary scratch disk directory for 10M index files (for record-sift10m)
@@ -129,7 +130,7 @@ build_baseline() {
     -DCMAKE_BUILD_TYPE=Release \
     -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DTIKV=OFF -DGPU=OFF -DRABITQ=OFF \
     -DLIBRARYONLY=OFF
-  cmake --build "$bdir" --target _SPTAG indexbuilder indexsearcher SPTAGTest --parallel "$JOBS"
+  cmake --build "$bdir" --target _SPTAG _SPTAGClient server indexbuilder indexsearcher SPTAGTest --parallel "$JOBS"
   g++ -O3 -std=c++20 -mavx2 -fopenmp -DTBB -IAnnService "${CXX_PREFIX_FLAGS[@]}" \
     evaluation/2026-11-05-sift10m-tikv-pool16-cq8/exact_truth.cpp \
     Release/libDistanceUtils.a \
@@ -186,8 +187,67 @@ run_asan() {
   cmake --build build-local-asan --target SPTAGTest --parallel "$JOBS"
   ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:strict_string_checks=1" \
     "$WORK_DIR/asan-bin/SPTAGTest" \
-    '--run_test=CommonHelperTest:IniReaderTest:ConcurrentHashMapTest:FileIOLayerTest/ShrinkPreScreensIneligibleDeletionsAndTargetRejections:FileIOLayerTest/OrdinaryMergeHonorsConfiguredThreshold:FileIOLayerTest/AutomaticOrdinaryMergeSmallWorkload' \
+    '--run_test=CommonHelperTest:IniReaderTest:ConcurrentHashMapTest:MultiTenantCoreTest:FileIOLayerTest/ShrinkPreScreensIneligibleDeletionsAndTargetRejections:FileIOLayerTest/OrdinaryMergeHonorsConfiguredThreshold:FileIOLayerTest/AutomaticOrdinaryMergeSmallWorkload' \
     --log_level=test_suite --color_output=no
+}
+
+run_multitenant() {
+  ensure_zstd
+  git submodule update --init ThirdParty/RaBitQOfficial
+  (cd ThirdParty/kvproto && ./generate_cpp.sh)
+  local mt_bdir="$WORK_DIR/build-multitenant"
+  local mt_bin="$WORK_DIR/multitenant-bin"
+  echo "=== [multitenant] Building MULTITENANT=ON + TIKV=ON + RABITQ=ON targets ==="
+  cmake -S . -B "$mt_bdir" "${GENERATOR_ARGS[@]}" "${CMAKE_EXTRA_ARGS[@]}" \
+    -DCMAKE_BUILD_TYPE=Release -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DGPU=OFF -DLARGEVID=OFF \
+    -DLIBRARYONLY=OFF -DMULTITENANT=ON -DTIKV=ON -DRABITQ=ON \
+    -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$mt_bin" \
+    -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$mt_bin" \
+    -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$mt_bin"
+  cmake --build "$mt_bdir" --target SPTAGTenantTest SPTAGTiKVClientTest tenanttool server _SPTAGClient --parallel "$JOBS"
+  if [ -f "$REPO_ROOT/Release/SPTAGClient.py" ] && [ ! -f "$mt_bin/SPTAGClient.py" ]; then
+    cp "$REPO_ROOT/Release/SPTAGClient.py" "$mt_bin/SPTAGClient.py"
+  elif [ -f "$mt_bdir/Wrappers/SPTAGClient.py" ] && [ ! -f "$mt_bin/SPTAGClient.py" ]; then
+    cp "$mt_bdir/Wrappers/SPTAGClient.py" "$mt_bin/SPTAGClient.py"
+  fi
+  OMP_NUM_THREADS=2 "$mt_bin/SPTAGTenantTest" --log_level=test_suite --color_output=no
+  OMP_NUM_THREADS=2 "$mt_bin/SPTAGTiKVClientTest" --log_level=test_suite --color_output=no
+  OMP_NUM_THREADS=2 python3 "$REPO_ROOT/Test/tenant_smoke.py" --bin-dir "$mt_bin"
+}
+
+run_multitenant_asan() {
+  ensure_zstd
+  local mt_asan_bdir="$WORK_DIR/build-multitenant-asan"
+  local mt_asan_bin="$WORK_DIR/multitenant-asan-bin"
+  echo "=== [multitenant-asan] Building and running multi-tenant ASAN concurrency & LRU suite ==="
+  cmake -S . -B "$mt_asan_bdir" "${GENERATOR_ARGS[@]}" "${CMAKE_EXTRA_ARGS[@]}" \
+    -DCMAKE_BUILD_TYPE=Release -DUSE_ASAN=ON -DMULTITENANT=ON \
+    -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DTIKV=OFF -DGPU=OFF -DRABITQ=OFF \
+    -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$mt_asan_bin" \
+    -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$mt_asan_bin" \
+    -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$mt_asan_bin"
+  cmake --build "$mt_asan_bdir" --target SPTAGTenantTest --parallel "$JOBS"
+  OMP_NUM_THREADS=2 ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:strict_string_checks=1" \
+    "$mt_asan_bin/SPTAGTenantTest" \
+    '--run_test=MultiTenant/ConcurrentEpochReadersEvictionAndDeleteReclaimSafely:MultiTenant/LRUEvictionChurnStabilizesMemoryAndThreadsAcrossPasses:MultiTenant/ReadOnlyLoadDefersThreadsAndLocksAndCleanReopenSkipsLoad:MultiTenant/ConcurrentSearchInsertUnloadAndCheckpoint:PostingBackends/InProcessPostingBackendContract' \
+    --log_level=test_suite --color_output=no
+}
+
+run_multitenant_ab() {
+  ensure_zstd
+  local resolved_base=""
+  if [ -n "$BASE_REF" ]; then
+    resolved_base="$BASE_REF"
+  else
+    resolved_base="$(resolve_default_base_sha)"
+  fi
+  mkdir -p "$WORK_DIR/multitenant-ab"
+  SPTAG_MT_BASE_REF="$resolved_base" python3 Tools/ci/sift_eval_gate.py sift-profile \
+    --profile multitenant-sift-gate \
+    --binary "$REPO_ROOT/Tools/ci/multitenant_bench_gate.py" \
+    --sift-data-dir "$SIFT_DATA_DIR" \
+    --work-dir "$WORK_DIR/multitenant-ab" \
+    --perf-mode "$PERF_MODE"
 }
 
 run_tikv_mock() {
@@ -256,11 +316,12 @@ run_sift() {
   mkdir -p "$WORK_DIR/sift"
   if [ -z "$PROFILE_FILE" ]; then
     case "$PROFILE" in
+      multitenant-*) REQ_SCALE="" ;;
       *10m*) REQ_SCALE="10m" ;;
       *dynamic-lifecycle*) REQ_SCALE="11m" ;;
       *) REQ_SCALE="1m" ;;
     esac
-    if [ ! -f "$SIFT_DATA_DIR/query.10k.u8bin" ] && [ ! -f "$SIFT_DATA_DIR/query.10K.u8bin" ]; then
+    if [ -n "$REQ_SCALE" ] && [ ! -f "$SIFT_DATA_DIR/query.10k.u8bin" ] && [ ! -f "$SIFT_DATA_DIR/query.10K.u8bin" ]; then
       echo "=== [sift] SIFT dataset not found in $SIFT_DATA_DIR; auto-downloading scale=$REQ_SCALE ==="
       python3 Tools/ci/prepare_sift_data.py --scale "$REQ_SCALE" --output-dir "$SIFT_DATA_DIR"
     fi
@@ -368,6 +429,9 @@ case "$SUITE" in
   unit) run_unit ;;
   dynamic-layer) run_dynamic_layer ;;
   asan) run_asan ;;
+  multitenant) run_multitenant ;;
+  multitenant-asan) run_multitenant_asan ;;
+  multitenant-ab) run_multitenant_ab ;;
   tikv-mock) run_tikv_mock ;;
   rabitq) run_rabitq ;;
   record-sift10m) run_record_sift10m ;;
