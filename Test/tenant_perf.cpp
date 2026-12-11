@@ -31,6 +31,10 @@
 #include <random>
 #include <sstream>
 #include <sys/resource.h>
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include <thread>
 
 using namespace SPTAG;
@@ -73,7 +77,7 @@ const Helper::IniReader *BenchmarkProfile()
 SPANN::TenantIndexManager::Limits BenchmarkLimits(int slots)
 {
     SPANN::TenantIndexManager::Limits limits;
-    limits.maxTenants = 128;
+    limits.maxTenants = EnvironmentNumber("TENANT_PERF_MAX_TENANTS", 1024);
     limits.maxResidentTenants = slots;
     auto maxVectors = EnvironmentNumber("TENANT_PERF_MAX_VECTORS", limits.maxVectorsPerTenant);
     if (maxVectors < 64 || maxVectors > uint64_t(MaxSize))
@@ -84,6 +88,13 @@ SPANN::TenantIndexManager::Limits BenchmarkLimits(int slots)
         throw std::runtime_error("Cache budget must be between 1 and 4096 MiB");
     limits.cacheBytes = cacheMiB << 20;
     limits.maxResidentBytes = EnvironmentNumber("TENANT_PERF_RESIDENT_BYTES", limits.maxResidentBytes);
+    limits.residentWaitMilliseconds =
+        uint32_t(EnvironmentNumber("TENANT_PERF_RESIDENT_WAIT_MS", limits.residentWaitMilliseconds));
+    limits.autoCheckpoint = EnvironmentNumber("TENANT_PERF_AUTO_CHECKPOINT", 1) != 0;
+    if (std::getenv("TENANT_PERF_CHECKPOINT_LOG_KIB"))
+        limits.checkpointLogBytes = EnvironmentNumber("TENANT_PERF_CHECKPOINT_LOG_KIB", 1024) << 10;
+    if (std::getenv("TENANT_PERF_CHECKPOINT_MIN_SEC"))
+        limits.checkpointMinIntervalSeconds = uint32_t(EnvironmentNumber("TENANT_PERF_CHECKPOINT_MIN_SEC", 0));
     if (const char *storage = std::getenv("SPTAG_POSTING_STORAGE"))
         if (!Helper::Convert::ConvertStringTo<Storage>(storage, limits.posting.storage))
             throw std::runtime_error("Invalid SPTAG_POSTING_STORAGE");
@@ -266,7 +277,16 @@ void BuildLegacy(const std::string &root, const Vectors &vectors, int count, boo
     set("BuildSSDIndex", "isExecute", "true");
     set("BuildSSDIndex", "BuildSsdIndex", "true");
     set("BuildSSDIndex", "TmpDir", root);
-    set("BuildSSDIndex", "Storage", "ROCKSDBIO");
+    const char *legacyStorage = std::getenv("SPTAG_POSTING_STORAGE");
+    if (legacyStorage && std::string(legacyStorage) == "FILEIO")
+    {
+        set("Base", "DataCapacity", "4194304");
+        set("BuildHead", "DataCapacity", "4194304");
+        set("BuildSSDIndex", "StartFileSizeGB", "1");
+        set("BuildSSDIndex", "GrowthFileSizeGB", "1");
+        set("BuildSSDIndex", "MaxFileSizeGB", "4");
+    }
+    set("BuildSSDIndex", "Storage", legacyStorage ? legacyStorage : "ROCKSDBIO");
     set("BuildSSDIndex", "Update", "true");
     // Read-only measurements must not trigger background merges.
     set("BuildSSDIndex", "AsyncMergeInSearch", "false");
@@ -870,6 +890,582 @@ void QueryIO(int argc, char **argv)
                                    std::to_string(readsAfter - readsBefore) + "\n");
 }
 #endif
+
+std::pair<uint64_t, uint64_t> ReadProcRssAndThreads()
+{
+    uint64_t rssKiB = 0, threads = 0;
+    std::ifstream status("/proc/self/status");
+    std::string line;
+    while (std::getline(status, line))
+    {
+        if (line.rfind("VmRSS:", 0) == 0)
+        {
+            std::istringstream in(line.substr(6));
+            in >> rssKiB;
+        }
+        else if (line.rfind("Threads:", 0) == 0)
+        {
+            std::istringstream in(line.substr(8));
+            in >> threads;
+        }
+    }
+    return {rssKiB, threads};
+}
+
+double PercentileSorted(const std::vector<double> &sorted, double p)
+{
+    if (sorted.empty())
+        return -1.0;
+    return sorted[std::min(sorted.size() - 1, size_t(p * sorted.size()))];
+}
+
+void InsertMany(int argc, char **argv)
+{
+    // insert-many MODE ROOT MANIFEST QUERIES OUT SLOTS WRITERS READERS BATCH_ROWS OPS_PER_TENANT uniform|hot [checkpoint|crash-recover]
+    if (argc != 13 && argc != 14)
+        throw std::runtime_error(
+            "insert-many legacy|tenant ROOT MANIFEST QUERIES OUT SLOTS WRITERS READERS BATCH_ROWS OPS_PER_TENANT uniform|hot [checkpoint|crash-recover]");
+    const std::string mode = argv[2];
+    const std::string root = argv[3];
+    const std::string manifestPath = argv[4];
+    const std::string queryPath = argv[5];
+    const std::string outPath = argv[6];
+    const int slots = std::stoi(argv[7]);
+    const int writers = std::stoi(argv[8]);
+    const int readers = std::stoi(argv[9]);
+    const int batchRows = std::stoi(argv[10]);
+    const int opsPerTenant = std::stoi(argv[11]);
+    const std::string mix = argv[12];
+    const std::string persistMode = (argc == 14) ? argv[13] : "checkpoint";
+
+    if (mode != "legacy" && mode != "tenant")
+        throw std::runtime_error("insert-many mode must be legacy or tenant");
+#ifndef TENANT_BENCH_CURRENT
+    if (mode != "legacy")
+        throw std::runtime_error("This binary only supports legacy mode");
+#endif
+    if (slots < 1 || writers < 1 || writers > 64 || readers < 0 || readers > 64 || batchRows < 1 ||
+        opsPerTenant < 1 || (mix != "uniform" && mix != "hot") ||
+        (persistMode != "checkpoint" && persistMode != "crash-recover"))
+        throw std::runtime_error("Invalid insert-many parameters");
+    if (persistMode == "crash-recover" && mode != "tenant")
+        throw std::runtime_error("crash-recover is supported only in tenant mode");
+    if (std::filesystem::exists(outPath))
+        throw std::runtime_error("Refusing to overwrite result: " + outPath);
+
+    struct ShardSpec
+    {
+        std::string name;
+        std::unique_ptr<Vectors> vectors;
+        int initial = 0;
+        int plannedOps = 0;
+    };
+    std::vector<ShardSpec> shards;
+    {
+        std::ifstream manifest(manifestPath);
+        if (!manifest)
+            throw std::runtime_error("Cannot open manifest: " + manifestPath);
+        std::string name, path;
+        int initial = 0;
+        while (manifest >> name)
+        {
+            if (!(manifest >> path >> initial))
+                throw std::runtime_error("Malformed manifest: " + manifestPath);
+            shards.push_back({name, std::make_unique<Vectors>(path), initial, 0});
+        }
+    }
+    if (shards.empty() || (mode == "legacy" && shards.size() != 1))
+        throw std::runtime_error("Invalid tenant count in manifest for mode " + mode);
+
+    const int numTenants = int(shards.size());
+    const int totalOps = numTenants * opsPerTenant;
+    if (mix == "uniform" || numTenants == 1)
+    {
+        for (auto &s : shards)
+            s.plannedOps = opsPerTenant;
+    }
+    else
+    {
+        const int hotTenants = std::max(1, numTenants / 5);
+        const int coldTenants = numTenants - hotTenants;
+        const int hotOpsTotal = int(std::llround(totalOps * 0.80));
+        const int coldOpsTotal = totalOps - hotOpsTotal;
+        for (int i = 0; i < hotTenants; ++i)
+            shards[i].plannedOps = hotOpsTotal / hotTenants + (i < (hotOpsTotal % hotTenants) ? 1 : 0);
+        for (int i = 0; i < coldTenants; ++i)
+            shards[hotTenants + i].plannedOps =
+                coldOpsTotal / coldTenants + (i < (coldOpsTotal % coldTenants) ? 1 : 0);
+    }
+
+    std::vector<int> tasks;
+    tasks.reserve(totalOps);
+    for (int t = 0; t < numTenants; ++t)
+    {
+        const int needed = shards[t].initial + shards[t].plannedOps * batchRows;
+        if (needed > shards[t].vectors->count)
+            throw std::runtime_error("Shard " + shards[t].name + " has " + std::to_string(shards[t].vectors->count) +
+                                     " rows, needs " + std::to_string(needed));
+        tasks.insert(tasks.end(), shards[t].plannedOps, t);
+    }
+    {
+        std::mt19937 taskRng(20261211);
+        std::shuffle(tasks.begin(), tasks.end(), taskRng);
+    }
+
+    Vectors queries(queryPath);
+
+    auto runWorkload = [&](bool crashChild, const std::string &writePath) {
+        if (crashChild)
+            setenv("TENANT_PERF_AUTO_CHECKPOINT", "0", 1);
+
+        auto tOpen0 = Clock::now();
+        Engine engine;
+        engine.Open(mode, root, slots);
+        double openMs = std::chrono::duration<double, std::milli>(Clock::now() - tOpen0).count();
+        auto [rssOpenKiB, threadsOpen] = ReadProcRssAndThreads();
+
+        std::vector<std::atomic<int>> nextBatch(numTenants);
+        for (int i = 0; i < numTenants; ++i)
+            nextBatch[i].store(0, std::memory_order_relaxed);
+
+        struct InsertSample
+        {
+            int tenant;
+            double ms;
+            ErrorCode status;
+            SizeType firstID;
+        };
+        std::vector<std::vector<InsertSample>> writerSamples(writers);
+        std::vector<std::vector<double>> insertPhaseReadLat(readers), ckptPhaseReadLat(readers);
+        std::vector<uint64_t> insertPhaseReadErr(readers, 0), ckptPhaseReadErr(readers, 0);
+
+        std::atomic<int> phaseFlag{0}; // 0 = insert phase, 1 = checkpoint phase, 2 = stop
+        std::atomic<size_t> taskCursor{0};
+
+        std::vector<double> readerWeights(numTenants, 1.0);
+        if (mix == "hot" && numTenants > 1)
+        {
+            const int hotTenants = std::max(1, numTenants / 5);
+            const int coldTenants = numTenants - hotTenants;
+            const double hotWeight = (4.0 * coldTenants) / hotTenants;
+            for (int i = 0; i < hotTenants; ++i)
+                readerWeights[i] = hotWeight;
+        }
+
+        rusage ruBefore{}, ruAfter{};
+        getrusage(RUSAGE_SELF, &ruBefore);
+        auto tInsert0 = Clock::now();
+
+        std::vector<std::thread> readerThreads, writerThreads;
+        for (int r = 0; r < readers; ++r)
+        {
+            readerThreads.emplace_back([&, r] {
+                std::mt19937 rng(20261211 + 100 + r);
+                std::discrete_distribution<int> pickTenant(readerWeights.begin(), readerWeights.end());
+                std::uniform_int_distribution<int> pickQuery(0, queries.count - 1);
+                std::vector<BasicResult> results;
+                while (true)
+                {
+                    int ph = phaseFlag.load(std::memory_order_relaxed);
+                    if (ph >= 2)
+                        break;
+                    const int t = pickTenant(rng);
+                    const int q = pickQuery(rng);
+                    auto s0 = Clock::now();
+                    auto ec = engine.Search(shards[t].name, queries.Row(q), results);
+                    double ms = std::chrono::duration<double, std::milli>(Clock::now() - s0).count();
+                    if (ph == 0)
+                    {
+                        if (ec == ErrorCode::Success)
+                            insertPhaseReadLat[r].push_back(ms);
+                        else
+                            ++insertPhaseReadErr[r];
+                    }
+                    else
+                    {
+                        if (ec == ErrorCode::Success)
+                            ckptPhaseReadLat[r].push_back(ms);
+                        else
+                            ++ckptPhaseReadErr[r];
+                    }
+                }
+            });
+        }
+
+        for (int w = 0; w < writers; ++w)
+        {
+            writerThreads.emplace_back([&, w] {
+                writerSamples[w].reserve(totalOps / writers + 8);
+                std::vector<SizeType> legacyVids(static_cast<size_t>(batchRows), -1);
+                for (size_t idx = taskCursor.fetch_add(1, std::memory_order_relaxed); idx < tasks.size();
+                     idx = taskCursor.fetch_add(1, std::memory_order_relaxed))
+                {
+                    const int t = tasks[idx];
+                    const int b = nextBatch[t].fetch_add(1, std::memory_order_relaxed);
+                    auto data = shards[t].vectors->Row(shards[t].initial + b * batchRows, batchRows);
+                    SizeType firstID = -1;
+                    auto op0 = Clock::now();
+                    ErrorCode ec = ErrorCode::Fail;
+                    if (engine.index)
+                    {
+                        ec = static_cast<SPANN::Index<uint8_t> *>(engine.index.get())
+                                 ->AddIndex(data.Data(), batchRows, 128, nullptr, false, false, legacyVids.data());
+                        if (ec == ErrorCode::Success)
+                        {
+                            firstID = legacyVids[0];
+                            for (int k = 1; k < batchRows; ++k)
+                            {
+                                if (legacyVids[static_cast<size_t>(k)] != firstID + k)
+                                {
+                                    firstID = -2;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+#ifdef TENANT_BENCH_CURRENT
+                    else
+                    {
+                        ec = engine.node->Insert(shards[t].name, data, batchRows, firstID, VectorValueType::UInt8, 128);
+                    }
+#endif
+                    double ms = std::chrono::duration<double, std::milli>(Clock::now() - op0).count();
+                    writerSamples[w].push_back({t, ms, ec, firstID});
+                }
+            });
+        }
+
+        for (auto &wt : writerThreads)
+            wt.join();
+
+        auto tSubmitted = Clock::now();
+        if (engine.index)
+        {
+            while (!static_cast<SPANN::Index<uint8_t> *>(engine.index.get())->AllFinished())
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        auto tDrained = Clock::now();
+        double insertWallSec = std::chrono::duration<double>(tDrained - tInsert0).count();
+        double drainMs = std::chrono::duration<double, std::milli>(tDrained - tSubmitted).count();
+        getrusage(RUSAGE_SELF, &ruAfter);
+        auto [rssPostInsertKiB, threadsPostInsert] = ReadProcRssAndThreads();
+
+        std::vector<double> allInsertLat;
+        std::vector<std::vector<double>> tenantInsertLat(numTenants);
+        std::vector<std::vector<SizeType>> tenantFirstIDs(numTenants);
+        std::vector<uint64_t> tenantErrors(numTenants, 0), tenantTimeouts(numTenants, 0);
+        uint64_t totalInsertErrors = 0, totalCapacityTimeouts = 0, completedOps = 0;
+
+        for (const auto &vec : writerSamples)
+        {
+            for (const auto &s : vec)
+            {
+                if (s.status == ErrorCode::Success)
+                {
+                    ++completedOps;
+                    allInsertLat.push_back(s.ms);
+                    tenantInsertLat[s.tenant].push_back(s.ms);
+                    tenantFirstIDs[s.tenant].push_back(s.firstID);
+                }
+                else
+                {
+                    ++totalInsertErrors;
+                    ++tenantErrors[s.tenant];
+                    if (s.status == ErrorCode::CapacityTimeout)
+                    {
+                        ++totalCapacityTimeouts;
+                        ++tenantTimeouts[s.tenant];
+                    }
+                }
+            }
+        }
+        std::sort(allInsertLat.begin(), allInsertLat.end());
+
+        bool vidVerified = true;
+        for (int t = 0; t < numTenants; ++t)
+        {
+            auto &ids = tenantFirstIDs[t];
+            std::sort(ids.begin(), ids.end());
+            SizeType expected = shards[t].initial;
+            for (SizeType id : ids)
+            {
+                if (id != expected)
+                {
+                    vidVerified = false;
+                    break;
+                }
+                expected += batchRows;
+            }
+            if (tenantErrors[t] == 0 && int(ids.size()) != shards[t].plannedOps)
+                vidVerified = false;
+        }
+
+        std::vector<double> allInsertReadLat;
+        uint64_t totalInsertReadErr = 0;
+        for (int r = 0; r < readers; ++r)
+        {
+            allInsertReadLat.insert(allInsertReadLat.end(), insertPhaseReadLat[r].begin(), insertPhaseReadLat[r].end());
+            totalInsertReadErr += insertPhaseReadErr[r];
+        }
+        std::sort(allInsertReadLat.begin(), allInsertReadLat.end());
+
+        if (crashChild)
+        {
+            phaseFlag.store(2, std::memory_order_relaxed);
+            for (auto &rt : readerThreads)
+                rt.join();
+            std::ofstream pre(writePath);
+            pre.exceptions(std::ios::badbit | std::ios::failbit);
+            pre << std::setprecision(10);
+            pre << openMs << " " << insertWallSec << " " << drainMs << " " << completedOps << " "
+                << (completedOps * uint64_t(batchRows)) << " " << totalInsertErrors << " " << totalCapacityTimeouts
+                << " " << (vidVerified ? 1 : 0) << " " << PercentileSorted(allInsertLat, 0.50) << " "
+                << PercentileSorted(allInsertLat, 0.95) << " " << PercentileSorted(allInsertLat, 0.99) << " "
+                << allInsertReadLat.size() << " " << totalInsertReadErr << " "
+                << (insertWallSec > 0 ? allInsertReadLat.size() / insertWallSec : 0.0) << " "
+                << PercentileSorted(allInsertReadLat, 0.50) << " " << PercentileSorted(allInsertReadLat, 0.95) << " "
+                << PercentileSorted(allInsertReadLat, 0.99) << " " << rssOpenKiB << " " << threadsOpen << " "
+                << rssPostInsertKiB << " " << threadsPostInsert << " " << ruAfter.ru_maxrss << "\n";
+            for (int t = 0; t < numTenants; ++t)
+            {
+                std::sort(tenantInsertLat[t].begin(), tenantInsertLat[t].end());
+                pre << shards[t].name << " " << shards[t].initial << " "
+                    << (tenantFirstIDs[t].size() * uint64_t(batchRows)) << " " << tenantErrors[t] << " "
+                    << tenantTimeouts[t] << " " << PercentileSorted(tenantInsertLat[t], 0.50) << " "
+                    << PercentileSorted(tenantInsertLat[t], 0.95) << " " << PercentileSorted(tenantInsertLat[t], 0.99)
+                    << "\n";
+            }
+            pre.flush();
+#ifndef _WIN32
+            _exit(0);
+#endif
+        }
+
+        phaseFlag.store(1, std::memory_order_relaxed);
+        auto tCkpt0 = Clock::now();
+        if (engine.index)
+            Check(engine.index->SaveIndex(root));
+#ifdef TENANT_BENCH_CURRENT
+        else
+            Check(engine.node->Checkpoint());
+#endif
+        double ckptMs = std::chrono::duration<double, std::milli>(Clock::now() - tCkpt0).count();
+        phaseFlag.store(2, std::memory_order_relaxed);
+        for (auto &rt : readerThreads)
+            rt.join();
+        auto [rssPostCkptKiB, threadsPostCkpt] = ReadProcRssAndThreads();
+
+        std::vector<double> allCkptReadLat;
+        uint64_t totalCkptReadErr = 0;
+        for (int r = 0; r < readers; ++r)
+        {
+            allCkptReadLat.insert(allCkptReadLat.end(), ckptPhaseReadLat[r].begin(), ckptPhaseReadLat[r].end());
+            totalCkptReadErr += ckptPhaseReadErr[r];
+        }
+        std::sort(allCkptReadLat.begin(), allCkptReadLat.end());
+
+        uint64_t autoCheckpoints = 0, capWaits = 0, capTimeoutsNode = 0, recLogBytes = 0;
+        std::ostringstream statsBuf;
+#ifdef TENANT_BENCH_CURRENT
+        if (engine.node)
+        {
+            SPANN::TenantIndexManager::NodeStats ns;
+            std::vector<SPANN::TenantIndexManager::TenantStats> ts;
+            engine.node->GetStats(ns, ts);
+            autoCheckpoints = ns.autoCheckpoints;
+            capWaits = ns.capacityWaits;
+            capTimeoutsNode = ns.capacityTimeouts;
+            recLogBytes = ns.recoveryLogBytes;
+        }
+#endif
+        engine.Stats(statsBuf);
+
+        auto tClose0 = Clock::now();
+        engine.index.reset();
+#ifdef TENANT_BENCH_CURRENT
+        if (engine.node)
+        {
+            Check(engine.node->Close());
+            engine.node.reset();
+        }
+#endif
+        double closeMs = std::chrono::duration<double, std::milli>(Clock::now() - tClose0).count();
+
+        auto tReopen0 = Clock::now();
+        Engine reopened;
+        reopened.Open(mode, root, slots);
+        double reopenMs = std::chrono::duration<double, std::milli>(Clock::now() - tReopen0).count();
+        auto [rssPostReopenKiB, threadsPostReopen] = ReadProcRssAndThreads();
+
+        uint64_t postReopenVerifyErrors = 0;
+        for (int t = 0; t < numTenants; ++t)
+        {
+            std::vector<BasicResult> res;
+            if (reopened.Search(shards[t].name, queries.Row(0), res) != ErrorCode::Success || res.empty())
+                ++postReopenVerifyErrors;
+        }
+        reopened.index.reset();
+#ifdef TENANT_BENCH_CURRENT
+        if (reopened.node)
+        {
+            Check(reopened.node->Close());
+            reopened.node.reset();
+        }
+#endif
+        rusage ruEnd{};
+        getrusage(RUSAGE_SELF, &ruEnd);
+
+        const uint64_t insertedVectors = completedOps * uint64_t(batchRows);
+        std::ofstream out(writePath);
+        out.exceptions(std::ios::badbit | std::ios::failbit);
+        out << std::setprecision(10);
+        out << "insert_summary," << mode << "," << persistMode << "," << mix << "," << numTenants << "," << slots
+            << "," << writers << "," << readers << "," << batchRows << "," << opsPerTenant << "," << completedOps
+            << "," << insertedVectors << "," << totalInsertErrors << "," << totalCapacityTimeouts << ","
+            << (vidVerified ? 1 : 0) << "," << postReopenVerifyErrors << "," << openMs << "," << insertWallSec << ","
+            << drainMs << "," << (insertWallSec > 0 ? insertedVectors / insertWallSec : 0.0) << ","
+            << (insertWallSec > 0 ? completedOps / insertWallSec : 0.0) << ","
+            << PercentileSorted(allInsertLat, 0.50) << "," << PercentileSorted(allInsertLat, 0.95) << ","
+            << PercentileSorted(allInsertLat, 0.99) << "," << ckptMs << "," << closeMs << "," << reopenMs << ","
+            << allInsertReadLat.size() << "," << totalInsertReadErr << ","
+            << (insertWallSec > 0 ? allInsertReadLat.size() / insertWallSec : 0.0) << ","
+            << PercentileSorted(allInsertReadLat, 0.50) << "," << PercentileSorted(allInsertReadLat, 0.95) << ","
+            << PercentileSorted(allInsertReadLat, 0.99) << "," << allCkptReadLat.size() << "," << totalCkptReadErr
+            << "," << PercentileSorted(allCkptReadLat, 0.95) << "," << PercentileSorted(allCkptReadLat, 0.99) << ","
+            << rssOpenKiB << "," << threadsOpen << "," << rssPostInsertKiB << "," << threadsPostInsert << ","
+            << rssPostCkptKiB << "," << threadsPostCkpt << "," << rssPostReopenKiB << "," << threadsPostReopen << ","
+            << ruEnd.ru_maxrss << "," << autoCheckpoints << "," << capWaits << "," << capTimeoutsNode << ","
+            << recLogBytes << "\n";
+        for (int t = 0; t < numTenants; ++t)
+        {
+            std::sort(tenantInsertLat[t].begin(), tenantInsertLat[t].end());
+            out << "tenant_insert," << shards[t].name << "," << shards[t].initial << ","
+                << (tenantFirstIDs[t].size() * uint64_t(batchRows)) << "," << tenantErrors[t] << ","
+                << tenantTimeouts[t] << "," << PercentileSorted(tenantInsertLat[t], 0.50) << ","
+                << PercentileSorted(tenantInsertLat[t], 0.95) << "," << PercentileSorted(tenantInsertLat[t], 0.99)
+                << "\n";
+        }
+        out << statsBuf.str();
+        out.flush();
+    };
+
+    if (persistMode == "checkpoint")
+    {
+        runWorkload(false, outPath);
+        return;
+    }
+
+#ifdef _WIN32
+    throw std::runtime_error("crash-recover requires POSIX fork");
+#else
+    const std::string prePath = outPath + ".precrash.tmp";
+    std::filesystem::remove(prePath);
+    pid_t pid = fork();
+    if (pid < 0)
+        throw std::runtime_error("fork() failed");
+    if (pid == 0)
+    {
+        runWorkload(true, prePath);
+        _exit(1);
+    }
+    int wstatus = 0;
+    if (waitpid(pid, &wstatus, 0) != pid || !WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0)
+        throw std::runtime_error("Crash-simulation child failed unexpectedly");
+
+    // Parent now opens the uncheckpointed node directly, measuring full WAL replay recovery time!
+    auto tRec0 = Clock::now();
+    Engine recovered;
+    recovered.Open("tenant", root, slots);
+    double reopenMs = std::chrono::duration<double, std::milli>(Clock::now() - tRec0).count();
+    auto [rssPostReopenKiB, threadsPostReopen] = ReadProcRssAndThreads();
+
+    uint64_t postReopenVerifyErrors = 0;
+    for (int t = 0; t < numTenants; ++t)
+    {
+        std::vector<BasicResult> res;
+        if (recovered.Search(shards[t].name, queries.Row(0), res) != ErrorCode::Success || res.empty())
+            ++postReopenVerifyErrors;
+    }
+
+    std::ostringstream statsBuf;
+    uint64_t autoCheckpoints = 0, capWaits = 0, capTimeoutsNode = 0, recLogBytes = 0;
+#ifdef TENANT_BENCH_CURRENT
+    if (recovered.node)
+    {
+        SPANN::TenantIndexManager::NodeStats ns;
+        std::vector<SPANN::TenantIndexManager::TenantStats> ts;
+        recovered.node->GetStats(ns, ts);
+        if (ns.failed)
+            ++postReopenVerifyErrors;
+        autoCheckpoints = ns.autoCheckpoints;
+        capWaits = ns.capacityWaits;
+        capTimeoutsNode = ns.capacityTimeouts;
+        recLogBytes = ns.recoveryLogBytes;
+    }
+#endif
+    recovered.Stats(statsBuf);
+
+    auto tCkpt0 = Clock::now();
+#ifdef TENANT_BENCH_CURRENT
+    Check(recovered.node->Checkpoint());
+#endif
+    double ckptMs = std::chrono::duration<double, std::milli>(Clock::now() - tCkpt0).count();
+    auto [rssPostCkptKiB, threadsPostCkpt] = ReadProcRssAndThreads();
+
+    auto tClose0 = Clock::now();
+#ifdef TENANT_BENCH_CURRENT
+    Check(recovered.node->Close());
+    recovered.node.reset();
+#endif
+    double closeMs = std::chrono::duration<double, std::milli>(Clock::now() - tClose0).count();
+
+    std::ifstream pre(prePath);
+    if (!pre)
+        throw std::runtime_error("Missing pre-crash stats file");
+    double openMs = 0, insertWallSec = 0, drainMs = 0, insP50 = 0, insP95 = 0, insP99 = 0;
+    double readQps = 0, readP50 = 0, readP95 = 0, readP99 = 0;
+    uint64_t completedOps = 0, insertedVectors = 0, totalInsertErrors = 0, totalCapacityTimeouts = 0;
+    int vidVerified = 0;
+    uint64_t readCount = 0, readErr = 0, rssOpenKiB = 0, threadsOpen = 0, rssPostInsertKiB = 0, threadsPostInsert = 0;
+    long childPeakRss = 0;
+    pre >> openMs >> insertWallSec >> drainMs >> completedOps >> insertedVectors >> totalInsertErrors >>
+        totalCapacityTimeouts >> vidVerified >> insP50 >> insP95 >> insP99 >> readCount >> readErr >> readQps >>
+        readP50 >> readP95 >> readP99 >> rssOpenKiB >> threadsOpen >> rssPostInsertKiB >> threadsPostInsert >>
+        childPeakRss;
+
+    rusage ruParent{};
+    getrusage(RUSAGE_SELF, &ruParent);
+    long peakRssKiB = std::max<long>(childPeakRss, ruParent.ru_maxrss);
+
+    std::ofstream out(outPath);
+    out.exceptions(std::ios::badbit | std::ios::failbit);
+    out << std::setprecision(10);
+    out << "insert_summary," << mode << "," << persistMode << "," << mix << "," << numTenants << "," << slots << ","
+        << writers << "," << readers << "," << batchRows << "," << opsPerTenant << "," << completedOps << ","
+        << insertedVectors << "," << totalInsertErrors << "," << totalCapacityTimeouts << "," << vidVerified << ","
+        << postReopenVerifyErrors << "," << openMs << "," << insertWallSec << "," << drainMs << ","
+        << (insertWallSec > 0 ? insertedVectors / insertWallSec : 0.0) << ","
+        << (insertWallSec > 0 ? completedOps / insertWallSec : 0.0) << "," << insP50 << "," << insP95 << "," << insP99
+        << "," << ckptMs << "," << closeMs << "," << reopenMs << "," << readCount << "," << readErr << "," << readQps
+        << "," << readP50 << "," << readP95 << "," << readP99 << ",0,0,-1,-1," << rssOpenKiB << "," << threadsOpen
+        << "," << rssPostInsertKiB << "," << threadsPostInsert << "," << rssPostCkptKiB << "," << threadsPostCkpt << ","
+        << rssPostReopenKiB << "," << threadsPostReopen << "," << peakRssKiB << "," << autoCheckpoints << ","
+        << capWaits << "," << capTimeoutsNode << "," << recLogBytes << "\n";
+    for (int t = 0; t < numTenants; ++t)
+    {
+        std::string tname;
+        int initRows = 0;
+        uint64_t insRows = 0, tErr = 0, tTo = 0;
+        double tp50 = 0, tp95 = 0, tp99 = 0;
+        pre >> tname >> initRows >> insRows >> tErr >> tTo >> tp50 >> tp95 >> tp99;
+        out << "tenant_insert," << tname << "," << initRows << "," << insRows << "," << tErr << "," << tTo << ","
+            << tp50 << "," << tp95 << "," << tp99 << "\n";
+    }
+    out << statsBuf.str();
+    out.flush();
+    std::filesystem::remove(prePath);
+#endif
+}
 } // namespace
 
 int main(int argc, char **argv)
@@ -901,6 +1497,11 @@ int main(int argc, char **argv)
         if (command == "updates")
         {
             Updates(argc, argv);
+            return 0;
+        }
+        if (command == "insert-many")
+        {
+            InsertMany(argc, argv);
             return 0;
         }
         if (command == "build" && argc == 7)

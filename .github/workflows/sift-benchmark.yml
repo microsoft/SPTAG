@@ -16,6 +16,7 @@ on:
           - sift10m-fileio-layer1-matched
           - sift10m-fileio-layer2
           - sift10m-both
+          - multitenant-sift-gate
       perf_mode:
         description: 'How to treat throughput/latency regressions (correctness & recall always fail hard)'
         required: true
@@ -64,7 +65,8 @@ jobs:
         github.event.pull_request.head.repo.full_name == github.repository &&
         (
           contains(github.event.pull_request.labels.*.name, 'run-sift-perf') ||
-          contains(github.event.pull_request.labels.*.name, 'run-sift-10m')
+          contains(github.event.pull_request.labels.*.name, 'run-sift-10m') ||
+          contains(github.event.pull_request.labels.*.name, 'run-multitenant-perf')
         )
       )
     runs-on: [self-hosted, linux, x64, sptag-perf]
@@ -127,6 +129,9 @@ jobs:
             if [ "${{ github.event_name }}" = "pull_request" ] && \
                [[ "${{ join(github.event.pull_request.labels.*.name, ',') }}" == *"run-sift-10m"* ]]; then
               SUITE="sift10m-both"
+            elif [ "${{ github.event_name }}" = "pull_request" ] && \
+                 [[ "${{ join(github.event.pull_request.labels.*.name, ',') }}" == *"run-multitenant-perf"* ]]; then
+              SUITE="multitenant-sift-gate"
             else
               SUITE="pr-standard-suite"
             fi
@@ -173,6 +178,8 @@ jobs:
           echo "cache_dir=$CACHE_DIR" >> "$GITHUB_OUTPUT"
 
       - name: Execute SIFT correctness & performance gate
+        env:
+          SPTAG_MT_BASE_REF: ${{ github.event.pull_request.base.sha || '' }}
         run: |
           set -euo pipefail
           if [ -d "$HOME/.local/sptag-deps/usr" ]; then

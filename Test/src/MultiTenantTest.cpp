@@ -25,6 +25,10 @@
 #include <zstd.h>
 #ifndef _MSC_VER
 #include <sys/wait.h>
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+#include <malloc.h>
+#define SPTAG_HAS_MALLINFO2 1
+#endif
 #endif
 
 using namespace SPTAG;
@@ -2912,6 +2916,237 @@ BOOST_AUTO_TEST_CASE(ReadOnlyLoadDefersThreadsAndLocksAndCleanReopenSkipsLoad)
     BOOST_CHECK_EQUAL(firstID, 128);
     node->GetStats(nodeStats, tenantStats);
     BOOST_CHECK_GT(tenantStats[0].allocatedBytes, readOnlyBytes);
+    RequireSuccess(node->Close());
+}
+
+BOOST_AUTO_TEST_CASE(LRUEvictionChurnStabilizesMemoryAndThreadsAcrossPasses, *boost::unit_test::timeout(120))
+{
+    auto countThreads = [] {
+        std::ifstream status("/proc/self/status");
+        std::string line;
+        while (std::getline(status, line))
+        {
+            if (line.rfind("Threads:", 0) == 0)
+            {
+                int threads = 0;
+                std::istringstream(line.substr(8)) >> threads;
+                return threads;
+            }
+        }
+        return -1;
+    };
+
+    TemporaryNode directory;
+    constexpr int tenantCount = 12;
+    constexpr DimensionType dim = 8;
+    constexpr SizeType seedCount = 96;
+
+    TenantIndexManager::Limits buildLimits;
+    buildLimits.maxTenants = 32;
+    buildLimits.maxResidentTenants = 4;
+    buildLimits.autoCheckpoint = false;
+    {
+        auto node = OpenNode(directory.root, buildLimits);
+        for (int i = 0; i < tenantCount; ++i)
+        {
+            const std::string name = "LRU_" + std::to_string(i);
+            RequireSuccess(node->Create(name, VectorValueType::Float, dim, DistCalcMethod::L2,
+                                        Vectors(seedCount, dim, static_cast<float>(i * 100)), seedCount,
+                                        IndexAlgoType::BKT, 2));
+        }
+        RequireSuccess(node->Checkpoint());
+        RequireSuccess(node->Close());
+    }
+
+    TenantIndexManager::Limits lruLimits = buildLimits;
+    lruLimits.maxResidentTenants = 3;
+    auto node = OpenNode(directory.root, lruLimits);
+
+    std::array<int, 3> threadsAfterPass{};
+    std::array<uint64_t, 3> residentBytesAfterPass{};
+#if defined(SPTAG_HAS_MALLINFO2) && !defined(__SANITIZE_ADDRESS__)
+    std::array<size_t, 3> liveHeapAfterPass{};
+#endif
+
+    std::vector<BasicResult> results;
+    for (int pass = 0; pass < 3; ++pass)
+    {
+        for (int i = 0; i < tenantCount; ++i)
+        {
+            const std::string name = "LRU_" + std::to_string(i);
+            RequireSuccess(node->Search(name, Vectors(1, dim, static_cast<float>(i * 100)), 3, results));
+            BOOST_REQUIRE(!results.empty());
+            BOOST_CHECK_EQUAL(results[0].VID, 0);
+            BOOST_CHECK_SMALL(results[0].Dist, 1e-4f);
+        }
+
+        TenantIndexManager::NodeStats nodeStats;
+        std::vector<TenantIndexManager::TenantStats> tenantStats;
+        node->GetStats(nodeStats, tenantStats);
+        BOOST_CHECK_EQUAL(nodeStats.residentTenants, 3U);
+        BOOST_CHECK_EQUAL(nodeStats.overByteTarget, 0U);
+        BOOST_CHECK(!nodeStats.failed);
+
+        threadsAfterPass[pass] = countThreads();
+        residentBytesAfterPass[pass] = nodeStats.residentBytes;
+#if defined(SPTAG_HAS_MALLINFO2) && !defined(__SANITIZE_ADDRESS__)
+        liveHeapAfterPass[pass] = mallinfo2().uordblks;
+#endif
+    }
+
+    BOOST_REQUIRE_GT(threadsAfterPass[0], 0);
+    BOOST_CHECK_EQUAL(threadsAfterPass[1], threadsAfterPass[0]);
+    BOOST_CHECK_EQUAL(threadsAfterPass[2], threadsAfterPass[0]);
+    BOOST_CHECK_EQUAL(residentBytesAfterPass[2], residentBytesAfterPass[1]);
+#if defined(SPTAG_HAS_MALLINFO2) && !defined(__SANITIZE_ADDRESS__)
+    // Steady-state pass 2 -> pass 3 must not monotonically leak live heap allocations.
+    BOOST_CHECK_LE(liveHeapAfterPass[2], liveHeapAfterPass[1] + (256ULL << 10));
+#endif
+
+    // Dirty mutations forced through LRU eviction must survive reopen without explicit Checkpoint().
+    for (int i = 0; i < 6; ++i)
+    {
+        const std::string name = "LRU_" + std::to_string(i);
+        SizeType assigned = -1;
+        RequireSuccess(node->Insert(name, Vectors(1, dim, static_cast<float>(9000 + i * 50)), 1, assigned));
+        BOOST_CHECK_EQUAL(assigned, seedCount);
+        RequireSuccess(node->DeleteVector(name, 0));
+    }
+    node.reset();
+
+    node = OpenNode(directory.root, lruLimits);
+    for (int i = 0; i < 6; ++i)
+    {
+        const std::string name = "LRU_" + std::to_string(i);
+        RequireSuccess(node->Search(name, Vectors(1, dim, static_cast<float>(9000 + i * 50)), 3, results));
+        BOOST_REQUIRE(!results.empty());
+        BOOST_CHECK_EQUAL(results[0].VID, seedCount);
+        RequireSuccess(node->Search(name, Vectors(1, dim, static_cast<float>(i * 100)), 3, results));
+        for (const auto &r : results)
+            BOOST_CHECK_NE(r.VID, 0);
+    }
+    for (int i = 0; i < tenantCount; ++i)
+        RequireSuccess(node->Unload("LRU_" + std::to_string(i)));
+
+    TenantIndexManager::NodeStats finalStats;
+    std::vector<TenantIndexManager::TenantStats> finalTenants;
+    node->GetStats(finalStats, finalTenants);
+    BOOST_CHECK_EQUAL(finalStats.residentTenants, 0U);
+    BOOST_CHECK_EQUAL(finalStats.residentBytes, 0U);
+    RequireSuccess(node->Close());
+}
+
+BOOST_AUTO_TEST_CASE(ConcurrentEpochReadersEvictionAndDeleteReclaimSafely, *boost::unit_test::timeout(120))
+{
+    TemporaryNode directory;
+    constexpr DimensionType dim = 4;
+    constexpr SizeType seedCount = 64;
+
+    TenantIndexManager::Limits limits;
+    limits.maxTenants = 16;
+    limits.maxResidentTenants = 4;
+    limits.autoCheckpoint = false;
+    auto node = OpenNode(directory.root, limits);
+
+    for (int i = 0; i < 6; ++i)
+    {
+        RequireSuccess(node->Create("E" + std::to_string(i), VectorValueType::Float, dim, DistCalcMethod::L2,
+                                    Vectors(seedCount, dim, static_cast<float>(i * 50)), seedCount, IndexAlgoType::BKT,
+                                    1));
+    }
+    RequireSuccess(node->Checkpoint());
+
+    std::latch startGate(6);
+    std::atomic<int> unexpectedErrors{0};
+
+    std::vector<std::thread> workers;
+    for (int r = 0; r < 4; ++r)
+    {
+        workers.emplace_back([&, r] {
+            startGate.arrive_and_wait();
+            std::vector<BasicResult> out;
+            for (int step = 0; step < 32; ++step)
+            {
+                // Bias 75% to E0..E3 (resident ReadEpoch hits racing Unload/Insert) and 25% to E4..E5 (Delete/Create).
+                const int idx = (step % 4 == 3) ? (4 + ((r + step) % 2)) : ((r + step) % 4);
+                const std::string name = "E" + std::to_string(idx);
+                const bool ephemeral = idx >= 4;
+
+                VectorValueType vt = VectorValueType::Undefined;
+                DimensionType d = 0;
+                const auto descEc = node->Describe(name, vt, d);
+                if (descEc == ErrorCode::Success)
+                {
+                    if (vt != VectorValueType::Float || d != dim)
+                        unexpectedErrors.fetch_add(1, std::memory_order_relaxed);
+                }
+                else if (descEc != ErrorCode::CapacityTimeout && !(ephemeral && descEc == ErrorCode::Key_NotFound))
+                {
+                    unexpectedErrors.fetch_add(1, std::memory_order_relaxed);
+                }
+
+                const auto searchEc = node->Search(name, Vectors(1, dim, static_cast<float>(idx * 50)), 3, out);
+                if (searchEc == ErrorCode::Success)
+                {
+                    if (out.empty() || out[0].VID < 0)
+                        unexpectedErrors.fetch_add(1, std::memory_order_relaxed);
+                }
+                else if (searchEc != ErrorCode::CapacityTimeout && !(ephemeral && searchEc == ErrorCode::Key_NotFound))
+                {
+                    unexpectedErrors.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+
+    workers.emplace_back([&] {
+        startGate.arrive_and_wait();
+        for (int iter = 0; iter < 12; ++iter)
+        {
+            const std::string name = "E" + std::to_string(iter % 4);
+            SizeType firstID = -1;
+            const auto insEc = node->Insert(name, Vectors(1, dim, static_cast<float>(4000 + iter)), 1, firstID);
+            if (insEc != ErrorCode::Success && insEc != ErrorCode::CapacityTimeout)
+                unexpectedErrors.fetch_add(1, std::memory_order_relaxed);
+            if (iter % 3 == 0 && node->Unload(name) != ErrorCode::Success)
+                unexpectedErrors.fetch_add(1, std::memory_order_relaxed);
+            if (iter % 6 == 5 && node->Checkpoint() != ErrorCode::Success)
+                unexpectedErrors.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    workers.emplace_back([&] {
+        startGate.arrive_and_wait();
+        for (int gen = 1; gen <= 4; ++gen)
+        {
+            const std::string name = (gen % 2 == 0) ? "E4" : "E5";
+            const auto delEc = node->DeleteTenant(name);
+            if (delEc != ErrorCode::Success && delEc != ErrorCode::Key_NotFound)
+                unexpectedErrors.fetch_add(1, std::memory_order_relaxed);
+            const auto createEc =
+                node->Create(name, VectorValueType::Float, dim, DistCalcMethod::L2,
+                             Vectors(seedCount, dim, static_cast<float>(gen * 200)), seedCount, IndexAlgoType::BKT, 1);
+            if (createEc != ErrorCode::Success && createEc != ErrorCode::CapacityTimeout)
+                unexpectedErrors.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    for (auto &w : workers)
+        w.join();
+
+    BOOST_CHECK_EQUAL(unexpectedErrors.load(), 0);
+    for (int i = 0; i < 6; ++i)
+    {
+        const auto ec = node->Unload("E" + std::to_string(i));
+        BOOST_CHECK(ec == ErrorCode::Success || ec == ErrorCode::Key_NotFound);
+    }
+
+    TenantIndexManager::NodeStats stats;
+    std::vector<TenantIndexManager::TenantStats> tenants;
+    node->GetStats(stats, tenants);
+    BOOST_CHECK(!stats.failed);
+    BOOST_CHECK_EQUAL(stats.residentTenants, 0U);
+    BOOST_CHECK_EQUAL(stats.residentBytes, 0U);
     RequireSuccess(node->Close());
 }
 #endif
