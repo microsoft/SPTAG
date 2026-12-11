@@ -1071,38 +1071,67 @@ fn run_benchmark_typed<T: VectorElement>(
             }
         }
 
-        let base_vs = if let Some(ref all_vecs) = all_vecs_opt {
-            all_vecs.slice_range(0, base_vector_count as SizeType)
-        } else {
-            let vs = BasicVectorSet::load_range(
-                Path::new(&vector_path),
-                vec_load_type,
-                0,
-                base_vector_count as SizeType,
-            )
-            .map_err(|e| format!("Failed to load base slice from {vector_path}: {e:?}"))?;
-            if (vs.count() as usize) < base_vector_count {
-                return Err(format!(
-                    "Base slice smaller than requested ({} < {})",
-                    vs.count(),
-                    base_vector_count
-                ));
+        let direct_file_build = if all_vecs_opt.is_none()
+            && insert_vector_count == 0
+            && delete_vector_count == 0
+            && !vector_path.is_empty()
+        {
+            if let Ok(mut f) = File::open(&vector_path) {
+                use std::io::Read;
+                let mut hdr = [0u8; 8];
+                if f.read_exact(&mut hdr).is_ok() {
+                    let file_rows = i32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                    file_rows > 0 && (file_rows as usize) == base_vector_count
+                } else {
+                    false
+                }
+            } else {
+                false
             }
-            vs
+        } else {
+            false
         };
-        let base_meta = Arc::new(MemMetadataSet::new());
-        for vid in 0..base_vector_count {
-            base_meta.add(vid.to_string().as_bytes());
+
+        if direct_file_build {
+            let _ = idx.set_parameter("VectorPath", &vector_path, Some("Base"));
+            let _ = idx.set_parameter("VectorType", "DEFAULT", Some("Base"));
+            let _ = idx.set_parameter("VectorSize", &base_vector_count.to_string(), Some("Base"));
+            idx.build_index_from_options(false)
+                .map_err(|e| format!("BuildIndexFromOptions failed: {e:?}"))?;
+        } else {
+            let base_vs = if let Some(ref all_vecs) = all_vecs_opt {
+                all_vecs.slice_range(0, base_vector_count as SizeType)
+            } else {
+                let vs = BasicVectorSet::load_range(
+                    Path::new(&vector_path),
+                    vec_load_type,
+                    0,
+                    base_vector_count as SizeType,
+                )
+                .map_err(|e| format!("Failed to load base slice from {vector_path}: {e:?}"))?;
+                if (vs.count() as usize) < base_vector_count {
+                    return Err(format!(
+                        "Base slice smaller than requested ({} < {})",
+                        vs.count(),
+                        base_vector_count
+                    ));
+                }
+                vs
+            };
+            let base_meta = Arc::new(MemMetadataSet::new());
+            for vid in 0..base_vector_count {
+                base_meta.add(vid.to_string().as_bytes());
+            }
+            idx.set_metadata(Some(base_meta));
+            idx.build_index(
+                base_vs.data(),
+                base_vector_count as SizeType,
+                dimension,
+                false,
+            )
+            .map_err(|e| format!("BuildIndex failed: {e:?}"))?;
+            drop(base_vs);
         }
-        idx.set_metadata(Some(base_meta));
-        idx.build_index(
-            base_vs.data(),
-            base_vector_count as SizeType,
-            dimension,
-            false,
-        )
-        .map_err(|e| format!("BuildIndex failed: {e:?}"))?;
-        drop(base_vs);
 
             println!("SPFresh: initialize p_localToGlobal(0) and versionMap ({base_vector_count})");
             built_seconds = build_start.elapsed().as_secs_f64().max(1e-6);
