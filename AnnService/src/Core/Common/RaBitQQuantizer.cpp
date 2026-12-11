@@ -91,7 +91,7 @@ ErrorCode RaBitQQuantizer::SetLocalCentroids(const std::shared_ptr<VectorSet>& p
                     "Local RaBitQ requires a trained rotated model and 1..65536 Float centroids of matching dimension.\n");
         return ErrorCode::FailedParseValue;
     }
-    std::vector<float> centers;
+    ResidentVector<float> centers;
     centers.reserve(static_cast<std::size_t>(p_centroids->Count()) * m_padded_dimension);
     std::vector<float> prepared;
     for (SizeType i = 0; i < p_centroids->Count(); ++i) {

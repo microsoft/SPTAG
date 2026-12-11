@@ -16,6 +16,7 @@ on:
           - sift10m-fileio-layer1-matched
           - sift10m-fileio-layer2
           - sift10m-both
+          - multitenant-sift-gate
       perf_mode:
         description: 'How to treat throughput/latency regressions (correctness & recall always fail hard)'
         required: true
@@ -64,14 +65,15 @@ jobs:
         github.event.pull_request.head.repo.full_name == github.repository &&
         (
           contains(github.event.pull_request.labels.*.name, 'run-sift-perf') ||
-          contains(github.event.pull_request.labels.*.name, 'run-sift-10m')
+          contains(github.event.pull_request.labels.*.name, 'run-sift-10m') ||
+          contains(github.event.pull_request.labels.*.name, 'run-multitenant-perf')
         )
       )
     runs-on: [self-hosted, linux, x64, sptag-perf]
     timeout-minutes: 360
     steps:
       - name: Checkout candidate revision
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           submodules: false
@@ -127,6 +129,9 @@ jobs:
             if [ "${{ github.event_name }}" = "pull_request" ] && \
                [[ "${{ join(github.event.pull_request.labels.*.name, ',') }}" == *"run-sift-10m"* ]]; then
               SUITE="sift10m-both"
+            elif [ "${{ github.event_name }}" = "pull_request" ] && \
+                 [[ "${{ join(github.event.pull_request.labels.*.name, ',') }}" == *"run-multitenant-perf"* ]]; then
+              SUITE="multitenant-sift-gate"
             else
               SUITE="pr-standard-suite"
             fi
@@ -173,6 +178,8 @@ jobs:
           echo "cache_dir=$CACHE_DIR" >> "$GITHUB_OUTPUT"
 
       - name: Execute SIFT correctness & performance gate
+        env:
+          SPTAG_MT_BASE_REF: ${{ github.event.pull_request.base.sha || '' }}
         run: |
           set -euo pipefail
           if [ -d "$HOME/.local/sptag-deps/usr" ]; then
@@ -211,7 +218,7 @@ jobs:
 
       - name: Upload SIFT evaluation reports and metrics
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sift-eval-${{ steps.config.outputs.suite }}-${{ github.run_id }}
           path: |

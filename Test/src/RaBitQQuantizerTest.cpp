@@ -936,4 +936,192 @@ BOOST_AUTO_TEST_CASE(RaBitQAutoTuneProducesNativeBuildHandoff)
     std::filesystem::remove_all(outputFolder);
 }
 
+BOOST_AUTO_TEST_CASE(ManagedRaBitQTracksResidentMemoryAndReloads)
+{
+    class InMemoryManagedStore : public Helper::KeyValueIO
+    {
+        mutable std::mutex m_mutex;
+        std::map<SizeType, std::string> m_postings;
+
+      public:
+        void ShutDown() override {}
+        bool Available() override { return true; }
+        bool CompletesRequestsBeforeReturn() const override { return true; }
+        Storage GetStorageType() const override { return Storage::FILEIO; }
+        ErrorCode Get(const SizeType key, std::string *value, const std::chrono::microseconds &,
+                      std::vector<Helper::AsyncReadRequest> * = nullptr) override
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            auto it = m_postings.find(key);
+            if (it == m_postings.end())
+                return ErrorCode::Key_NotFound;
+            if (value)
+                *value = it->second;
+            return ErrorCode::Success;
+        }
+        ErrorCode Get(const SizeType key, Helper::PageBuffer<std::uint8_t> &value, const std::chrono::microseconds &,
+                      std::vector<Helper::AsyncReadRequest> * = nullptr, bool = true) override
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            auto it = m_postings.find(key);
+            if (it == m_postings.end())
+            {
+                value.SetAvailableSize(0);
+                return ErrorCode::Key_NotFound;
+            }
+            value.ReservePageBuffer(it->second.size());
+            if (!it->second.empty())
+                std::memcpy(value.GetBuffer(), it->second.data(), it->second.size());
+            value.SetAvailableSize(it->second.size());
+            return ErrorCode::Success;
+        }
+        ErrorCode MultiGet(const std::vector<SizeType> &keys, std::vector<std::string> *values,
+                           const std::chrono::microseconds &,
+                           std::vector<Helper::AsyncReadRequest> * = nullptr) override
+        {
+            if (!values)
+                return ErrorCode::Fail;
+            std::lock_guard<std::mutex> lock(m_mutex);
+            values->assign(keys.size(), std::string());
+            for (size_t i = 0; i < keys.size(); ++i)
+            {
+                auto it = m_postings.find(keys[i]);
+                if (it != m_postings.end())
+                    (*values)[i] = it->second;
+            }
+            return ErrorCode::Success;
+        }
+        ErrorCode MultiGet(const std::vector<SizeType> &keys, std::vector<Helper::PageBuffer<std::uint8_t>> &values,
+                           const std::chrono::microseconds &,
+                           std::vector<Helper::AsyncReadRequest> * = nullptr) override
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (values.size() < keys.size())
+                values.resize(keys.size());
+            for (size_t i = 0; i < keys.size(); ++i)
+            {
+                auto it = m_postings.find(keys[i]);
+                if (it == m_postings.end())
+                {
+                    values[i].SetAvailableSize(0);
+                    continue;
+                }
+                values[i].ReservePageBuffer(it->second.size());
+                if (!it->second.empty())
+                    std::memcpy(values[i].GetBuffer(), it->second.data(), it->second.size());
+                values[i].SetAvailableSize(it->second.size());
+            }
+            return ErrorCode::Success;
+        }
+        ErrorCode Put(const SizeType key, const std::string &value, const std::chrono::microseconds &,
+                      std::vector<Helper::AsyncReadRequest> * = nullptr) override
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_postings[key] = value;
+            return ErrorCode::Success;
+        }
+        ErrorCode Merge(const SizeType key, const std::string &value, const std::chrono::microseconds &,
+                        std::vector<Helper::AsyncReadRequest> *, int &size) override
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            auto &entry = m_postings[key];
+            entry.append(value);
+            size = static_cast<int>(entry.size());
+            return ErrorCode::Success;
+        }
+        ErrorCode MergeWithCAS(const SizeType key, const std::string &value, const std::chrono::microseconds &timeout,
+                               std::vector<Helper::AsyncReadRequest> *reqs, int &size) override
+        {
+            return Merge(key, value, timeout, reqs, size);
+        }
+        ErrorCode Delete(SizeType key) override
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_postings.erase(key);
+            return ErrorCode::Success;
+        }
+    };
+
+    const std::string dir = "rabitq_managed_resident_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+
+    const auto raw = MakeRawVectors();
+    auto quantizer = std::make_shared<COMMON::RaBitQQuantizer>(kDimension, 8, false);
+    BOOST_REQUIRE(quantizer->Train(raw) == ErrorCode::Success);
+    BOOST_REQUIRE(quantizer->SetLocalCentroids(raw) == ErrorCode::Success);
+    BOOST_CHECK(quantizer->SupportsResidentMemory());
+    const auto codes = QuantizeVectors(raw, quantizer);
+    const DimensionType codeDim = quantizer->GetNumSubvectors();
+
+    auto store = std::make_shared<InMemoryManagedStore>();
+    {
+        auto index = VectorIndex::CreateInstance(IndexAlgoType::SPANN, VectorValueType::UInt8);
+        BOOST_REQUIRE(index != nullptr);
+        index->SetQuantizer(quantizer);
+        index->SetQuantizerFileName("quantizer.bin");
+        index->SetParameter("IndexAlgoType", "BKT", "Base");
+        index->SetParameter("ValueType", "UInt8", "Base");
+        index->SetParameter("Dim", std::to_string(codeDim).c_str(), "Base");
+        index->SetParameter("DistCalcMethod", "L2", "Base");
+        index->SetParameter("IndexDirectory", dir.c_str(), "Base");
+        index->SetParameter("DataBlockSize", "128", "Base");
+        index->SetParameter("DataCapacity", "512", "Base");
+        index->SetParameter("isExecute", "true", "SelectHead");
+        index->SetParameter("isExecute", "true", "BuildHead");
+        index->SetParameter("DataBlockSize", "128", "BuildHead");
+        index->SetParameter("DataCapacity", "512", "BuildHead");
+        index->SetParameter("isExecute", "true", "BuildSSDIndex");
+        index->SetParameter("BuildSsdIndex", "true", "BuildSSDIndex");
+        index->SetParameter("EnableADC", "true", "BuildSSDIndex");
+        index->SetParameter("TmpDir", dir.c_str(), "BuildSSDIndex");
+        BOOST_REQUIRE(index->SetPostingStore(store) == ErrorCode::Success);
+        BOOST_REQUIRE(index->BuildIndex(codes->GetData(), codes->Count(), codeDim, true) == ErrorCode::Success);
+        BOOST_REQUIRE(index->SaveIndex(dir) == ErrorCode::Success);
+    }
+
+    COMMON::ResidentMemory pool(64ULL << 20);
+    auto account = pool.CreateAccount();
+    {
+        COMMON::ResidentMemory::Scope scope(account);
+        std::shared_ptr<VectorIndex> loaded;
+        BOOST_REQUIRE(VectorIndex::LoadIndex(dir, loaded, store) == ErrorCode::Success);
+        BOOST_REQUIRE(loaded != nullptr && loaded->GetQuantizer() != nullptr);
+        BOOST_CHECK(loaded->GetQuantizer()->GetQuantizerType() == QuantizerType::RaBitQQuantizer);
+        const uint64_t expectedMinModelBytes =
+            static_cast<uint64_t>(kDimension) * kDimension * sizeof(float) +
+            static_cast<uint64_t>(raw->Count()) * kDimension * sizeof(float);
+        BOOST_CHECK_GE(account->GetStats().allocatedBytes, expectedMinModelBytes);
+
+        QueryResult query(raw->GetVector(37), 8, false);
+        BOOST_REQUIRE(loaded->SearchIndex(query) == ErrorCode::Success);
+        bool found = false;
+        for (int r = 0; r < 8; ++r)
+            if (query.GetResult(r)->VID == 37)
+                found = true;
+        BOOST_CHECK(found);
+
+        std::vector<float> extraRaw(kDimension, 42.5f);
+        auto extraCode = ByteArray::Alloc(codeDim);
+        BOOST_REQUIRE(loaded->QuantizeVector(extraRaw.data(), 1, extraCode) == ErrorCode::Success);
+        COMMON::ResidentMemory::Reservation reservation;
+        BOOST_REQUIRE(account->Reserve(loaded->ResidentGrowthBytes(1), std::chrono::milliseconds(0), reservation) ==
+                      COMMON::ResidentMemory::Admission::Success);
+        {
+            COMMON::ResidentMemory::Scope writeScope(account, &reservation);
+            BOOST_REQUIRE(loaded->PrepareResidentGrowth(1) == ErrorCode::Success);
+            SizeType first = -1;
+            BOOST_REQUIRE(loaded->ReserveVectorIDs(1, 512, first) == ErrorCode::Success);
+            BOOST_CHECK_EQUAL(first, raw->Count());
+            BOOST_REQUIRE(loaded->InsertAt(extraCode.Data(), 1, codeDim, first) == ErrorCode::Success);
+            BOOST_REQUIRE(loaded->DrainUpdates() == ErrorCode::Success);
+        }
+        QueryResult insertedQuery(extraRaw.data(), 5, false);
+        BOOST_REQUIRE(loaded->SearchIndex(insertedQuery) == ErrorCode::Success);
+        BOOST_CHECK_EQUAL(insertedQuery.GetResult(0)->VID, raw->Count());
+    }
+    BOOST_CHECK_EQUAL(account->GetStats().allocatedBytes, 0U);
+    std::filesystem::remove_all(dir);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

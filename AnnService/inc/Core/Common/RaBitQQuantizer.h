@@ -4,6 +4,7 @@
 #pragma once
 
 #include "IQuantizer.h"
+#include "ResidentMemory.h"
 #include "inc/Core/VectorSet.h"
 
 #include "rabitqlib/quantization/rabitq.hpp"
@@ -54,6 +55,7 @@ public:
     std::size_t LocalCentroidCount() const;
     bool Ready() const;
     bool Trained() const { return m_trained; }
+    bool SupportsResidentMemory() const override { return true; }
 
 private:
     struct ModelHeader
@@ -102,9 +104,9 @@ private:
     bool m_enable_adc = false;
     rabitqlib::quant::RabitqConfig m_quantizer_config;
     rabitqlib::ex_ipfunc m_ip_func = nullptr;
-    std::vector<float> m_centroid;
-    std::vector<float> m_rotation;
-    std::vector<float> m_localCentroids;
+    ResidentVector<float> m_centroid;
+    ResidentVector<float> m_rotation;
+    ResidentVector<float> m_localCentroids;
     bool m_trained = false;
 };
 

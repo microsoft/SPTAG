@@ -17,8 +17,8 @@ jobs:
   documentation:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
       - name: Test documentation checker
@@ -29,6 +29,10 @@ jobs:
         run: bash -n build_spresh.sh Tools/ci/setup_self_hosted_runner.sh Tools/ci/run_local_ci.sh
       - name: Verify published SIFT evaluation reports offline
         run: python3 Tools/ci/sift_eval_gate.py verify-published
+      - name: Install Python unit test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-numpy
       - name: Run SIFT evaluation & CI gate unit tests
         run: |
           python3 -m unittest discover -s evaluation/2026-11-05-sift10m-tikv-pool16-cq8 -p 'test_*.py' -v
@@ -40,8 +44,8 @@ jobs:
       PYTHONPATH: ${{ github.workspace }}/Release
       OMP_NUM_THREADS: '2'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
       - name: Install baseline dependencies
@@ -58,7 +62,7 @@ jobs:
             -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DTIKV=OFF -DGPU=OFF -DRABITQ=OFF
       - name: Build baseline targets and exact_truth helper
         run: |
-          cmake --build build --target sptag_sdk_example _SPTAG indexbuilder indexsearcher SPTAGTest --parallel 2
+          cmake --build build --target sptag_sdk_example _SPTAG _SPTAGClient server indexbuilder indexsearcher SPTAGTest --parallel 2
           g++ -O3 -std=c++20 -mavx2 -fopenmp -DTBB -IAnnService \
             evaluation/2026-11-05-sift10m-tikv-pool16-cq8/exact_truth.cpp \
             Release/libDistanceUtils.a \
@@ -113,7 +117,7 @@ jobs:
           echo "Known DedupCandidateTest failure; baseline success does not mean the full suite passes." >> "$GITHUB_STEP_SUMMARY"
       - name: Preserve visibility diagnostic
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: visibility-diagnostic
           path: Release/dedup-diagnostic.log
@@ -125,13 +129,13 @@ jobs:
       OMP_NUM_THREADS: '2'
       ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1:strict_string_checks=1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build \
             libboost-system-dev libboost-thread-dev libboost-serialization-dev \
-            libboost-regex-dev libboost-filesystem-dev libboost-test-dev libtbb-dev libnuma-dev
+            libboost-regex-dev libboost-filesystem-dev libboost-test-dev libtbb-dev libnuma-dev librocksdb-dev
       - name: Initialize zstd submodule
         run: git submodule update --init ThirdParty/zstd
       - name: Configure and build SPTAGTest with AddressSanitizer
@@ -146,8 +150,20 @@ jobs:
       - name: Run core and dynamic-layer tests under AddressSanitizer
         run: >-
           ./asan-bin/SPTAGTest
-          '--run_test=CommonHelperTest:IniReaderTest:ConcurrentHashMapTest:FileIOLayerTest/ShrinkPreScreensIneligibleDeletionsAndTargetRejections:FileIOLayerTest/OrdinaryMergeHonorsConfiguredThreshold:FileIOLayerTest/AutomaticOrdinaryMergeSmallWorkload'
+          '--run_test=CommonHelperTest:IniReaderTest:ConcurrentHashMapTest:MultiTenantCoreTest:FileIOLayerTest/ShrinkPreScreensIneligibleDeletionsAndTargetRejections:FileIOLayerTest/OrdinaryMergeHonorsConfiguredThreshold:FileIOLayerTest/AutomaticOrdinaryMergeSmallWorkload'
           --log_level=test_suite --color_output=no
+      - name: Configure, build, and run multi-tenant concurrency & LRU tests under AddressSanitizer
+        run: |
+          cmake -S . -B build-asan-mt -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DUSE_ASAN=ON -DMULTITENANT=ON \
+            -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DTIKV=OFF -DGPU=OFF -DRABITQ=OFF \
+            -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$PWD/asan-mt-bin" \
+            -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$PWD/asan-mt-bin" \
+            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/asan-mt-bin"
+          cmake --build build-asan-mt --target SPTAGTenantTest --parallel 2
+          ./asan-mt-bin/SPTAGTenantTest \
+            '--run_test=MultiTenant/ConcurrentEpochReadersEvictionAndDeleteReclaimSafely:MultiTenant/LRUEvictionChurnStabilizesMemoryAndThreadsAcrossPasses:MultiTenant/ReadOnlyLoadDefersThreadsAndLocksAndCleanReopenSkipsLoad:MultiTenant/ConcurrentSearchInsertUnloadAndCheckpoint:PostingBackends/InProcessPostingBackendContract' \
+            --log_level=test_suite --color_output=no
 
   linux-feature-matrix:
     runs-on: ubuntu-24.04
@@ -163,14 +179,19 @@ jobs:
           - name: rabitq
             cmake_flags: '-DTIKV=OFF -DRABITQ=ON'
             test_filter: 'RaBitQQuantizerTest'
+          - name: multitenant
+            cmake_flags: '-DROCKSDB=ON -DMULTITENANT=ON -DTIKV=ON -DRABITQ=ON'
+            test_filter: 'MultiTenant:PostingBackends:TiKVPostingClient'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install dependencies (${{ matrix.name }})
         run: |
           sudo apt-get update
           EXTRA_PKGS=""
           if [ "${{ matrix.name }}" = "tikv-mock" ]; then
             EXTRA_PKGS="pkg-config libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc libabsl-dev"
+          elif [ "${{ matrix.name }}" = "multitenant" ]; then
+            EXTRA_PKGS="librocksdb-dev swig python3-dev python3-numpy pkg-config libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc libabsl-dev"
           fi
           sudo apt-get install -y build-essential cmake ninja-build \
             libboost-system-dev libboost-thread-dev libboost-serialization-dev \
@@ -179,19 +200,33 @@ jobs:
         run: |
           if [ "${{ matrix.name }}" = "rabitq" ]; then
             git submodule update --init ThirdParty/zstd ThirdParty/RaBitQOfficial
+          elif [ "${{ matrix.name }}" = "multitenant" ]; then
+            git submodule update --init ThirdParty/zstd ThirdParty/RaBitQOfficial
+            (cd ThirdParty/kvproto && ./generate_cpp.sh)
           else
             git submodule update --init ThirdParty/zstd
             (cd ThirdParty/kvproto && ./generate_cpp.sh)
           fi
-      - name: Configure and build SPTAGTest (${{ matrix.name }})
+      - name: Configure and build feature targets (${{ matrix.name }})
         run: |
           cmake -S . -B build-feature -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DFOLLY=OFF -DTBB=ON -DSPDK=OFF -DROCKSDB=OFF -DGPU=OFF -DLARGEVID=OFF \
             -DLIBRARYONLY=OFF ${{ matrix.cmake_flags }}
-          cmake --build build-feature --target SPTAGTest --parallel 2
+          if [ "${{ matrix.name }}" = "multitenant" ]; then
+            cmake --build build-feature --target SPTAGTenantTest SPTAGTiKVClientTest tenanttool server _SPTAGClient --parallel 2
+          else
+            cmake --build build-feature --target SPTAGTest --parallel 2
+          fi
       - name: Run feature unit and mock integration tests (${{ matrix.name }})
         working-directory: Release
-        run: ./SPTAGTest '--run_test=${{ matrix.test_filter }}' --log_level=test_suite --color_output=no
+        run: |
+          if [ "${{ matrix.name }}" = "multitenant" ]; then
+            ./SPTAGTenantTest --log_level=test_suite --color_output=no
+            ./SPTAGTiKVClientTest --log_level=test_suite --color_output=no
+            python3 ../Test/tenant_smoke.py --bin-dir "$PWD"
+          else
+            ./SPTAGTest '--run_test=${{ matrix.test_filter }}' --log_level=test_suite --color_output=no
+          fi
 
   sift10m-perf-evidence-gate:
     if: >-
@@ -201,7 +236,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository with history
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -224,7 +259,7 @@ jobs:
 
       - name: Upload verified SIFT10M performance summary
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sift10m-perf-evidence-report
           path: |
@@ -247,20 +282,20 @@ jobs:
       NEEDS_JSON: ${{ toJSON(needs) }}
     steps:
       - name: Checkout PR head
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: pr-src
           fetch-depth: 0
 
       - name: Checkout target base branch for trusted policy baseline
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: base-policy
 
       - name: Set up Node.js and GitHub Copilot CLI
         if: ${{ vars.AI_MERGE_API_URL == '' }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
 
@@ -269,7 +304,7 @@ jobs:
         run: npm install -g @github/copilot
 
       - name: Download benchmark artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         continue-on-error: true
         with:
           name: sift10m-perf-evidence-report
@@ -317,7 +352,7 @@ jobs:
 
       - name: Upload AI merge audit verdict
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ai-merge-verdict
           path: |
