@@ -133,7 +133,7 @@ impl<T: VectorElement> Drop for ExtraDynamicSearcher<T> {
     }
 }
 
-enum BuildVectorSource {
+pub(crate) enum BuildVectorSource {
     #[cfg(target_os = "linux")]
     Mmap {
         ptr: *mut libc::c_void,
@@ -165,7 +165,7 @@ impl Drop for BuildVectorSource {
 
 impl BuildVectorSource {
     #[cfg(target_os = "linux")]
-    fn try_mmap_default(
+    pub(crate) fn try_mmap_default(
         path: &Path,
         expected_vt: VectorValueType,
         expected_dim: crate::Core::DimensionType,
@@ -228,7 +228,7 @@ impl BuildVectorSource {
     }
 
     #[inline]
-    fn count(&self) -> SizeType {
+    pub(crate) fn count(&self) -> SizeType {
         match self {
             #[cfg(target_os = "linux")]
             BuildVectorSource::Mmap { count, .. } => *count,
@@ -237,7 +237,7 @@ impl BuildVectorSource {
     }
 
     #[inline]
-    fn dimension(&self) -> crate::Core::DimensionType {
+    pub(crate) fn dimension(&self) -> crate::Core::DimensionType {
         match self {
             #[cfg(target_os = "linux")]
             BuildVectorSource::Mmap { dim, .. } => *dim,
@@ -246,7 +246,7 @@ impl BuildVectorSource {
     }
 
     #[inline]
-    fn value_type(&self) -> VectorValueType {
+    pub(crate) fn value_type(&self) -> VectorValueType {
         match self {
             #[cfg(target_os = "linux")]
             BuildVectorSource::Mmap { vt, .. } => *vt,
@@ -255,7 +255,7 @@ impl BuildVectorSource {
     }
 
     #[inline]
-    fn per_vector_data_size(&self) -> usize {
+    pub(crate) fn per_vector_data_size(&self) -> usize {
         match self {
             #[cfg(target_os = "linux")]
             BuildVectorSource::Mmap { per_vec_bytes, .. } => *per_vec_bytes,
@@ -264,7 +264,7 @@ impl BuildVectorSource {
     }
 
     #[inline]
-    fn data(&self) -> &[u8] {
+    pub(crate) fn data(&self) -> &[u8] {
         match self {
             #[cfg(target_os = "linux")]
             BuildVectorSource::Mmap {

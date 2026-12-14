@@ -419,6 +419,7 @@ impl<T: VectorElement> BktInner<T> {
 
         self.samples
             .initialize(vector_num, stored_dim, block_size, capacity, Some(&vecs));
+        drop(vecs);
         self.deleted_id.initialize(
             vector_num,
             block_size,

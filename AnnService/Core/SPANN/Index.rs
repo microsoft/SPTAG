@@ -564,13 +564,18 @@ impl<T: VectorElement> SpannIndex<T> {
         let mut prev_head_vectors: Option<BasicVectorSet> = None;
 
         for layer in 0..layers {
+            let need_return_head_vs = layer + 1 < layers;
             self.state
                 .options
                 .update(|og| set_layer_paths(og, layer));
             self.state.top_index.store(None);
 
             let build_res = if layer == 0 {
-                self.build_index_internal_layer(base_reader, &cur_local_to_global)
+                self.build_index_internal_layer(
+                    base_reader,
+                    &cur_local_to_global,
+                    need_return_head_vs,
+                )
             } else if let Some(ref prev_vs) = prev_head_vectors {
                 let r_opts = ReaderOptions::new(
                     prev_vs.value_type(),
@@ -579,7 +584,11 @@ impl<T: VectorElement> SpannIndex<T> {
                 )
                 .with_normalized(true);
                 let mem_reader = MemoryVectorReader::new(r_opts, prev_vs.clone());
-                self.build_index_internal_layer(&mem_reader, &cur_local_to_global)
+                self.build_index_internal_layer(
+                    &mem_reader,
+                    &cur_local_to_global,
+                    need_return_head_vs,
+                )
             } else {
                 // Disk fallback if `prev_head_vectors` wasn't in memory
                 let mut prev_opts = self.state.options.read().clone();
@@ -595,7 +604,11 @@ impl<T: VectorElement> SpannIndex<T> {
                     ReaderOptions::new(vt, dim, VectorFileType::DEFAULT).with_normalized(true),
                 );
                 d_reader.load_path(&prev_path)?;
-                self.build_index_internal_layer(&d_reader, &cur_local_to_global)
+                self.build_index_internal_layer(
+                    &d_reader,
+                    &cur_local_to_global,
+                    need_return_head_vs,
+                )
             };
 
             let (layer_head_vs, layer_head_global_ids) = match build_res {
@@ -653,7 +666,10 @@ impl<T: VectorElement> SpannIndex<T> {
         &self,
         reader: &dyn VectorSetReader,
         local_to_global: &[SizeType],
+        need_return_head_vs: bool,
     ) -> SptagResult<(BasicVectorSet, Vec<SizeType>)> {
+        use crate::Core::SPANN::extra_dynamic_searcher::BuildVectorSource;
+
         let mut opts = self.state.options.read().clone();
         let is_mem_dir = opts.index_directory.is_empty() || opts.index_directory == ":memory:";
         let quantizer = self.state.quantizer.read().clone();
@@ -677,68 +693,61 @@ impl<T: VectorElement> SpannIndex<T> {
             sorted_sel.sort_unstable();
             sorted_sel.dedup();
 
-            let mut full_vs = reader.get_all_vectors()?;
-            if opts.dist_calc_method == DistCalcMethod::Cosine
-                && !reader.is_normalized()
-                && quantizer.is_none()
-            {
-                full_vs.normalize(opts.select_head_number_of_threads.max(1) as usize);
-            }
+            let disk_hv_ready = !opts.no_output
+                && !is_mem_dir
+                && Path::new(&opts.index_directory)
+                    .join(&opts.head_vector_file)
+                    .is_file()
+                && Path::new(&opts.index_directory)
+                    .join(&opts.head_id_file)
+                    .is_file();
 
-            let mut head_vs = BasicVectorSet::new(full_vs.value_type(), full_vs.dimension());
-            for &hid in &sorted_sel {
-                let row = full_vs.get_vector(hid).ok_or(ErrorCode::VectorNotFound)?;
-                head_vs.append_vector(row)?;
-            }
-
-            if !opts.no_output && !is_mem_dir {
-                let dir = Path::new(&opts.index_directory);
-                fs::create_dir_all(dir).map_err(|_| ErrorCode::FailedCreateFile)?;
-                let hv_path = dir.join(&opts.head_vector_file);
-                let hid_path = dir.join(&opts.head_id_file);
-                if !hv_path.exists() {
-                    head_vs.save(&hv_path)?;
+            if !disk_hv_ready {
+                let mut full_vs = reader.get_all_vectors()?;
+                if opts.dist_calc_method == DistCalcMethod::Cosine
+                    && !reader.is_normalized()
+                    && quantizer.is_none()
+                {
+                    full_vs.normalize(opts.select_head_number_of_threads.max(1) as usize);
                 }
-                if !hid_path.exists() {
-                    let id_ds = Dataset::<SizeType>::with_shape(
-                        sorted_sel.len() as SizeType,
-                        1,
-                        opts.dataset_rows_in_block,
-                        opts.dataset_capacity,
-                        Some(&sorted_sel),
-                    );
-                    id_ds.save_to_file(&hid_path)?;
+
+                let mut head_vs = BasicVectorSet::new(full_vs.value_type(), full_vs.dimension());
+                for &hid in &sorted_sel {
+                    let row = full_vs.get_vector(hid).ok_or(ErrorCode::VectorNotFound)?;
+                    head_vs.append_vector(row)?;
                 }
+
+                if !opts.no_output && !is_mem_dir {
+                    let dir = Path::new(&opts.index_directory);
+                    fs::create_dir_all(dir).map_err(|_| ErrorCode::FailedCreateFile)?;
+                    let hv_path = dir.join(&opts.head_vector_file);
+                    let hid_path = dir.join(&opts.head_id_file);
+                    if !hv_path.exists() {
+                        head_vs.save(&hv_path)?;
+                    }
+                    if !hid_path.exists() {
+                        let id_ds = Dataset::<SizeType>::with_shape(
+                            sorted_sel.len() as SizeType,
+                            1,
+                            opts.dataset_rows_in_block,
+                            opts.dataset_capacity,
+                            Some(&sorted_sel),
+                        );
+                        id_ds.save_to_file(&hid_path)?;
+                    }
+                }
+
+                in_mem_head_vs = Some(head_vs);
             }
 
-            in_mem_head_vs = Some(head_vs);
             in_mem_head_local_ids = Some(sorted_sel);
             self.state.options.store(opts.clone());
         }
 
-        // Resolve head vectors (from memory if just selected, else from `head_vector_file` when needed)
-        let head_vs = match in_mem_head_vs {
-            Some(vs) => vs,
-            None => {
-                let (vt, dim) = if let Some(ref q) = quantizer {
-                    (VectorValueType::UInt8, q.num_subvectors())
-                } else {
-                    (T::VALUE_TYPE, opts.dim)
-                };
-                if is_mem_dir {
-                    if opts.build_head {
-                        return Err(ErrorCode::FailedOpenFile);
-                    }
-                    BasicVectorSet::new(vt, dim)
-                } else {
-                    let hv_path = Path::new(&opts.index_directory).join(&opts.head_vector_file);
-                    if opts.build_head {
-                        BasicVectorSet::load(&hv_path, vt)?
-                    } else {
-                        BasicVectorSet::new(vt, dim)
-                    }
-                }
-            }
+        let (head_vt, head_dim) = if let Some(ref q) = quantizer {
+            (VectorValueType::UInt8, q.num_subvectors())
+        } else {
+            (T::VALUE_TYPE, opts.dim)
         };
 
         // Resolve unmapped `head_local_ids` (`0..prev_layer_count`)
@@ -763,11 +772,7 @@ impl<T: VectorElement> SpannIndex<T> {
 
         // 2. BuildHead
         if opts.build_head && self.state.top_index.read().is_none() {
-            let (vt, dims) = if let Some(ref q) = quantizer {
-                (VectorValueType::UInt8, q.num_subvectors())
-            } else {
-                (T::VALUE_TYPE, opts.dim)
-            };
+            let (vt, dims) = (head_vt, head_dim);
 
             let top_idx = create_instance(opts.index_algo_type, vt)
                 .ok_or(ErrorCode::FailedParseValue)?;
@@ -788,7 +793,31 @@ impl<T: VectorElement> SpannIndex<T> {
                 let _ = top_idx.set_parameter(k, v, None);
             }
 
-            top_idx.build_index(head_vs.data(), head_vs.count(), dims, true)?;
+            if let Some(ref vs) = in_mem_head_vs {
+                top_idx.build_index(vs.data(), vs.count(), dims, true)?;
+                if !need_return_head_vs {
+                    in_mem_head_vs = None;
+                }
+            } else if is_mem_dir {
+                return Err(ErrorCode::FailedOpenFile);
+            } else {
+                let hv_path = Path::new(&opts.index_directory).join(&opts.head_vector_file);
+                let head_src: BuildVectorSource = {
+                    #[cfg(target_os = "linux")]
+                    {
+                        match BuildVectorSource::try_mmap_default(&hv_path, vt, dims) {
+                            Some(m) => m,
+                            None => BuildVectorSource::Owned(BasicVectorSet::load(&hv_path, vt)?),
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        BuildVectorSource::Owned(BasicVectorSet::load(&hv_path, vt)?)
+                    }
+                };
+                top_idx.build_index(head_src.data(), head_src.count(), dims, true)?;
+                drop(head_src);
+            }
 
             if !is_mem_dir {
                 let head_folder = Path::new(&opts.index_directory).join(&opts.head_index_folder);
@@ -801,6 +830,23 @@ impl<T: VectorElement> SpannIndex<T> {
                 self.state.top_index.store(Some(top_idx));
             }
         }
+
+        let head_vs = if need_return_head_vs {
+            match in_mem_head_vs {
+                Some(vs) => vs,
+                None if !is_mem_dir => {
+                    let hv_path = Path::new(&opts.index_directory).join(&opts.head_vector_file);
+                    if hv_path.is_file() {
+                        BasicVectorSet::load(&hv_path, head_vt)?
+                    } else {
+                        BasicVectorSet::new(head_vt, head_dim)
+                    }
+                }
+                None => BasicVectorSet::new(head_vt, head_dim),
+            }
+        } else {
+            BasicVectorSet::new(head_vt, head_dim)
+        };
 
         // 3. BuildSSDIndex
         let mut mapped_global_head_ids = head_local_ids.clone();
@@ -975,7 +1021,8 @@ impl<T: VectorElement> SpannIndex<T> {
             // Refresh `head_vs` & `mapped_global_head_ids` for any upper layer (`layers > 1`):
             // compact ONLY live (`gid >= 0` && `top_idx.contain_sample(loc_i)`) head entries so Layer `L + 1`
             // never receives `-1` deleted global IDs in its `local_to_global` table!
-            let final_head_vs = if top_idx.get_num_samples() as usize == mapped_global_head_ids.len()
+            let final_head_vs = if need_return_head_vs
+                && top_idx.get_num_samples() as usize == mapped_global_head_ids.len()
                 && (mapped_global_head_ids.len() != head_vs.count().max(0) as usize
                     || mapped_global_head_ids.iter().any(|&g| g < 0))
             {
@@ -1011,6 +1058,29 @@ impl<T: VectorElement> SpannIndex<T> {
             return Ok((final_head_vs, mapped_global_head_ids));
         }
 
+        if !local_to_global.is_empty() {
+            mapped_global_head_ids = head_local_ids
+                .iter()
+                .map(|&hid| local_to_global[hid as usize])
+                .collect();
+        }
+        {
+            let _wg = self.state.top_local_to_global_write_lock.lock();
+            self.state.top_local_to_global_id.initialize(
+                mapped_global_head_ids.len() as SizeType,
+                1,
+                opts.dataset_rows_in_block,
+                opts.dataset_capacity,
+                Some(&mapped_global_head_ids),
+            );
+            self.state.top_global_to_local_id.clear();
+            for (i, &gid) in mapped_global_head_ids.iter().enumerate() {
+                if gid >= 0 {
+                    self.state.top_global_to_local_id.insert(gid, i as SizeType);
+                }
+            }
+        }
+        self.state.options.store(opts);
         Ok((head_vs, mapped_global_head_ids))
     }
 
