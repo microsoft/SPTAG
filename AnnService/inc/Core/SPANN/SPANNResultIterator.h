@@ -22,8 +22,10 @@ namespace SPTAG
 		public:
 			SPANNResultIterator(const Index<T>* p_spannIndex, const VectorIndex* p_index, const void* p_target,
 				std::unique_ptr<SPANN::ExtraWorkSpace> p_extraWorkspace,
-				int p_batch, int p_maxCheck): ResultIterator(p_index, p_target, false, p_batch, nullptr, p_maxCheck),
+				int p_batch, int p_maxCheck,
+                std::shared_lock<LayerMutex> p_topologyLock = {}): ResultIterator(p_index, p_target, false, p_batch, nullptr, p_maxCheck),
 				m_spannIndex(p_spannIndex),
+                m_topologyLock(std::move(p_topologyLock)),
                 m_extraWorkspace(std::move(p_extraWorkspace)), 
 				m_errorCode(ErrorCode::Success)
 		    {
@@ -37,18 +39,24 @@ namespace SPTAG
 
 			virtual std::shared_ptr<QueryResult> Next(int batch)
 			{
-				if (m_queryResult == nullptr) {
-					m_queryResult = std::make_unique<QueryResult>(m_target, batch, true);
+                LayerReadLock context(m_spannIndex->m_layerMutex, m_topologyLock.owns_lock(), true);
+				if (batch <= 0) {
+					return std::make_shared<QueryResult>(m_target, 0, m_withMeta, m_withVec);
 				}
-				else if (batch <= m_queryResult->GetResultNum()) {
-					m_queryResult->SetResultNum(batch);
+				if (m_queryResult == nullptr || batch > m_queryResultCapacity ||
+					m_queryResult->WithMeta() != m_withMeta || m_queryResult->WithVec() != m_withVec) {
+					m_queryResult = std::make_unique<QueryResult>(m_target, batch, m_withMeta, m_withVec);
+					m_queryResultCapacity = batch;
 				}
 				else {
-					batch = m_queryResult->GetResultNum();
+					m_queryResult->SetResultNum(batch);
 				}
 
 			     m_queryResult->Reset();
-				 if (m_workspace == nullptr) return m_queryResult;
+				 if (m_workspace == nullptr || m_extraWorkspace == nullptr) {
+					 m_queryResult->SetResultNum(0);
+					 return m_queryResult;
+				 }
 
 				 int resultCount = 0;
 			     m_errorCode = m_spannIndex->SearchIndexIterative(*m_headQueryResult, *m_queryResult,
@@ -75,17 +83,28 @@ namespace SPTAG
                 return m_errorCode;
 			}
 
+			void SetDistanceUpperBound(float p_upperBound) override
+			{
+				if (m_extraWorkspace != nullptr)
+				{
+					m_extraWorkspace->m_distanceUpperBound = p_upperBound;
+				}
+			}
+
 			virtual void Close()
 			{
+                LayerReadLock context(m_spannIndex->m_layerMutex, m_topologyLock.owns_lock(), true);
 				ResultIterator::Close();
 			   if (m_extraWorkspace != nullptr) {
 				   m_spannIndex->SearchIndexIterativeEnd(std::move(m_extraWorkspace));
 				   m_extraWorkspace = nullptr;
 			   }
+               if (m_topologyLock.owns_lock()) m_topologyLock.unlock();
 			}
 
 		private:
 			const Index<T>* m_spannIndex;
+            std::shared_lock<LayerMutex> m_topologyLock;
 			std::unique_ptr<QueryResult> m_headQueryResult;
 			std::unique_ptr<SPANN::ExtraWorkSpace> m_extraWorkspace;
             ErrorCode m_errorCode;

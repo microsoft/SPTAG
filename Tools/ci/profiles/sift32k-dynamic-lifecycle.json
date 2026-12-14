@@ -1,0 +1,11 @@
+{
+  "kind": "dynamic-lifecycle",
+  "description": "Real SIFT 32K automatic 1 -> 2 -> 1 dynamic layer growth, shrink, and independent-process reload gate",
+  "suites": ["pr-standard-suite"],
+  "pivot_count": 16384,
+  "merge_threshold": 32,
+  "phase_timeout_seconds": 900,
+  "min_free_gib": 25,
+  "min_recall": 0.95,
+  "baseline_formal_seconds": 553.15
+}

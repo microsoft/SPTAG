@@ -4,6 +4,7 @@
 #ifndef _SPTAG_PW_COREINTERFACE_H_
 #define _SPTAG_PW_COREINTERFACE_H_
 
+#include <functional>
 #include "TransferDataType.h"
 #include "inc/Core/Common.h"
 #include "inc/Core/VectorIndex.h"
@@ -36,11 +37,21 @@ public:
 
     bool BuildSPANNWithMetaData(ByteArray p_meta, SizeType p_num, bool p_withMetaIndex, bool p_normalized);
 
+    bool BuildSPANNWithMetaData(ByteArray p_meta, ByteArray p_offsets, SizeType p_num, bool p_withMetaIndex, bool p_normalized);
+
     bool Build(ByteArray p_data, SizeType p_num, bool p_normalized);
 
     bool BuildWithMetaData(ByteArray p_data, ByteArray p_meta, SizeType p_num, bool p_withMetaIndex, bool p_normalized);
 
+    bool BuildWithMetaData(ByteArray p_data, ByteArray p_meta, ByteArray p_offsets, SizeType p_num, bool p_withMetaIndex, bool p_normalized);
+
     std::shared_ptr<ResultIterator> GetIterator(ByteArray p_target);
+
+#if !defined(SWIGJAVA) && !defined(SWIGCSHARP)
+    std::shared_ptr<ResultIterator> GetIterator(ByteArray p_target, std::function<bool(const SPTAG::ByteArray&)> p_filterFunc, int p_maxCheck = 0, int p_maxPostingLimit = 0);
+
+    std::shared_ptr<QueryResult> SearchWithFilter(ByteArray p_data, int p_resultNum, bool p_withMetaData, std::function<bool(const SPTAG::ByteArray&)> p_filterFunc, int p_maxCheck = 0, int p_maxPostingLimit = 0);
+#endif
 
     std::shared_ptr<QueryResult> Search(ByteArray p_data, int p_resultNum);
 
@@ -57,6 +68,8 @@ public:
     bool Add(ByteArray p_data, SizeType p_num, bool p_normalized);
 
     bool AddWithMetaData(ByteArray p_data, ByteArray p_meta, SizeType p_num, bool p_withMetaIndex, bool p_normalized);
+
+    bool AddWithMetaData(ByteArray p_data, ByteArray p_meta, ByteArray p_offsets, SizeType p_num, bool p_withMetaIndex, bool p_normalized);
 
     bool Delete(ByteArray p_data, SizeType p_num);
 

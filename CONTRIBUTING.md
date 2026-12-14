@@ -87,17 +87,34 @@ cmake --build build-asan --target SPTAGTest --parallel 2
 An ASAN-linked binary loads its matching sanitizer runtime; do not commit an
 `LD_PRELOAD` path tied to one GCC installation.
 
-## Pull request checklist
+## Pull request checklist & automated CI/CD rules
+
+See **[`docs/CI-CD.md`](docs/CI-CD.md)** (and [`AGENTS.md`](AGENTS.md) for AI
+coding agents) for the complete contributor workflow, including:
+
+1. **One-command local correctness check**: `./Tools/ci/run_local_ci.sh --suite quick`
+   (or `--docker` for a clean Ubuntu 24.04 container).
+2. **Mandatory SIFT10M Pre-PR vs Post-PR performance evidence for core engine changes**:
+   PRs touching `AnnService/`, `CMakeLists.txt`, `GPUSupport/`, or `Wrappers/`
+   must run `./Tools/ci/run_local_ci.sh --suite record-sift10m --scratch-dir <SCRATCH_DIR>`
+   locally and commit `ci-evidence/sift10m-fileio/`.
+3. **Adding unit tests and custom benchmarks**: new C++ suites in `Test/src/*.cpp`,
+   Python tests in `Test/python/test_*.py`, and JSON benchmark profiles in
+   `Tools/ci/profiles/*.json` are discovered automatically without workflow edits.
+4. **Unattended AI audit & auto-merge**: [`Tools/ci/ai_merge_gate.py`](Tools/ci/ai_merge_gate.py)
+   evaluates all CI jobs and paired SIFT10M phase series against
+   [`.github/ci-merge-instructions.md`](.github/ci-merge-instructions.md),
+   filtering single-batch jitter and rejecting any genuine recall, search-latency,
+   QPS, or insertion regression.
+
+Additional checklist items:
 
 - Explain the problem, scope, and compatibility impact.
-- Include exact validation commands and their results, including skipped or
-  unavailable checks.
 - Update directly affected guides and examples.
-- For performance claims, follow [benchmark methodology](docs/Benchmarking.md).
-- Keep local data and outputs untracked; `git diff --check` should pass.
+- Keep local raw datasets and temporary multi-GB indexes untracked; `git diff --check` should pass.
 
-The [GitHub workflow](.github/workflows/ci.yml) covers documentation and a
-baseline Linux configuration. The [legacy Azure pipeline](azure-pipelines.yml)
-retains its organization-specific security/compliance tasks; they have not been
-migrated or certified by this change. The new CI does not replace those checks
-or establish native Windows or optional integration coverage.
+The [GitHub CI workflow](.github/workflows/ci.yml) enforces documentation,
+baseline SDK/CLI/unit/dynamic-layer checks, AddressSanitizer, TiKV-mock/RaBitQ
+feature builds, SIFT10M evidence verification, and AI merge review. The
+[legacy Azure pipeline](azure-pipelines.yml) retains its organization-specific
+security/compliance tasks.

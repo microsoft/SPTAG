@@ -333,6 +333,9 @@ void VectorIndex::BuildMetaMapping(bool p_checkDeleted)
 
 ErrorCode VectorIndex::SaveIndex(std::string &p_config, const std::vector<ByteArray> &p_indexBlobs, std::vector<SizeType>* p_mapping)
 {
+    std::unique_ptr<SaveOperationGuard> operation;
+    auto guardStatus = AcquireSaveGuard(operation);
+    if (guardStatus != ErrorCode::Success) return guardStatus;
     if (!m_bReady || GetNumSamples() - GetNumDeleted() == 0)
         return ErrorCode::EmptyIndex;
 
@@ -386,6 +389,9 @@ ErrorCode VectorIndex::SaveIndex(std::string &p_config, const std::vector<ByteAr
 
 ErrorCode VectorIndex::SaveIndex(const std::string &p_folderPath, std::vector<SizeType>* p_mapping)
 {
+    std::unique_ptr<SaveOperationGuard> operation;
+    auto guardStatus = AcquireSaveGuard(operation);
+    if (guardStatus != ErrorCode::Success) return guardStatus;
     SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "SaveIndex(%s) begin...ready:%d GetNumSamples():%d GetNumDeleted():%d\n",
                  p_folderPath.c_str(), m_bReady, GetNumSamples(), GetNumDeleted());
     if (!m_bReady || GetNumSamples() - GetNumDeleted() == 0)
@@ -402,7 +408,8 @@ ErrorCode VectorIndex::SaveIndex(const std::string &p_folderPath, std::vector<Si
             return ErrorCode::Fail;
         }
 
-        SetParameter("IndexDirectory", p_folderPath, "Base");
+        if ((ret = SetParameter("IndexDirectory", p_folderPath, "Base")) != ErrorCode::Success)
+            return ret;
         auto configFile = SPTAG::f_createIO();
         if (configFile == nullptr || !configFile->Initialize((p_folderPath + FolderSep + "indexloader.ini").c_str(), std::ios::out))
             return ErrorCode::FailedCreateFile;
@@ -476,6 +483,9 @@ ErrorCode VectorIndex::SaveIndex(const std::string &p_folderPath, std::vector<Si
 
 ErrorCode VectorIndex::SaveIndexToFile(const std::string &p_file, IAbortOperation *p_abort, std::vector<SizeType>* p_mapping)
 {
+    std::unique_ptr<SaveOperationGuard> operation;
+    auto guardStatus = AcquireSaveGuard(operation);
+    if (guardStatus != ErrorCode::Success) return guardStatus;
     if (!m_bReady || GetNumSamples() - GetNumDeleted() == 0)
         return ErrorCode::EmptyIndex;
 
@@ -588,6 +598,56 @@ ErrorCode VectorIndex::SearchIndex(const void *p_vector, int p_vectorCount, int 
     }
     mythreads.clear();
     return ErrorCode::Success;
+}
+
+ErrorCode VectorIndex::SearchIndexWithFilter(const void *p_vector, int p_vectorCount, int p_neighborCount,
+                                             bool p_withMeta, BasicResult *p_results,
+                                             std::function<bool(const ByteArray &)> p_filterFunc,
+                                             int p_maxCheck, int p_maxPostingLimit) const
+{
+    if (p_vectorCount <= 0 || p_neighborCount <= 0)
+        return ErrorCode::Success;
+    if (p_vector == nullptr || p_results == nullptr)
+        return ErrorCode::EmptyData;
+    size_t vectorSize = m_pQuantizer
+                            ? (m_pQuantizer->GetEnableADC() ? m_pQuantizer->ReconstructSize()
+                                                            : m_pQuantizer->QuantizeSize())
+                            : GetValueTypeSize(GetVectorValueType()) * GetFeatureDim();
+    std::vector<std::thread> mythreads;
+    int maxthreads = (std::max)(1, static_cast<int>(std::thread::hardware_concurrency()));
+    maxthreads = (std::min)(maxthreads, p_vectorCount);
+    mythreads.reserve(maxthreads);
+    std::atomic_size_t sent(0);
+    std::atomic<int> firstErr(static_cast<int>(ErrorCode::Success));
+    for (int tid = 0; tid < maxthreads; tid++)
+    {
+        mythreads.emplace_back([&]() {
+            while (true)
+            {
+                size_t i = sent.fetch_add(1);
+                if (i < static_cast<size_t>(p_vectorCount))
+                {
+                    QueryResult res((const char *)p_vector + i * vectorSize, p_neighborCount, p_withMeta,
+                                    p_results + i * p_neighborCount);
+                    ErrorCode ret = SearchIndexWithFilter(res, p_filterFunc, p_maxCheck, false, p_maxPostingLimit);
+                    if (ret != ErrorCode::Success)
+                    {
+                        int expected = static_cast<int>(ErrorCode::Success);
+                        firstErr.compare_exchange_strong(expected, static_cast<int>(ret));
+                    }
+                }
+                else
+                {
+                    return;
+                }
+            }
+        });
+    }
+    for (auto &t : mythreads)
+    {
+        t.join();
+    }
+    return static_cast<ErrorCode>(firstErr.load());
 }
 
 ErrorCode VectorIndex::AddIndex(std::shared_ptr<VectorSet> p_vectorSet, std::shared_ptr<MetadataSet> p_metadataSet,

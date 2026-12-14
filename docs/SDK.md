@@ -37,7 +37,9 @@ unrelated or older package from PyPI.
 | Search | `Search(query, k)` | Four lists: row IDs, distances, metadata, relaxed-monotonicity flags |
 | Save | `Save(directory)` | Boolean return must be true; use a new destination |
 | Load | `SPTAG.AnnIndex.Load(directory)` | Check `ReadyToServe()` before searching |
+| Build with binary metadata | `BuildWithMetaData(vectors, meta_blob, offsets, count, False, False)` | `offsets` is `count + 1` contiguous `uint64` byte offsets into `meta_blob` |
 | Search metadata | `SearchWithMetaData(query, k)` | Use an index built with metadata; metadata entries are bytes |
+| Search with filter | `SearchWithFilter(query, k, with_meta, filter_func, max_check=0, max_posting_limit=0)` | `filter_func(raw_bytes) -> bool` runs before inserting into results; supported on BKT and SPANN |
 
 For ordinary `Search`, metadata entries are `None`; they are not business IDs.
 The fourth list is an advanced search flag, not a confidence or probability.
@@ -119,7 +121,8 @@ Advanced public entry points include:
 | --- | --- | --- |
 | Attach a quantizer | Python `LoadQuantizer`; C++ `LoadQuantizer` / `SetQuantizer` | Check load status; model, encoded vectors, value type, and dimension must match |
 | Select ADC query scoring | `SetQuantizerADC(true)` in C++; `SetQuantizerADC(True)` in Python | Persist the SPANN mode with the index; see [quantizer compatibility](development/RaBitQ.md) |
-| Request iterative results | `GetIterator(query)` and `ResultIterator::Next(batch)` | Retain valid query/index lifetimes and close the iterator; the [iterator interface](../AnnService/inc/Core/ResultIterator.h) exposes error and relaxed-monotonicity state |
+| Request iterative results | `GetIterator(query)` / `GetIterator(query, filter_func, max_check, max_posting_limit)` and `ResultIterator::Next(batch)` | Retain valid index lifetimes and close the iterator; the [iterator interface](../AnnService/inc/Core/ResultIterator.h) exposes error and relaxed-monotonicity state |
+| Push down metadata predicates | Python `SearchWithFilter`; C++ `SearchIndexWithFilter` | Engine treats metadata as opaque `ByteArray` / `bytes` and evaluates the caller's predicate on leaf candidates before inserting into results; `maxCheck` bounds in-memory graph node checks, while SPANN layer-0 posting reads are bounded separately by `maxPostingLimit` or `[BuildSSDIndex] FilterPostingLimit` |
 | Maintain changing data | Build/update/delete APIs and SPFresh workflows | Requires backend-specific consistency and persistence tests; known visibility failures remain blocking for affected stable-use claims |
 
 Top-K, iterator exhaustion, relaxed-monotonicity signals, and concurrent-update

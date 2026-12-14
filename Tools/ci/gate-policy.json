@@ -1,0 +1,40 @@
+{
+  "description": "Declarative metric gates and AI unattended auto-merge policy for SPTAG CI/CD.",
+  "automerge": {
+    "enabled": true,
+    "merge_method": "squash",
+    "min_ai_confidence": 0.75,
+    "respect_draft": true,
+    "hold_labels": ["do-not-merge", "hold", "wip"],
+    "required_jobs": [
+      "documentation",
+      "linux-baseline",
+      "linux-asan",
+      "linux-feature-matrix",
+      "sift10m-perf-evidence-gate"
+    ],
+    "backend": "auto",
+    "copilot_model": "",
+    "default_model": "gpt-4.1-mini",
+    "fallback_models": ["gpt-4o-mini"],
+    "llm_unavailable_policy": "fail"
+  },
+  "default_ab_rules": [
+    { "metric": "final_recall_at_k", "op": ">=", "value": 0.94,   "severity": "block", "description": "Absolute Top-K recall floor" },
+    { "metric": "recall_delta",      "op": ">=", "value": -0.010, "severity": "block", "description": "Maximum allowed recall drop vs Base" },
+    { "metric": "qps_ratio",         "op": ">=", "value": 0.80,   "severity": "perf",  "description": "Candidate/Base QPS ratio" },
+    { "metric": "p95_ratio",         "op": "<=", "value": 1.25,   "severity": "perf",  "description": "Candidate/Base P95 latency ratio" },
+    { "metric": "insert_vps_ratio",  "op": ">=", "value": 0.75,   "severity": "perf",  "description": "Candidate/Base insert throughput ratio" }
+  ],
+  "default_sift_rules": [
+    { "metric": "final_recall_at_k",  "op": ">=", "value": 0.945,  "severity": "block", "description": "Absolute SIFT Top-5 recall floor" },
+    { "metric": "recall_delta",       "op": ">=", "value": -0.008, "severity": "block", "description": "Maximum allowed SIFT recall drop vs baseline" },
+    { "metric": "mean_latency_ratio", "op": "<=", "value": 1.20,   "severity": "perf",  "description": "Candidate/Baseline Mean search latency ratio" },
+    { "metric": "p50_ratio",          "op": "<=", "value": 1.20,   "severity": "perf",  "description": "Candidate/Baseline P50 search latency ratio" },
+    { "metric": "p95_ratio",          "op": "<=", "value": 1.20,   "severity": "perf",  "description": "Candidate/Baseline P95 search latency ratio" },
+    { "metric": "p99_ratio",          "op": "<=", "value": 1.35,   "severity": "perf",  "description": "Candidate/Baseline P99 tail search latency ratio" },
+    { "metric": "qps_ratio",          "op": ">=", "value": 0.85,   "severity": "perf",  "description": "Candidate/Baseline QPS ratio" },
+    { "metric": "insert_vps_ratio",   "op": ">=", "value": 0.80,   "severity": "perf",  "description": "Candidate/Baseline insert throughput ratio" }
+  ],
+  "profile_overrides": {}
+}

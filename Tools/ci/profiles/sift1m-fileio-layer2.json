@@ -1,0 +1,23 @@
+{
+  "kind": "spfresh",
+  "description": "Real SIFT 1M FILEIO two-layer hierarchical build + 10-batch dynamic insert + Top-5 recall/latency gate",
+  "suites": ["pr-standard-suite"],
+  "layers": 2,
+  "value_type": "UInt8",
+  "dimension": 128,
+  "dist_calc_method": "L2",
+  "base_vectors": 990000,
+  "insert_vectors": 10000,
+  "batch_num": 10,
+  "num_queries": 2000,
+  "top_k": 5,
+  "build_threads": 32,
+  "search_threads": 16,
+  "insert_threads": 8,
+  "append_threads": 16,
+  "max_check": 8192,
+  "min_free_gib": 35,
+  "min_recall": 0.945,
+  "baseline_report": null,
+  "ini_overrides": {}
+}

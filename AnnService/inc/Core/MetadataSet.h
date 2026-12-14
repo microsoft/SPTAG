@@ -4,6 +4,7 @@
 #ifndef _SPTAG_METADATASET_H_
 #define _SPTAG_METADATASET_H_
 
+#include <functional>
 #include "inc/Helper/DiskIO.h"
 #include "CommonDataStructure.h"
 
@@ -20,6 +21,8 @@ public:
     virtual ByteArray GetMetadata(SizeType p_vectorID) const = 0;
 
     virtual ByteArray GetMetadataCopy(SizeType p_vectorID) const = 0;
+
+    virtual bool CheckFilter(SizeType p_vectorID, const std::function<bool(const ByteArray&)>& p_filterFunc) const;
 
     virtual SizeType Count() const = 0;
 
@@ -60,6 +63,8 @@ public:
     ByteArray GetMetadata(SizeType p_vectorID) const;
 
     ByteArray GetMetadataCopy(SizeType p_vectorID) const;
+
+    bool CheckFilter(SizeType p_vectorID, const std::function<bool(const ByteArray&)>& p_filterFunc) const override;
 
     SizeType Count() const;
 
@@ -107,6 +112,8 @@ public:
     ByteArray GetMetadata(SizeType p_vectorID) const;
     
     ByteArray GetMetadataCopy(SizeType p_vectorID) const;
+
+    bool CheckFilter(SizeType p_vectorID, const std::function<bool(const ByteArray&)>& p_filterFunc) const override;
 
     SizeType Count() const;
 

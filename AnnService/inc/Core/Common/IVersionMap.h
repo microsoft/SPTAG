@@ -40,6 +40,20 @@ namespace SPTAG
 
             virtual ErrorCode GetContainedIDs(std::vector<SizeType>& globalIDs) = 0;
 
+            virtual bool TryGetLiveCount(SizeType& count)
+            {
+                const SizeType total = Count();
+                const SizeType deleted = GetDeleteCount();
+                if (deleted < 0 || deleted > total) return false;
+                count = total - deleted;
+                return true;
+            }
+
+            virtual void RecordLiveCount(SizeType count)
+            {
+                (void)count;
+            }
+
             virtual uint8_t GetVersion(const SizeType& key) = 0;
             virtual uint8_t GetVersion(const SizeType& key, VersionReadPolicy policy) { return GetVersion(key); }
             virtual uint8_t& Default() = 0;
@@ -75,6 +89,12 @@ namespace SPTAG
                         versions[i] = GetVersion(vids[i], policy);
                     }
                 }
+            }
+
+            virtual ErrorCode ReadVersionsForMaintenance(const std::vector<SizeType>& vids, std::vector<uint8_t>& versions)
+            {
+                BatchGetVersions(vids, versions, VersionReadPolicy::BypassCacheNoFill);
+                return ErrorCode::Success;
             }
         };
     }

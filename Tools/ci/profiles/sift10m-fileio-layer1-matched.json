@@ -1,0 +1,23 @@
+{
+  "kind": "spfresh",
+  "description": "Matched SIFT 10M FILEIO single-layer evaluation compared against evaluation/2026-11-09-sift10m-fileio-layer1-matched",
+  "suites": ["sift10m-both"],
+  "layers": 1,
+  "value_type": "UInt8",
+  "dimension": 128,
+  "dist_calc_method": "L2",
+  "base_vectors": 9900000,
+  "insert_vectors": 100000,
+  "batch_num": 10,
+  "num_queries": 10000,
+  "top_k": 5,
+  "build_threads": 80,
+  "search_threads": 32,
+  "insert_threads": 16,
+  "append_threads": 48,
+  "max_check": 8192,
+  "min_free_gib": 120,
+  "min_recall": 0.95,
+  "baseline_report": "evaluation/2026-11-09-sift10m-fileio-layer1-matched",
+  "ini_overrides": {}
+}

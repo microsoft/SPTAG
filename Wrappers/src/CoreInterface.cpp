@@ -2,7 +2,37 @@
 // Licensed under the MIT License.
 
 #include "inc/CoreInterface.h"
+#include "inc/Core/ResultIterator.h"
 #include "inc/Helper/StringConvert.h"
+
+namespace
+{
+bool ValidateAndCopyMetadata(const ByteArray &p_meta, const std::uint64_t *p_rawOffsets, SizeType p_num,
+                             ByteArray &p_metaCopy, ByteArray &p_offsetsCopy)
+{
+    if (p_num <= 0 || p_rawOffsets == nullptr)
+        return false;
+    if (p_rawOffsets[0] != 0 || p_rawOffsets[p_num] > p_meta.Length())
+        return false;
+    for (SizeType i = 0; i < p_num; ++i)
+    {
+        if (p_rawOffsets[i] > p_rawOffsets[i + 1])
+            return false;
+    }
+    const std::size_t metaLen = static_cast<std::size_t>(p_rawOffsets[p_num]);
+    p_metaCopy = ByteArray::Alloc(metaLen);
+    if (metaLen > 0)
+    {
+        if (p_meta.Data() == nullptr)
+            return false;
+        std::memcpy(p_metaCopy.Data(), p_meta.Data(), metaLen);
+    }
+    const std::size_t offsetsBytes = static_cast<std::size_t>(p_num + 1) * sizeof(std::uint64_t);
+    p_offsetsCopy = ByteArray::Alloc(offsetsBytes);
+    std::memcpy(p_offsetsCopy.Data(), p_rawOffsets, offsetsBytes);
+    return true;
+}
+} // namespace
 
 AnnIndex::AnnIndex(DimensionType p_dimension)
     : m_algoType(SPTAG::IndexAlgoType::BKT), m_inputValueType(SPTAG::VectorValueType::Float), m_dimension(p_dimension)
@@ -49,15 +79,46 @@ bool AnnIndex::BuildSPANNWithMetaData(ByteArray p_meta, SizeType p_num, bool p_w
     {
         m_index = SPTAG::VectorIndex::CreateInstance(m_algoType, m_inputValueType);
     }
-    if (nullptr == m_index)
+    if (nullptr == m_index || p_num <= 0)
         return false;
 
-    std::uint64_t *offsets = new std::uint64_t[p_num + 1]{0};
-    if (!SPTAG::MetadataSet::GetMetadataOffsets(p_meta.Data(), p_meta.Length(), offsets, p_num + 1, '\n'))
+    std::vector<std::uint64_t> offsets(static_cast<std::size_t>(p_num) + 1, 0);
+    if (!SPTAG::MetadataSet::GetMetadataOffsets(p_meta.Data(), p_meta.Length(), offsets.data(), offsets.size(), '\n'))
+        return false;
+
+    ByteArray metaCopy, offsetsCopy;
+    if (!ValidateAndCopyMetadata(p_meta, offsets.data(), p_num, metaCopy, offsetsCopy))
         return false;
 
     m_index->SetMetadata((new SPTAG::MemMetadataSet(
-        p_meta, ByteArray((std::uint8_t *)offsets, (p_num + 1) * sizeof(std::uint64_t), true), (SPTAG::SizeType)p_num,
+        std::move(metaCopy), std::move(offsetsCopy), (SPTAG::SizeType)p_num,
+        m_index->m_iDataBlockSize, m_index->m_iDataCapacity, m_index->m_iMetaRecordSize)));
+    if (p_withMetaIndex)
+        m_index->BuildMetaMapping(false);
+
+    return (SPTAG::ErrorCode::Success == m_index->BuildIndex(p_normalized));
+}
+
+bool AnnIndex::BuildSPANNWithMetaData(ByteArray p_meta, ByteArray p_offsets, SizeType p_num, bool p_withMetaIndex,
+                                      bool p_normalized)
+{
+    if (nullptr == m_index)
+    {
+        m_index = SPTAG::VectorIndex::CreateInstance(m_algoType, m_inputValueType);
+    }
+    if (nullptr == m_index || p_num <= 0 ||
+        p_offsets.Length() != static_cast<std::size_t>(p_num + 1) * sizeof(std::uint64_t))
+    {
+        return false;
+    }
+
+    ByteArray metaCopy, offsetsCopy;
+    const auto *rawOffsets = reinterpret_cast<const std::uint64_t *>(p_offsets.Data());
+    if (!ValidateAndCopyMetadata(p_meta, rawOffsets, p_num, metaCopy, offsetsCopy))
+        return false;
+
+    m_index->SetMetadata((new SPTAG::MemMetadataSet(
+        std::move(metaCopy), std::move(offsetsCopy), (SPTAG::SizeType)p_num,
         m_index->m_iDataBlockSize, m_index->m_iDataCapacity, m_index->m_iMetaRecordSize)));
     if (p_withMetaIndex)
         m_index->BuildMetaMapping(false);
@@ -86,7 +147,7 @@ bool AnnIndex::BuildWithMetaData(ByteArray p_data, ByteArray p_meta, SizeType p_
     {
         m_index = SPTAG::VectorIndex::CreateInstance(m_algoType, m_inputValueType);
     }
-    if (nullptr == m_index || p_num == 0 || m_dimension == 0 || p_data.Length() != p_num * m_inputVectorSize)
+    if (nullptr == m_index || p_num <= 0 || m_dimension == 0 || p_data.Length() != p_num * m_inputVectorSize)
     {
         return false;
     }
@@ -96,11 +157,45 @@ bool AnnIndex::BuildWithMetaData(ByteArray p_data, ByteArray p_meta, SizeType p_
     std::shared_ptr<SPTAG::VectorSet> vectors(new SPTAG::BasicVectorSet(
         p_data, vectorType, static_cast<SPTAG::DimensionType>(vectorSize), static_cast<SPTAG::SizeType>(p_num)));
 
-    std::uint64_t *offsets = new std::uint64_t[p_num + 1]{0};
-    if (!SPTAG::MetadataSet::GetMetadataOffsets(p_meta.Data(), p_meta.Length(), offsets, p_num + 1, '\n'))
+    std::vector<std::uint64_t> offsets(static_cast<std::size_t>(p_num) + 1, 0);
+    if (!SPTAG::MetadataSet::GetMetadataOffsets(p_meta.Data(), p_meta.Length(), offsets.data(), offsets.size(), '\n'))
         return false;
+
+    ByteArray metaCopy, offsetsCopy;
+    if (!ValidateAndCopyMetadata(p_meta, offsets.data(), p_num, metaCopy, offsetsCopy))
+        return false;
+
     std::shared_ptr<SPTAG::MetadataSet> meta(new SPTAG::MemMetadataSet(
-        p_meta, ByteArray((std::uint8_t *)offsets, (p_num + 1) * sizeof(std::uint64_t), true), (SPTAG::SizeType)p_num,
+        std::move(metaCopy), std::move(offsetsCopy), (SPTAG::SizeType)p_num,
+        m_index->m_iDataBlockSize, m_index->m_iDataCapacity, m_index->m_iMetaRecordSize));
+    return (SPTAG::ErrorCode::Success == m_index->BuildIndex(vectors, meta, p_withMetaIndex, p_normalized));
+}
+
+bool AnnIndex::BuildWithMetaData(ByteArray p_data, ByteArray p_meta, ByteArray p_offsets, SizeType p_num,
+                                 bool p_withMetaIndex, bool p_normalized)
+{
+    if (nullptr == m_index)
+    {
+        m_index = SPTAG::VectorIndex::CreateInstance(m_algoType, m_inputValueType);
+    }
+    if (nullptr == m_index || p_num <= 0 || m_dimension == 0 || p_data.Length() != p_num * m_inputVectorSize ||
+        p_offsets.Length() != static_cast<std::size_t>(p_num + 1) * sizeof(std::uint64_t))
+    {
+        return false;
+    }
+
+    auto vectorType = m_index->m_pQuantizer ? SPTAG::VectorValueType::UInt8 : m_inputValueType;
+    auto vectorSize = m_index->m_pQuantizer ? m_index->m_pQuantizer->GetNumSubvectors() : m_dimension;
+    std::shared_ptr<SPTAG::VectorSet> vectors(new SPTAG::BasicVectorSet(
+        p_data, vectorType, static_cast<SPTAG::DimensionType>(vectorSize), static_cast<SPTAG::SizeType>(p_num)));
+
+    ByteArray metaCopy, offsetsCopy;
+    const auto *rawOffsets = reinterpret_cast<const std::uint64_t *>(p_offsets.Data());
+    if (!ValidateAndCopyMetadata(p_meta, rawOffsets, p_num, metaCopy, offsetsCopy))
+        return false;
+
+    std::shared_ptr<SPTAG::MetadataSet> meta(new SPTAG::MemMetadataSet(
+        std::move(metaCopy), std::move(offsetsCopy), (SPTAG::SizeType)p_num,
         m_index->m_iDataBlockSize, m_index->m_iDataCapacity, m_index->m_iMetaRecordSize));
     return (SPTAG::ErrorCode::Success == m_index->BuildIndex(vectors, meta, p_withMetaIndex, p_normalized));
 }
@@ -126,9 +221,47 @@ void AnnIndex::SetSearchParam(const char *p_name, const char *p_value, const cha
 
 std::shared_ptr<ResultIterator> AnnIndex::GetIterator(ByteArray p_target)
 {
-    if (nullptr != m_index)
-        return m_index->GetIterator(p_target.Data());
-    return nullptr;
+    return GetIterator(p_target, nullptr, 0, 0);
+}
+
+std::shared_ptr<ResultIterator> AnnIndex::GetIterator(ByteArray p_target,
+                                                      std::function<bool(const SPTAG::ByteArray &)> p_filterFunc,
+                                                      int p_maxCheck, int p_maxPostingLimit)
+{
+    if (nullptr == m_index || p_target.Data() == nullptr || p_target.Length() != m_inputVectorSize)
+        return nullptr;
+
+    ByteArray ownedTarget = ByteArray::Alloc(p_target.Length());
+    std::memcpy(ownedTarget.Data(), p_target.Data(), p_target.Length());
+    const void *stableTarget = ownedTarget.Data();
+    auto iter = m_index->GetIterator(stableTarget, false, std::move(p_filterFunc), p_maxCheck, p_maxPostingLimit);
+    if (iter != nullptr)
+    {
+        iter->HoldTarget(std::move(ownedTarget));
+    }
+    return iter;
+}
+
+std::shared_ptr<QueryResult> AnnIndex::SearchWithFilter(ByteArray p_data, int p_resultNum, bool p_withMetaData,
+                                                        std::function<bool(const SPTAG::ByteArray &)> p_filterFunc,
+                                                        int p_maxCheck, int p_maxPostingLimit)
+{
+    if (p_resultNum <= 0 || nullptr == m_index || p_data.Data() == nullptr || p_data.Length() != m_inputVectorSize)
+    {
+        return std::make_shared<QueryResult>(nullptr, 0, p_withMetaData);
+    }
+    std::shared_ptr<QueryResult> results = std::make_shared<QueryResult>(p_data.Data(), p_resultNum, p_withMetaData);
+    m_index->SearchIndexWithFilter(*results, std::move(p_filterFunc), p_maxCheck, false, p_maxPostingLimit);
+    int validCount = 0;
+    while (validCount < results->GetResultNum())
+    {
+        const auto *item = results->GetResult(validCount);
+        if (item == nullptr || item->VID < 0)
+            break;
+        ++validCount;
+    }
+    results->SetResultNum(validCount);
+    return results;
 }
 
 bool AnnIndex::LoadQuantizer(const char *p_quantizerFile)
@@ -256,19 +389,51 @@ bool AnnIndex::AddWithMetaData(ByteArray p_data, ByteArray p_meta, SizeType p_nu
     {
         m_index = SPTAG::VectorIndex::CreateInstance(m_algoType, m_inputValueType);
     }
-    if (nullptr == m_index || p_num == 0 || m_dimension == 0 || p_data.Length() != p_num * m_inputVectorSize)
+    if (nullptr == m_index || p_num <= 0 || m_dimension == 0 || p_data.Length() != p_num * m_inputVectorSize)
     {
         return false;
     }
 
+    auto vectorType = m_index->m_pQuantizer ? SPTAG::VectorValueType::UInt8 : m_inputValueType;
+    auto vectorSize = m_index->m_pQuantizer ? m_index->m_pQuantizer->GetNumSubvectors() : m_dimension;
     std::shared_ptr<SPTAG::VectorSet> vectors(new SPTAG::BasicVectorSet(
-        p_data, m_inputValueType, static_cast<SPTAG::DimensionType>(m_dimension), static_cast<SPTAG::SizeType>(p_num)));
+        p_data, vectorType, static_cast<SPTAG::DimensionType>(vectorSize), static_cast<SPTAG::SizeType>(p_num)));
 
-    std::uint64_t *offsets = new std::uint64_t[p_num + 1]{0};
-    if (!SPTAG::MetadataSet::GetMetadataOffsets(p_meta.Data(), p_meta.Length(), offsets, p_num + 1, '\n'))
+    std::vector<std::uint64_t> offsets(static_cast<std::size_t>(p_num) + 1, 0);
+    if (!SPTAG::MetadataSet::GetMetadataOffsets(p_meta.Data(), p_meta.Length(), offsets.data(), offsets.size(), '\n'))
+        return false;
+    ByteArray metaCopy, offsetsCopy;
+    if (!ValidateAndCopyMetadata(p_meta, offsets.data(), p_num, metaCopy, offsetsCopy))
         return false;
     std::shared_ptr<SPTAG::MetadataSet> meta(new SPTAG::MemMetadataSet(
-        p_meta, ByteArray((std::uint8_t *)offsets, (p_num + 1) * sizeof(std::uint64_t), true), (SPTAG::SizeType)p_num));
+        std::move(metaCopy), std::move(offsetsCopy), (SPTAG::SizeType)p_num));
+    return (SPTAG::ErrorCode::Success == m_index->AddIndex(vectors, meta, p_withMetaIndex, p_normalized));
+}
+
+bool AnnIndex::AddWithMetaData(ByteArray p_data, ByteArray p_meta, ByteArray p_offsets, SizeType p_num,
+                               bool p_withMetaIndex, bool p_normalized)
+{
+    if (nullptr == m_index)
+    {
+        m_index = SPTAG::VectorIndex::CreateInstance(m_algoType, m_inputValueType);
+    }
+    if (nullptr == m_index || p_num <= 0 || m_dimension == 0 || p_data.Length() != p_num * m_inputVectorSize ||
+        p_offsets.Length() != static_cast<std::size_t>(p_num + 1) * sizeof(std::uint64_t))
+    {
+        return false;
+    }
+
+    auto vectorType = m_index->m_pQuantizer ? SPTAG::VectorValueType::UInt8 : m_inputValueType;
+    auto vectorSize = m_index->m_pQuantizer ? m_index->m_pQuantizer->GetNumSubvectors() : m_dimension;
+    std::shared_ptr<SPTAG::VectorSet> vectors(new SPTAG::BasicVectorSet(
+        p_data, vectorType, static_cast<SPTAG::DimensionType>(vectorSize), static_cast<SPTAG::SizeType>(p_num)));
+
+    ByteArray metaCopy, offsetsCopy;
+    const auto *rawOffsets = reinterpret_cast<const std::uint64_t *>(p_offsets.Data());
+    if (!ValidateAndCopyMetadata(p_meta, rawOffsets, p_num, metaCopy, offsetsCopy))
+        return false;
+    std::shared_ptr<SPTAG::MetadataSet> meta(new SPTAG::MemMetadataSet(
+        std::move(metaCopy), std::move(offsetsCopy), (SPTAG::SizeType)p_num));
     return (SPTAG::ErrorCode::Success == m_index->AddIndex(vectors, meta, p_withMetaIndex, p_normalized));
 }
 

@@ -1,0 +1,21 @@
+{
+  "description": "Legacy non-unit, benchmark, optional-backend, or known-diagnostic Boost.Test entries excluded from automatic unit-test discovery. Any newly added C++ test suite or enabled test case in Test/src/*.cpp is automatically discovered and executed unless explicitly listed here.",
+  "excluded_suites": {
+    "DedupCandidateTest": "Known visibility regression diagnostic; executed separately as a non-blocking artifact step in ci.yml.",
+    "PerfTest": "Long-running throughput benchmark suite, not a unit test.",
+    "SPFreshTest": "Interactive/config-driven SPFresh benchmark harness (executed by pr-ab-perf-gate and sift-benchmark.yml).",
+    "SSDServingTest": "Large matrix of full SSD index generation/build/search integration jobs.",
+    "MultiIndexExperiment": "Experimental multi-index benchmark driver.",
+    "ReconstructIndexSimilarityTest": "Long-running index reconstruction benchmark suite.",
+    "IterativeScanTest": "Randomized long-running scan stress benchmark.",
+    "ConcurrentTest": "Legacy long-running concurrent stress harness."
+  },
+  "excluded_cases": {
+    "AlgoTest/BKTParallelBuildTest": "Heavy multi-threaded build stress test excluded on 2-vCPU CI runners.",
+    "AlgoTest/SPANNTest": "Legacy hardcoded-config SPANN integration harness (covered by FileIOLayerTest and quickstart).",
+    "AlgoTest/SPANNParallelBuildTest": "Heavy multi-threaded SPANN build stress test.",
+    "DistanceTest/TestDistanceComputationPerformance": "Microbenchmark timing loop (correctness is covered by DistanceTest/TestDistanceComputation).",
+    "KVTest/RocksDBTest": "Requires optional -DROCKSDB=ON backend.",
+    "KVTest/SPDKTest": "Requires optional -DSPDK=ON hardware/hugepages backend."
+  }
+}

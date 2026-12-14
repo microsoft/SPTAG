@@ -44,7 +44,7 @@ public:
 
     virtual ErrorCode SearchIndex(QueryResult& p_results, bool p_searchDeleted = false) const = 0;
     
-    virtual std::shared_ptr<ResultIterator> GetIterator(const void* p_target, bool p_searchDeleted = false, std::function<bool(const ByteArray&)> p_filterFunc = nullptr, int p_maxCheck = 0) const = 0;
+    virtual std::shared_ptr<ResultIterator> GetIterator(const void* p_target, bool p_searchDeleted = false, std::function<bool(const ByteArray&)> p_filterFunc = nullptr, int p_maxCheck = 0, int p_maxPostingLimit = 0) const = 0;
 
     virtual ErrorCode SearchIndexIterativeNext(QueryResult& p_query, COMMON::WorkSpace* workSpace, int p_batch, int& resultCount, bool p_isFirst, bool p_searchDeleted) const = 0;
 
@@ -56,7 +56,7 @@ public:
 
     virtual ErrorCode RefineSearchIndex(QueryResult &p_query, bool p_searchDeleted = false) const = 0;
 
-    virtual ErrorCode SearchIndexWithFilter(QueryResult& p_query, std::function<bool(const ByteArray&)> filterFunc, int maxCheck = 0, bool p_searchDeleted = false) const = 0;
+    virtual ErrorCode SearchIndexWithFilter(QueryResult& p_query, std::function<bool(const ByteArray&)> filterFunc, int maxCheck = 0, bool p_searchDeleted = false, int maxPostingLimit = 0) const = 0;
 
     virtual ErrorCode SearchTree(QueryResult &p_query) const = 0;
 
@@ -112,6 +112,8 @@ public:
     virtual const void* GetSample(ByteArray p_meta, bool& deleteFlag);
 
     virtual ErrorCode SearchIndex(const void* p_vector, int p_vectorCount, int p_neighborCount, bool p_withMeta, BasicResult* p_results) const;
+
+    virtual ErrorCode SearchIndexWithFilter(const void* p_vector, int p_vectorCount, int p_neighborCount, bool p_withMeta, BasicResult* p_results, std::function<bool(const ByteArray&)> p_filterFunc, int p_maxCheck = 0, int p_maxPostingLimit = 0) const;
 
     virtual void ApproximateRNG(std::shared_ptr<VectorSet>& fullVectors, std::unordered_set<SizeType>& exceptIDS, int candidateNum, Edge* selections, int replicaCount, int numThreads, int numTrees, int leafSize, float RNGFactor, int numGPUs);
 
@@ -214,9 +216,17 @@ public:
 
     virtual std::string GetPriorityID(int queryID) const { return ""; }
     
+protected:
+    struct SaveOperationGuard
+    {
+        virtual ~SaveOperationGuard() = default;
+    };
+    virtual ErrorCode AcquireSaveGuard(std::unique_ptr<SaveOperationGuard>& guard) { return ErrorCode::Success; }
+
   private:
     ErrorCode LoadIndexConfig(Helper::IniReader& p_reader);
 
+protected:
     ErrorCode SaveIndexConfig(std::shared_ptr<Helper::DiskIO> p_configOut);
 
 protected:

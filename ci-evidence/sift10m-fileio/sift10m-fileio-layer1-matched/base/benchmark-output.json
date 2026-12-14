@@ -1,0 +1,875 @@
+{
+  "timestamp": "2026-12-13T22:33:52",
+  "config": {
+    "vectorPath": "/raid/qiazh/sift10m-ci/sift10m-runs/sift-cache/sift-first-10000000.u8bin",
+    "queryPath": "/home/qiazh/SPTAG/benchmark-output/sift11m-auto-lifecycle/input/query.10k.u8bin",
+    "truthPath": "/raid/qiazh/sift10m-ci/sift10m-runs/sift-cache/perftest_batchtruth.L2.UInt8_9900000_128_10000_5_10000_0_10",
+    "indexPath": "/raid/qiazh/sift10m-ci/sift10m-runs/sift10m-fileio-layer1-matched-base/index",
+    "quantizerPath": "",
+    "ValueType": "UInt8",
+    "dimension": 128,
+    "baseVectorCount": 9900000,
+    "insertVectorCount": 100000,
+    "DeleteVectorCount": 0,
+    "BatchNum": 10,
+    "topK": 5,
+    "numQueries": 10000,
+    "numSearchThreads": 32,
+    "numInsertThreads": 16,
+    "layers": 1,
+    "DistMethod": "L2"
+  },
+  "results": {
+    "build timeSeconds": 1051.8969,
+    "benchmark0_query_before_insert": {
+      "numQueries": 10000,
+      "meanLatency": 34.4952,
+      "p50": 31.4930,
+      "p90": 53.8740,
+      "p95": 62.1280,
+      "p99": 72.7150,
+      "minLatency": 4.5080,
+      "maxLatency": 88.3050,
+      "qps": 926.8923,
+      "latencyBreakdown": {
+          "postingReadMs": {"mean": 1.4972, "p50": 1.3730, "p90": 2.0510, "p95": 2.6270, "p99": 3.4980},
+          "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+          "compMs": {"mean": 30.3508, "p50": 27.3190, "p90": 49.1050, "p95": 56.4170, "p99": 67.2510},
+          "setupMs": {"mean": 0.2041, "p50": 0.1630, "p90": 0.2870, "p95": 0.3020, "p99": 0.4850},
+        "layers": {
+          "0": {
+                  "postingReadMs": {"mean": 1.4972, "p50": 1.3730, "p90": 2.0510, "p95": 2.6270, "p99": 3.4980},
+                  "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+                  "compMs": {"mean": 30.3508, "p50": 27.3190, "p90": 49.1050, "p95": 56.4170, "p99": 67.2510},
+                  "setupMs": {"mean": 0.2041, "p50": 0.1630, "p90": 0.2870, "p95": 0.3020, "p99": 0.4850},
+                  "totalMs": {"mean": 31.8863, "p50": 28.8620, "p90": 50.8200, "p95": 58.5780, "p99": 69.4930},
+            "postingCountMean": 64.0000,
+            "versionCheckCountMean": 0.0000,
+            "listElementsMean": 2463.5803
+          }
+        }
+      },
+      "recall": {
+        "recallAtK": 0.9586,
+        "k": 5,
+        "numQueries": 10000
+      }
+    },
+    "benchmark0b_query_before_insert_round2": {
+      "numQueries": 10000,
+      "meanLatency": 34.1408,
+      "p50": 32.8770,
+      "p90": 55.5750,
+      "p95": 62.4610,
+      "p99": 78.2150,
+      "minLatency": 4.4840,
+      "maxLatency": 100.7800,
+      "qps": 936.4990,
+      "latencyBreakdown": {
+          "postingReadMs": {"mean": 1.5706, "p50": 1.4220, "p90": 2.2530, "p95": 2.8190, "p99": 3.7010},
+          "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+          "compMs": {"mean": 29.0438, "p50": 27.8520, "p90": 48.9110, "p95": 54.8340, "p99": 68.6840},
+          "setupMs": {"mean": 0.3592, "p50": 0.2720, "p90": 0.7290, "p95": 0.9760, "p99": 1.4660},
+        "layers": {
+          "0": {
+                  "postingReadMs": {"mean": 1.5706, "p50": 1.4220, "p90": 2.2530, "p95": 2.8190, "p99": 3.7010},
+                  "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+                  "compMs": {"mean": 29.0438, "p50": 27.8520, "p90": 48.9110, "p95": 54.8340, "p99": 68.6840},
+                  "setupMs": {"mean": 0.3592, "p50": 0.2720, "p90": 0.7290, "p95": 0.9760, "p99": 1.4660},
+                  "totalMs": {"mean": 30.6522, "p50": 29.4700, "p90": 50.8500, "p95": 57.2190, "p99": 71.7720},
+            "postingCountMean": 64.0000,
+            "versionCheckCountMean": 0.0000,
+            "listElementsMean": 2463.5803
+          }
+        }
+      },
+      "recall": {
+        "recallAtK": 0.9586,
+        "k": 5,
+        "numQueries": 10000
+      }
+    },
+    "benchmark1_insert": {
+      "batch_1": {
+        "Load timeSeconds": 5.3141,
+        "Load vectorCount": 9900000,
+        "Clone timeSeconds": 44.1003,
+        "batch barrier waitSeconds": 5.2419,
+        "inserted": 10000,
+        "insert timeSeconds": 8.4084,
+        "insert throughput": 1189.2837,
+        "search":    {
+          "numQueries": 10000,
+          "meanLatency": 32.4298,
+          "p50": 31.6730,
+          "p90": 47.8690,
+          "p95": 53.9480,
+          "p99": 66.4880,
+          "minLatency": 5.4440,
+          "maxLatency": 86.1040,
+          "qps": 985.8651,
+          "latencyBreakdown": {
+              "postingReadMs": {"mean": 1.6489, "p50": 1.5100, "p90": 2.3750, "p95": 2.7790, "p99": 3.5440},
+              "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+              "compMs": {"mean": 28.4306, "p50": 27.7870, "p90": 43.3730, "p95": 48.8360, "p99": 59.7900},
+              "setupMs": {"mean": 0.2285, "p50": 0.1740, "p90": 0.3160, "p95": 0.4600, "p99": 0.8730},
+            "layers": {
+              "0": {
+                      "postingReadMs": {"mean": 1.6489, "p50": 1.5100, "p90": 2.3750, "p95": 2.7790, "p99": 3.5440},
+                      "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+                      "compMs": {"mean": 28.4306, "p50": 27.7870, "p90": 43.3730, "p95": 48.8360, "p99": 59.7900},
+                      "setupMs": {"mean": 0.2285, "p50": 0.1740, "p90": 0.3160, "p95": 0.4600, "p99": 0.8730},
+                      "totalMs": {"mean": 30.1179, "p50": 29.3960, "p90": 45.2670, "p95": 51.1230, "p99": 62.8410},
+                "postingCountMean": 64.0000,
+                "versionCheckCountMean": 0.0000,
+                "listElementsMean": 2461.7038
+              }
+            }
+          },
+          "recall": {
+            "recallAtK": 0.9586,
+            "k": 5,
+            "numQueries": 10000
+          }
+        },
+        "search_round2":    {
+          "numQueries": 10000,
+          "meanLatency": 33.4392,
+          "p50": 34.0980,
+          "p90": 46.6820,
+          "p95": 51.9820,
+          "p99": 61.2550,
+          "minLatency": 4.5650,
+          "maxLatency": 81.7890,
+          "qps": 956.0488,
+          "latencyBreakdown": {
+              "postingReadMs": {"mean": 1.5755, "p50": 1.4540, "p90": 2.2400, "p95": 2.6860, "p99": 3.4190},
+              "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+              "compMs": {"mean": 29.7000, "p50": 30.4600, "p90": 42.5950, "p95": 46.8090, "p99": 55.0520},
+              "setupMs": {"mean": 0.2240, "p50": 0.1550, "p90": 0.3180, "p95": 0.4740, "p99": 0.8830},
+            "layers": {
+              "0": {
+                      "postingReadMs": {"mean": 1.5755, "p50": 1.4540, "p90": 2.2400, "p95": 2.6860, "p99": 3.4190},
+                      "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+                      "compMs": {"mean": 29.7000, "p50": 30.4600, "p90": 42.5950, "p95": 46.8090, "p99": 55.0520},
+                      "setupMs": {"mean": 0.2240, "p50": 0.1550, "p90": 0.3180, "p95": 0.4740, "p99": 0.8830},
+                      "totalMs": {"mean": 31.3133, "p50": 31.9980, "p90": 44.4270, "p95": 49.1420, "p99": 57.6880},
+                "postingCountMean": 64.0000,
+                "versionCheckCountMean": 0.0000,
+                "listElementsMean": 2461.7038
+              }
+            }
+          },
+          "recall": {
+            "recallAtK": 0.9586,
+            "k": 5,
+            "numQueries": 10000
+          }
+        },
+        "save timeSeconds": 2.7203
+      },
+      "batch_2": {
+        "Load timeSeconds": 5.2348,
+        "Load vectorCount": 9910000,
+        "Clone timeSeconds": 34.2586,
+        "batch barrier waitSeconds": 0.0203,
+        "inserted": 10000,
+        "insert timeSeconds": 2.5581,
+        "insert throughput": 3909.0978,
+        "search":    {
+          "numQueries": 10000,
+          "meanLatency": 31.0189,
+          "p50": 26.7450,
+          "p90": 51.6430,
+          "p95": 56.4560,
+          "p99": 67.7470,
+          "minLatency": 4.5690,
+          "maxLatency": 98.6030,
+          "qps": 1030.7091,
+          "latencyBreakdown": {
+              "postingReadMs": {"mean": 1.5233, "p50": 1.4190, "p90": 2.0940, "p95": 2.4900, "p99": 3.2490},
+              "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+              "compMs": {"mean": 26.9831, "p50": 22.8000, "p90": 46.8620, "p95": 51.4440, "p99": 60.9310},
+              "setupMs": {"mean": 0.3026, "p50": 0.2520, "p90": 0.5570, "p95": 0.8300, "p99": 1.4140},
+            "layers": {
+              "0": {
+                      "postingReadMs": {"mean": 1.5233, "p50": 1.4190, "p90": 2.0940, "p95": 2.4900, "p99": 3.2490},
+                      "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+                      "compMs": {"mean": 26.9831, "p50": 22.8000, "p90": 46.8620, "p95": 51.4440, "p99": 60.9310},
+                      "setupMs": {"mean": 0.3026, "p50": 0.2520, "p90": 0.5570, "p95": 0.8300, "p99": 1.4140},
+                      "totalMs": {"mean": 28.5440, "p50": 24.3960, "p90": 48.6040, "p95": 53.3870, "p99": 63.7690},
+                "postingCountMean": 64.0000,
+                "versionCheckCountMean": 0.0000,
+                "listElementsMean": 2463.5880
+              }
+            }
+          },
+          "recall": {
+            "recallAtK": 0.9586,
+            "k": 5,
+            "numQueries": 10000
+          }
+        },
+        "search_round2":    {
+          "numQueries": 10000,
+          "meanLatency": 30.1404,
+          "p50": 26.3330,
+          "p90": 51.8710,
+          "p95": 57.7340,
+          "p99": 72.7690,
+          "minLatency": 3.8900,
+          "maxLatency": 103.5480,
+          "qps": 1060.6205,
+          "latencyBreakdown": {
+              "postingReadMs": {"mean": 1.7321, "p50": 1.5140, "p90": 2.5560, "p95": 3.2410, "p99": 4.8190},
+              "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+              "compMs": {"mean": 25.4759, "p50": 21.6690, "p90": 45.8890, "p95": 50.6710, "p99": 64.1680},
+              "setupMs": {"mean": 0.4041, "p50": 0.2720, "p90": 0.8770, "p95": 1.1920, "p99": 1.8710},
+            "layers": {
+              "0": {
+                      "postingReadMs": {"mean": 1.7321, "p50": 1.5140, "p90": 2.5560, "p95": 3.2410, "p99": 4.8190},
+                      "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+                      "compMs": {"mean": 25.4759, "p50": 21.6690, "p90": 45.8890, "p95": 50.6710, "p99": 64.1680},
+                      "setupMs": {"mean": 0.4041, "p50": 0.2720, "p90": 0.8770, "p95": 1.1920, "p99": 1.8710},
+                      "totalMs": {"mean": 27.2461, "p50": 23.4740, "p90": 47.8870, "p95": 53.0780, "p99": 67.1650},
+                "postingCountMean": 64.0000,
+                "versionCheckCountMean": 0.0000,
+                "listElementsMean": 2463.5880
+              }
+            }
+          },
+          "recall": {
+            "recallAtK": 0.9586,
+            "k": 5,
+            "numQueries": 10000
+          }
+        },
+        "save timeSeconds": 2.3136
+      },
+      "batch_3": {
+        "Load timeSeconds": 4.7029,
+        "Load vectorCount": 9920000,
+        "Clone timeSeconds": 35.2632,
+        "batch barrier waitSeconds": 0.0605,
+        "inserted": 10000,
+        "insert timeSeconds": 2.4800,
+        "insert throughput": 4032.1929,
+        "search":    {
+          "numQueries": 10000,
+          "meanLatency": 28.2612,
+          "p50": 25.4240,
+          "p90": 47.5370,
+          "p95": 53.3700,
+          "p99": 69.7650,
+          "minLatency": 4.2890,
+          "maxLatency": 92.3960,
+          "qps": 1131.1573,
+          "latencyBreakdown": {
+              "postingReadMs": {"mean": 1.6907, "p50": 1.4850, "p90": 2.5140, "p95": 2.9650, "p99": 4.1520},
+              "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+              "compMs": {"mean": 23.4716, "p50": 20.8840, "p90": 41.0810, "p95": 46.1060, "p99": 59.2780},
+              "setupMs": {"mean": 0.4205, "p50": 0.2620, "p90": 0.8990, "p95": 1.2750, "p99": 2.2510},
+            "layers": {
+              "0": {
+                      "postingReadMs": {"mean": 1.6907, "p50": 1.4850, "p90": 2.5140, "p95": 2.9650, "p99": 4.1520},
+                      "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+                      "compMs": {"mean": 23.4716, "p50": 20.8840, "p90": 41.0810, "p95": 46.1060, "p99": 59.2780},
+                      "setupMs": {"mean": 0.4205, "p50": 0.2620, "p90": 0.8990, "p95": 1.2750, "p99": 2.2510},
+                      "totalMs": {"mean": 25.2004, "p50": 22.5800, "p90": 42.9500, "p95": 48.1360, "p99": 63.1080},
+                "postingCountMean": 64.0000,
+                "versionCheckCountMean": 0.0000,
+                "listElementsMean": 2465.5443
+              }
+            }
+          },
+          "recall": {
+            "recallAtK": 0.9586,
+            "k": 5,
+            "numQueries": 10000
+          }
+        },
+        "search_round2":    {
+          "numQueries": 10000,
+          "meanLatency": 32.1474,
+          "p50": 32.0880,
+          "p90": 52.8440,
+          "p95": 60.9500,
+          "p99": 70.8800,
+          "minLatency": 3.7580,
+          "maxLatency": 92.9320,
+          "qps": 994.5861,
+          "latencyBreakdown": {
+              "postingReadMs": {"mean": 1.9314, "p50": 1.5410, "p90": 3.3490, "p95": 3.9680, "p99": 5.5460},
+              "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+              "compMs": {"mean": 26.7629, "p50": 26.6250, "p90": 45.2910, "p95": 51.9700, "p99": 61.5020},
+              "setupMs": {"mean": 0.4852, "p50": 0.2690, "p90": 1.1270, "p95": 1.4900, "p99": 2.3080},
+            "layers": {
+              "0": {
+                      "postingReadMs": {"mean": 1.9314, "p50": 1.5410, "p90": 3.3490, "p95": 3.9680, "p99": 5.5460},
+                      "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+                      "compMs": {"mean": 26.7629, "p50": 26.6250, "p90": 45.2910, "p95": 51.9700, "p99": 61.5020},
+                      "setupMs": {"mean": 0.4852, "p50": 0.2690, "p90": 1.1270, "p95": 1.4900, "p99": 2.3080},
+                      "totalMs": {"mean": 28.7331, "p50": 28.6160, "p90": 47.9040, "p95": 55.2820, "p99": 65.1460},
+                "postingCountMean": 64.0000,
+                "versionCheckCountMean": 0.0000,
+                "listElementsMean": 2465.5443
+              }
+            }
+          },
+          "recall": {
+            "recallAtK": 0.9586,
+            "k": 5,
+            "numQueries": 10000
+          }
+        },
+        "save timeSeconds": 2.3587
+      },
+      "batch_4": {
+        "Load timeSeconds": 4.7813,
+        "Load vectorCount": 9930000,
+        "Clone timeSeconds": 33.6928,
+        "batch barrier waitSeconds": 0.0203,
+        "inserted": 10000,
+        "insert timeSeconds": 2.6449,
+        "insert throughput": 3780.8526,
+        "search":    {
+          "numQueries": 10000,
+          "meanLatency": 31.6981,
+          "p50": 30.0420,
+          "p90": 52.7160,
+          "p95": 59.7570,
+          "p99": 69.6800,
+          "minLatency": 4.3520,
+          "maxLatency": 83.0580,
+          "qps": 1008.6101,
+          "latencyBreakdown": {
+              "postingReadMs": {"mean": 1.6428, "p50": 1.4570, "p90": 2.5260, "p95": 2.9360, "p99": 4.0340},
+              "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+              "compMs": {"mean": 27.9597, "p50": 26.4200, "p90": 47.7440, "p95": 54.4830, "p99": 63.8580},
+              "setupMs": {"mean": 0.1861, "p50": 0.1440, "p90": 0.2990, "p95": 0.3530, "p99": 0.5580},
+            "layers": {
+              "0": {
+                      "postingReadMs": {"mean": 1.6428, "p50": 1.4570, "p90": 2.5260, "p95": 2.9360, "p99": 4.0340},
+                      "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+                      "compMs": {"mean": 27.9597, "p50": 26.4200, "p90": 47.7440, "p95": 54.4830, "p99": 63.8580},
+                      "setupMs": {"mean": 0.1861, "p50": 0.1440, "p90": 0.2990, "p95": 0.3530, "p99": 0.5580},
+                      "totalMs": {"mean": 29.6401, "p50": 28.0100, "p90": 50.1230, "p95": 56.8160, "p99": 66.4570},
+                "postingCountMean": 64.0000,
+                "versionCheckCountMean": 0.0000,
+                "listElementsMean": 2467.1954
+              }
+            }
+          },
+          "recall": {
+            "recallAtK": 0.9586,
+            "k": 5,
+            "numQueries": 10000
+          }
+        },
+        "search_round2":    {
+          "numQueries": 10000,
+          "meanLatency": 31.7529,
+          "p50": 29.6660,
+          "p90": 51.9020,
+          "p95": 59.6370,
+          "p99": 72.3480,
+          "minLatency": 3.1540,
+          "maxLatency": 102.7670,
+          "qps": 1006.7436,
+          "latencyBreakdown": {
+              "postingReadMs": {"mean": 1.6358, "p50": 1.4540, "p90": 2.5170, "p95": 2.8440, "p99": 3.7030},
+              "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+              "compMs": {"mean": 28.0384, "p50": 26.0220, "p90": 47.3030, "p95": 54.5340, "p99": 67.1720},
+              "setupMs": {"mean": 0.1687, "p50": 0.1410, "p90": 0.2800, "p95": 0.3170, "p99": 0.4500},
+            "layers": {
+              "0": {
+                      "postingReadMs": {"mean": 1.6358, "p50": 1.4540, "p90": 2.5170, "p95": 2.8440, "p99": 3.7030},
+                      "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+                      "compMs": {"mean": 28.0384, "p50": 26.0220, "p90": 47.3030, "p95": 54.5340, "p99": 67.1720},
+                      "setupMs": {"mean": 0.1687, "p50": 0.1410, "p90": 0.2800, "p95": 0.3170, "p99": 0.4500},
+                      "totalMs": {"mean": 29.7117, "p50": 27.6970, "p90": 49.5330, "p95": 56.8870, "p99": 69.3350},
+                "postingCountMean": 64.0000,
+                "versionCheckCountMean": 0.0000,
+                "listElementsMean": 2467.1954
+              }
+            }
+          },
+          "recall": {
+            "recallAtK": 0.9586,
+            "k": 5,
+            "numQueries": 10000
+          }
+        },
+        "save timeSeconds": 2.5819
+      },
+      "batch_5": {
+        "Load timeSeconds": 4.8635,
+        "Load vectorCount": 9940000,
+        "Clone timeSeconds": 37.4380,
+        "batch barrier waitSeconds": 0.0000,
+        "inserted": 10000,
+        "insert timeSeconds": 2.5545,
+        "insert throughput": 3914.6602,
+        "search":    {
+          "numQueries": 10000,
+          "meanLatency": 33.8463,
+          "p50": 34.4320,
+          "p90": 44.1590,
+          "p95": 47.4530,
+          "p99": 56.1550,
+          "minLatency": 4.0570,
+          "maxLatency": 72.2860,
+          "qps": 944.6198,
+          "latencyBreakdown": {
+              "postingReadMs": {"mean": 1.4912, "p50": 1.4150, "p90": 1.8680, "p95": 2.2910, "p99": 3.3190},
+              "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+              "compMs": {"mean": 30.2550, "p50": 30.9450, "p90": 40.2860, "p95": 43.2710, "p99": 51.2500},
+              "setupMs": {"mean": 0.1775, "p50": 0.1410, "p90": 0.2810, "p95": 0.3010, "p99": 0.3700},
+            "layers": {
+              "0": {
+                      "postingReadMs": {"mean": 1.4912, "p50": 1.4150, "p90": 1.8680, "p95": 2.2910, "p99": 3.3190},
+                      "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+                      "compMs": {"mean": 30.2550, "p50": 30.9450, "p90": 40.2860, "p95": 43.2710, "p99": 51.2500},
+                      "setupMs": {"mean": 0.1775, "p50": 0.1410, "p90": 0.2810, "p95": 0.3010, "p99": 0.3700},
+                      "totalMs": {"mean": 31.7839, "p50": 32.3750, "p90": 42.0320, "p95": 45.1050, "p99": 53.3890},
+                "postingCountMean": 64.0000,
+                "versionCheckCountMean": 0.0000,
+                "listElementsMean": 2469.2498
+              }
+            }
+          },
+          "recall": {
+            "recallAtK": 0.9585,
+            "k": 5,
+            "numQueries": 10000
+          }
+        },
+        "search_round2":    {
+          "numQueries": 10000,
+          "meanLatency": 33.1657,
+          "p50": 33.2260,
+          "p90": 48.0490,
+          "p95": 54.0660,
+          "p99": 66.2070,
+          "minLatency": 3.9460,
+          "maxLatency": 87.0650,
+          "qps": 963.9827,
+          "latencyBreakdown": {
+              "postingReadMs": {"mean": 1.5678, "p50": 1.4260, "p90": 2.3340, "p95": 2.7150, "p99": 3.3990},
+              "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+              "compMs": {"mean": 29.4101, "p50": 29.6910, "p90": 43.7040, "p95": 49.3230, "p99": 60.3430},
+              "setupMs": {"mean": 0.2208, "p50": 0.1570, "p90": 0.3170, "p95": 0.3750, "p99": 0.7090},
+            "layers": {
+              "0": {
+                      "postingReadMs": {"mean": 1.5678, "p50": 1.4260, "p90": 2.3340, "p95": 2.7150, "p99": 3.3990},
+                      "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+                      "compMs": {"mean": 29.4101, "p50": 29.6910, "p90": 43.7040, "p95": 49.3230, "p99": 60.3430},
+                      "setupMs": {"mean": 0.2208, "p50": 0.1570, "p90": 0.3170, "p95": 0.3750, "p99": 0.7090},
+                      "totalMs": {"mean": 31.0158, "p50": 31.1020, "p90": 45.5540, "p95": 51.3540, "p99": 63.0960},
+                "postingCountMean": 64.0000,
+                "versionCheckCountMean": 0.0000,
+                "listElementsMean": 2469.2498
+              }
+            }
+          },
+          "recall": {
+            "recallAtK": 0.9585,
+            "k": 5,
+            "numQueries": 10000
+          }
+        },
+        "save timeSeconds": 2.9380
+      },
+      "batch_6": {
+        "Load timeSeconds": 4.9491,
+        "Load vectorCount": 9950000,
+        "Clone timeSeconds": 37.0501,
+        "batch barrier waitSeconds": 0.0000,
+        "inserted": 10000,
+        "insert timeSeconds": 2.4212,
+        "insert throughput": 4130.2004,
+        "search":    {
+          "numQueries": 10000,
+          "meanLatency": 33.1866,
+          "p50": 30.2700,
+          "p90": 56.8860,
+          "p95": 65.8050,
+          "p99": 78.1860,
+          "minLatency": 3.5200,
+          "maxLatency": 107.4290,
+          "qps": 963.1538,
+          "latencyBreakdown": {
+              "postingReadMs": {"mean": 1.5413, "p50": 1.3720, "p90": 2.4420, "p95": 2.8170, "p99": 3.4620},
+              "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+              "compMs": {"mean": 29.3622, "p50": 26.5080, "p90": 51.9380, "p95": 59.8480, "p99": 72.4940},
+              "setupMs": {"mean": 0.2284, "p50": 0.1750, "p90": 0.3690, "p95": 0.5090, "p99": 0.7280},
+            "layers": {
+              "0": {
+                      "postingReadMs": {"mean": 1.5413, "p50": 1.3720, "p90": 2.4420, "p95": 2.8170, "p99": 3.4620},
+                      "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+                      "compMs": {"mean": 29.3622, "p50": 26.5080, "p90": 51.9380, "p95": 59.8480, "p99": 72.4940},
+                      "setupMs": {"mean": 0.2284, "p50": 0.1750, "p90": 0.3690, "p95": 0.5090, "p99": 0.7280},
+                      "totalMs": {"mean": 30.9414, "p50": 28.0250, "p90": 53.9740, "p95": 62.4340, "p99": 75.0290},
+                "postingCountMean": 64.0000,
+                "versionCheckCountMean": 0.0000,
+                "listElementsMean": 2471.4412
+              }
+            }
+          },
+          "recall": {
+            "recallAtK": 0.9586,
+            "k": 5,
+            "numQueries": 10000
+          }
+        },
+        "search_round2":    {
+          "numQueries": 10000,
+          "meanLatency": 32.1448,
+          "p50": 31.2320,
+          "p90": 47.9750,
+          "p95": 54.8650,
+          "p99": 70.7890,
+          "minLatency": 4.8490,
+          "maxLatency": 94.3940,
+          "qps": 994.6728,
+          "latencyBreakdown": {
+              "postingReadMs": {"mean": 1.4169, "p50": 1.3170, "p90": 1.9930, "p95": 2.3560, "p99": 3.1100},
+              "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+              "compMs": {"mean": 28.6302, "p50": 27.8450, "p90": 43.9860, "p95": 50.3170, "p99": 65.6560},
+              "setupMs": {"mean": 0.2003, "p50": 0.1540, "p90": 0.2850, "p95": 0.3130, "p99": 0.5180},
+            "layers": {
+              "0": {
+                      "postingReadMs": {"mean": 1.4169, "p50": 1.3170, "p90": 1.9930, "p95": 2.3560, "p99": 3.1100},
+                      "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+                      "compMs": {"mean": 28.6302, "p50": 27.8450, "p90": 43.9860, "p95": 50.3170, "p99": 65.6560},
+                      "setupMs": {"mean": 0.2003, "p50": 0.1540, "p90": 0.2850, "p95": 0.3130, "p99": 0.5180},
+                      "totalMs": {"mean": 30.0846, "p50": 29.2220, "p90": 45.7040, "p95": 52.1570, "p99": 68.0430},
+                "postingCountMean": 64.0000,
+                "versionCheckCountMean": 0.0000,
+                "listElementsMean": 2471.4412
+              }
+            }
+          },
+          "recall": {
+            "recallAtK": 0.9586,
+            "k": 5,
+            "numQueries": 10000
+          }
+        },
+        "save timeSeconds": 2.5967
+      },
+      "batch_7": {
+        "Load timeSeconds": 4.9415,
+        "Load vectorCount": 9960000,
+        "Clone timeSeconds": 37.0542,
+        "batch barrier waitSeconds": 0.0203,
+        "inserted": 10000,
+        "insert timeSeconds": 2.2743,
+        "insert throughput": 4396.8838,
+        "search":    {
+          "numQueries": 10000,
+          "meanLatency": 33.2906,
+          "p50": 33.3050,
+          "p90": 58.7610,
+          "p95": 67.1300,
+          "p99": 77.2090,
+          "minLatency": 3.6240,
+          "maxLatency": 95.1300,
+          "qps": 960.3400,
+          "latencyBreakdown": {
+              "postingReadMs": {"mean": 1.7371, "p50": 1.4340, "p90": 3.1220, "p95": 3.6330, "p99": 4.4720},
+              "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+              "compMs": {"mean": 28.3893, "p50": 28.2800, "p90": 51.2880, "p95": 58.9600, "p99": 68.2330},
+              "setupMs": {"mean": 0.3888, "p50": 0.2450, "p90": 0.8900, "p95": 1.2240, "p99": 1.9160},
+            "layers": {
+              "0": {
+                      "postingReadMs": {"mean": 1.7371, "p50": 1.4340, "p90": 3.1220, "p95": 3.6330, "p99": 4.4720},
+                      "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+                      "compMs": {"mean": 28.3893, "p50": 28.2800, "p90": 51.2880, "p95": 58.9600, "p99": 68.2330},
+                      "setupMs": {"mean": 0.3888, "p50": 0.2450, "p90": 0.8900, "p95": 1.2240, "p99": 1.9160},
+                      "totalMs": {"mean": 30.1644, "p50": 30.0420, "p90": 53.9890, "p95": 62.0360, "p99": 71.6360},
+                "postingCountMean": 64.0000,
+                "versionCheckCountMean": 0.0000,
+                "listElementsMean": 2473.4649
+              }
+            }
+          },
+          "recall": {
+            "recallAtK": 0.9586,
+            "k": 5,
+            "numQueries": 10000
+          }
+        },
+        "search_round2":    {
+          "numQueries": 10000,
+          "meanLatency": 31.0875,
+          "p50": 29.5620,
+          "p90": 52.7950,
+          "p95": 59.4840,
+          "p99": 74.2750,
+          "minLatency": 3.2960,
+          "maxLatency": 100.5200,
+          "qps": 1028.3684,
+          "latencyBreakdown": {
+              "postingReadMs": {"mean": 1.8205, "p50": 1.5070, "p90": 2.9470, "p95": 3.6320, "p99": 5.0520},
+              "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+              "compMs": {"mean": 26.2865, "p50": 24.9080, "p90": 46.0060, "p95": 51.9760, "p99": 64.5710},
+              "setupMs": {"mean": 0.3874, "p50": 0.2450, "p90": 0.8570, "p95": 1.1710, "p99": 1.9930},
+            "layers": {
+              "0": {
+                      "postingReadMs": {"mean": 1.8205, "p50": 1.5070, "p90": 2.9470, "p95": 3.6320, "p99": 5.0520},
+                      "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+                      "compMs": {"mean": 26.2865, "p50": 24.9080, "p90": 46.0060, "p95": 51.9760, "p99": 64.5710},
+                      "setupMs": {"mean": 0.3874, "p50": 0.2450, "p90": 0.8570, "p95": 1.1710, "p99": 1.9930},
+                      "totalMs": {"mean": 28.1452, "p50": 26.8030, "p90": 48.1990, "p95": 54.6000, "p99": 68.6260},
+                "postingCountMean": 64.0000,
+                "versionCheckCountMean": 0.0000,
+                "listElementsMean": 2473.4649
+              }
+            }
+          },
+          "recall": {
+            "recallAtK": 0.9586,
+            "k": 5,
+            "numQueries": 10000
+          }
+        },
+        "save timeSeconds": 2.4331
+      },
+      "batch_8": {
+        "Load timeSeconds": 4.6078,
+        "Load vectorCount": 9970000,
+        "Clone timeSeconds": 36.3020,
+        "batch barrier waitSeconds": 0.0202,
+        "inserted": 10000,
+        "insert timeSeconds": 2.2996,
+        "insert throughput": 4348.6371,
+        "search":    {
+          "numQueries": 10000,
+          "meanLatency": 34.5274,
+          "p50": 35.3280,
+          "p90": 61.4530,
+          "p95": 67.6600,
+          "p99": 77.7960,
+          "minLatency": 2.8420,
+          "maxLatency": 98.0580,
+          "qps": 926.0450,
+          "latencyBreakdown": {
+              "postingReadMs": {"mean": 1.7048, "p50": 1.4430, "p90": 2.7920, "p95": 3.1020, "p99": 4.2510},
+              "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+              "compMs": {"mean": 30.1150, "p50": 30.6090, "p90": 55.5950, "p95": 61.6000, "p99": 71.1950},
+              "setupMs": {"mean": 0.2952, "p50": 0.2280, "p90": 0.5990, "p95": 0.7830, "p99": 1.1150},
+            "layers": {
+              "0": {
+                      "postingReadMs": {"mean": 1.7048, "p50": 1.4430, "p90": 2.7920, "p95": 3.1020, "p99": 4.2510},
+                      "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+                      "compMs": {"mean": 30.1150, "p50": 30.6090, "p90": 55.5950, "p95": 61.6000, "p99": 71.1950},
+                      "setupMs": {"mean": 0.2952, "p50": 0.2280, "p90": 0.5990, "p95": 0.7830, "p99": 1.1150},
+                      "totalMs": {"mean": 31.8586, "p50": 32.3840, "p90": 57.9680, "p95": 64.0410, "p99": 73.8930},
+                "postingCountMean": 64.0000,
+                "versionCheckCountMean": 0.0000,
+                "listElementsMean": 2475.6904
+              }
+            }
+          },
+          "recall": {
+            "recallAtK": 0.9585,
+            "k": 5,
+            "numQueries": 10000
+          }
+        },
+        "search_round2":    {
+          "numQueries": 10000,
+          "meanLatency": 31.9615,
+          "p50": 30.2300,
+          "p90": 49.5220,
+          "p95": 56.3660,
+          "p99": 72.6790,
+          "minLatency": 2.6190,
+          "maxLatency": 94.0280,
+          "qps": 1000.3127,
+          "latencyBreakdown": {
+              "postingReadMs": {"mean": 1.5440, "p50": 1.3650, "p90": 2.3150, "p95": 2.7290, "p99": 4.0530},
+              "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+              "compMs": {"mean": 28.2205, "p50": 26.3570, "p90": 45.5310, "p95": 51.7420, "p99": 66.7220},
+              "setupMs": {"mean": 0.1983, "p50": 0.1510, "p90": 0.2930, "p95": 0.4420, "p99": 0.7910},
+            "layers": {
+              "0": {
+                      "postingReadMs": {"mean": 1.5440, "p50": 1.3650, "p90": 2.3150, "p95": 2.7290, "p99": 4.0530},
+                      "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+                      "compMs": {"mean": 28.2205, "p50": 26.3570, "p90": 45.5310, "p95": 51.7420, "p99": 66.7220},
+                      "setupMs": {"mean": 0.1983, "p50": 0.1510, "p90": 0.2930, "p95": 0.4420, "p99": 0.7910},
+                      "totalMs": {"mean": 29.8021, "p50": 28.0150, "p90": 47.2660, "p95": 53.6770, "p99": 69.2670},
+                "postingCountMean": 64.0000,
+                "versionCheckCountMean": 0.0000,
+                "listElementsMean": 2475.6904
+              }
+            }
+          },
+          "recall": {
+            "recallAtK": 0.9585,
+            "k": 5,
+            "numQueries": 10000
+          }
+        },
+        "save timeSeconds": 2.4435
+      },
+      "batch_9": {
+        "Load timeSeconds": 5.0603,
+        "Load vectorCount": 9980000,
+        "Clone timeSeconds": 37.3320,
+        "batch barrier waitSeconds": 0.0000,
+        "inserted": 10000,
+        "insert timeSeconds": 2.3393,
+        "insert throughput": 4274.7152,
+        "search":    {
+          "numQueries": 10000,
+          "meanLatency": 34.8038,
+          "p50": 34.3410,
+          "p90": 49.2180,
+          "p95": 54.3770,
+          "p99": 65.1140,
+          "minLatency": 4.9380,
+          "maxLatency": 89.4200,
+          "qps": 918.6281,
+          "latencyBreakdown": {
+              "postingReadMs": {"mean": 1.6304, "p50": 1.4730, "p90": 2.2430, "p95": 2.9580, "p99": 4.8190},
+              "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+              "compMs": {"mean": 31.1053, "p50": 30.6550, "p90": 45.2530, "p95": 49.6330, "p99": 60.3380},
+              "setupMs": {"mean": 0.1718, "p50": 0.1400, "p90": 0.2780, "p95": 0.2910, "p99": 0.3970},
+            "layers": {
+              "0": {
+                      "postingReadMs": {"mean": 1.6304, "p50": 1.4730, "p90": 2.2430, "p95": 2.9580, "p99": 4.8190},
+                      "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+                      "compMs": {"mean": 31.1053, "p50": 30.6550, "p90": 45.2530, "p95": 49.6330, "p99": 60.3380},
+                      "setupMs": {"mean": 0.1718, "p50": 0.1400, "p90": 0.2780, "p95": 0.2910, "p99": 0.3970},
+                      "totalMs": {"mean": 32.7732, "p50": 32.3160, "p90": 47.1080, "p95": 51.9020, "p99": 62.6020},
+                "postingCountMean": 64.0000,
+                "versionCheckCountMean": 0.0000,
+                "listElementsMean": 2477.8362
+              }
+            }
+          },
+          "recall": {
+            "recallAtK": 0.9585,
+            "k": 5,
+            "numQueries": 10000
+          }
+        },
+        "search_round2":    {
+          "numQueries": 10000,
+          "meanLatency": 34.5393,
+          "p50": 32.6700,
+          "p90": 52.6820,
+          "p95": 57.2950,
+          "p99": 68.4520,
+          "minLatency": 4.0890,
+          "maxLatency": 101.5500,
+          "qps": 925.6694,
+          "latencyBreakdown": {
+              "postingReadMs": {"mean": 1.6415, "p50": 1.4910, "p90": 2.2520, "p95": 2.9460, "p99": 4.5470},
+              "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+              "compMs": {"mean": 30.6592, "p50": 28.8060, "p90": 48.3240, "p95": 52.5120, "p99": 62.6260},
+              "setupMs": {"mean": 0.2195, "p50": 0.1440, "p90": 0.3270, "p95": 0.4870, "p99": 0.9240},
+            "layers": {
+              "0": {
+                      "postingReadMs": {"mean": 1.6415, "p50": 1.4910, "p90": 2.2520, "p95": 2.9460, "p99": 4.5470},
+                      "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+                      "compMs": {"mean": 30.6592, "p50": 28.8060, "p90": 48.3240, "p95": 52.5120, "p99": 62.6260},
+                      "setupMs": {"mean": 0.2195, "p50": 0.1440, "p90": 0.3270, "p95": 0.4870, "p99": 0.9240},
+                      "totalMs": {"mean": 32.3386, "p50": 30.4960, "p90": 50.2480, "p95": 54.5530, "p99": 65.1850},
+                "postingCountMean": 64.0000,
+                "versionCheckCountMean": 0.0000,
+                "listElementsMean": 2477.8362
+              }
+            }
+          },
+          "recall": {
+            "recallAtK": 0.9585,
+            "k": 5,
+            "numQueries": 10000
+          }
+        },
+        "save timeSeconds": 2.6720
+      },
+      "batch_10": {
+        "Load timeSeconds": 5.0157,
+        "Load vectorCount": 9990000,
+        "Clone timeSeconds": 37.7714,
+        "batch barrier waitSeconds": 0.0000,
+        "inserted": 10000,
+        "insert timeSeconds": 2.6847,
+        "insert throughput": 3724.8361,
+        "search":    {
+          "numQueries": 10000,
+          "meanLatency": 32.5679,
+          "p50": 32.9880,
+          "p90": 41.7260,
+          "p95": 44.8630,
+          "p99": 54.3110,
+          "minLatency": 4.3600,
+          "maxLatency": 90.7650,
+          "qps": 981.6945,
+          "latencyBreakdown": {
+              "postingReadMs": {"mean": 1.3457, "p50": 1.3040, "p90": 1.6420, "p95": 1.9090, "p99": 2.5970},
+              "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+              "compMs": {"mean": 29.1973, "p50": 29.5710, "p90": 38.0950, "p95": 40.8490, "p99": 49.2270},
+              "setupMs": {"mean": 0.1943, "p50": 0.1550, "p90": 0.2790, "p95": 0.2860, "p99": 0.3150},
+            "layers": {
+              "0": {
+                      "postingReadMs": {"mean": 1.3457, "p50": 1.3040, "p90": 1.6420, "p95": 1.9090, "p99": 2.5970},
+                      "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+                      "compMs": {"mean": 29.1973, "p50": 29.5710, "p90": 38.0950, "p95": 40.8490, "p99": 49.2270},
+                      "setupMs": {"mean": 0.1943, "p50": 0.1550, "p90": 0.2790, "p95": 0.2860, "p99": 0.3150},
+                      "totalMs": {"mean": 30.5801, "p50": 30.9760, "p90": 39.6450, "p95": 42.5390, "p99": 51.2580},
+                "postingCountMean": 64.0000,
+                "versionCheckCountMean": 0.0000,
+                "listElementsMean": 2480.0687
+              }
+            }
+          },
+          "recall": {
+            "recallAtK": 0.9585,
+            "k": 5,
+            "numQueries": 10000
+          }
+        },
+        "search_round2":    {
+          "numQueries": 10000,
+          "meanLatency": 32.1904,
+          "p50": 31.5280,
+          "p90": 51.5270,
+          "p95": 59.0930,
+          "p99": 70.9990,
+          "minLatency": 3.1830,
+          "maxLatency": 90.6080,
+          "qps": 993.1424,
+          "latencyBreakdown": {
+              "postingReadMs": {"mean": 1.5520, "p50": 1.4050, "p90": 2.3700, "p95": 2.6950, "p99": 3.2880},
+              "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+              "compMs": {"mean": 28.2637, "p50": 27.5410, "p90": 46.5610, "p95": 53.2920, "p99": 64.1020},
+              "setupMs": {"mean": 0.2345, "p50": 0.1600, "p90": 0.3830, "p95": 0.5350, "p99": 0.9440},
+            "layers": {
+              "0": {
+                      "postingReadMs": {"mean": 1.5520, "p50": 1.4050, "p90": 2.3700, "p95": 2.6950, "p99": 3.2880},
+                      "versionMapMs": {"mean": 0.0000, "p50": 0.0000, "p90": 0.0000, "p95": 0.0000, "p99": 0.0000},
+                      "compMs": {"mean": 28.2637, "p50": 27.5410, "p90": 46.5610, "p95": 53.2920, "p99": 64.1020},
+                      "setupMs": {"mean": 0.2345, "p50": 0.1600, "p90": 0.3830, "p95": 0.5350, "p99": 0.9440},
+                      "totalMs": {"mean": 29.8535, "p50": 29.1040, "p90": 48.5430, "p95": 55.6820, "p99": 67.0460},
+                "postingCountMean": 64.0000,
+                "versionCheckCountMean": 0.0000,
+                "listElementsMean": 2480.0687
+              }
+            }
+          },
+          "recall": {
+            "recallAtK": 0.9585,
+            "k": 5,
+            "numQueries": 10000
+          }
+        },
+        "save timeSeconds": 2.8518
+      }
+    }
+  }
+}

@@ -27,22 +27,27 @@ void *ResultIterator::GetWorkSpace()
 
 std::shared_ptr<QueryResult> ResultIterator::Next(int batch)
 {
-    if (m_queryResult == nullptr)
+    if (batch <= 0)
     {
-        m_queryResult = std::make_unique<QueryResult>(m_target, batch, true);
+        return std::make_shared<QueryResult>(m_target, 0, m_withMeta, m_withVec);
     }
-    else if (batch <= m_queryResult->GetResultNum())
+    if (m_queryResult == nullptr || batch > m_queryResultCapacity ||
+        m_queryResult->WithMeta() != m_withMeta || m_queryResult->WithVec() != m_withVec)
     {
-        m_queryResult->SetResultNum(batch);
+        m_queryResult = std::make_unique<QueryResult>(m_target, batch, m_withMeta, m_withVec);
+        m_queryResultCapacity = batch;
     }
     else
     {
-        batch = m_queryResult->GetResultNum();
+        m_queryResult->SetResultNum(batch);
     }
 
     m_queryResult->Reset();
     if (m_workspace == nullptr)
+    {
+        m_queryResult->SetResultNum(0);
         return m_queryResult;
+    }
 
     int resultCount = 0;
     m_index->SearchIndexIterativeNext(*m_queryResult, (((UniqueHandler *)m_workspace)->m_handler).get(), batch,
