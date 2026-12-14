@@ -1161,8 +1161,14 @@ fn run_benchmark_typed<T: VectorElement>(
                 .and_then(|r| r.get("build timeSeconds"))
                 .and_then(|v| v.as_f64())
                 .unwrap_or(1e-4);
-            SpannIndex::<T>::load_index_from_folder(&index_path)
-                .map_err(|e| format!("LoadIndex({index_path_str}) failed: {e:?}"))?
+            let loaded = SpannIndex::<T>::load_index_from_folder(&index_path)
+                .map_err(|e| format!("LoadIndex({index_path_str}) failed: {e:?}"))?;
+            for sec in ["SelectHead", "BuildHead", "BuildSSDIndex"] {
+                for (k, v) in ini.get_parameters(sec) {
+                    let _ = loaded.set_parameter(&k, &v, Some(sec));
+                }
+            }
+            loaded
         };
 
         let _ = benchmark_query_performance(

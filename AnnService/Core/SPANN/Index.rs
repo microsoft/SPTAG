@@ -2125,6 +2125,11 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
             });
         }
 
+        if param.eq_ignore_ascii_case("MaxCheck") {
+            if let Some(top) = self.state.top_index.read().as_ref() {
+                let _ = top.set_parameter("MaxCheck", value, None);
+            }
+        }
         if param.eq_ignore_ascii_case("EnableADC") {
             let adc = self.state.options.read().enable_adc;
             if let Some(q) = self.state.quantizer.read().as_ref() {
@@ -2387,4 +2392,3 @@ impl<T: VectorElement> SpannIndexOps for SpannIndex<T> {
         SpannIndex::disk_index(self, layer)
     }
 }
-
