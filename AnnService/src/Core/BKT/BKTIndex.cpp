@@ -429,6 +429,11 @@ int Index<T>::SearchIterative(COMMON::QueryResultSet<T> &p_query, COMMON::WorkSp
                 p_space.m_relaxedMono = true;
             }
         }
+        if (p_space.m_enforceMaxCheck && p_space.m_iNumberOfCheckedLeaves > p_space.m_iMaxCheck)
+        {
+            p_space.m_relaxedMono = true;
+            break;
+        }
         SizeType checkNode = node[checkPos];
         if (checkNode < -1)
         {
@@ -500,7 +505,7 @@ template <typename T> bool NeverDup(COMMON::QueryResultSet<T> &query, SizeType n
 bool CheckFilter(const std::shared_ptr<MetadataSet> &metadata, SizeType node,
                  std::function<bool(const ByteArray &)> filterFunc)
 {
-    return filterFunc(metadata->GetMetadata(node));
+    return metadata != nullptr && metadata->CheckFilter(node, filterFunc);
 }
 
 }; // namespace StaticDispatch
@@ -567,6 +572,11 @@ template <typename T>
 int Index<T>::SearchIndexIterative(COMMON::QueryResultSet<T> &p_query, COMMON::WorkSpace &p_space, bool p_isFirst,
                                    int batch, bool p_searchDeleted, bool p_searchDuplicated) const
 {
+    if (m_pQuantizer && !p_query.HasQuantizedTarget())
+    {
+        p_query.SetTarget(p_query.GetTarget(), m_pQuantizer);
+    }
+
     int count = 0;
     // bitflags for which dispatch to take
     uint8_t flags = 0;
@@ -624,7 +634,7 @@ bool Index<T>::SearchIndexIterativeFromNeareast(QueryResult &p_query, COMMON::Wo
 {
     if (p_isFirst)
     {
-        p_space->ResetResult(m_iMaxCheck, p_query.GetResultNum());
+        p_space->ResetResult(p_space->m_iMaxCheck, p_query.GetResultNum());
         SearchIndex(*((COMMON::QueryResultSet<T> *)&p_query), *p_space, p_searchDeleted, true, p_space->m_filterFunc);
         // make sure other node can be traversed after topk found
         p_space->nodeCheckStatus.clear();
@@ -720,31 +730,58 @@ template <typename T> ErrorCode Index<T>::SearchIndex(QueryResult &p_query, bool
 
 template <typename T>
 ErrorCode Index<T>::SearchIndexWithFilter(QueryResult &p_query, std::function<bool(const ByteArray &)> filterFunc,
-                                          int maxCheck, bool p_searchDeleted) const
+                                          int maxCheck, bool p_searchDeleted, int maxPostingLimit) const
 {
+    (void)maxPostingLimit;
+    if (filterFunc == nullptr && maxCheck <= 0)
+    {
+        return SearchIndex(p_query, p_searchDeleted);
+    }
     if (!m_bReady)
         return ErrorCode::EmptyIndex;
 
-    auto workSpace = RentWorkSpace(p_query.GetResultNum(), filterFunc, maxCheck);
+    const int targetNum = p_query.GetResultNum();
+    p_query.Reset();
+    if (targetNum <= 0)
+        return ErrorCode::Success;
 
-    SearchIndex(*((COMMON::QueryResultSet<T> *)&p_query), *workSpace, p_searchDeleted, true, filterFunc);
+    auto iter = GetIterator(p_query.GetTarget(), p_searchDeleted, std::move(filterFunc), maxCheck, 0);
+    if (!iter)
+        return ErrorCode::EmptyIndex;
 
-    m_workSpaceFactory->ReturnWorkSpace(std::move(workSpace));
+    iter->SetWithMeta(p_query.WithMeta());
+    iter->SetWithVec(p_query.WithVec());
 
-    if (p_query.WithMeta() && nullptr != m_pMetadata)
+    auto batchRes = iter->Next(targetNum);
+    ErrorCode err = iter->GetErrorCode();
+    if (batchRes)
     {
-        for (int i = 0; i < p_query.GetResultNum(); ++i)
+        const int got = (std::min)(targetNum, batchRes->GetResultNum());
+        for (int i = 0; i < got; ++i)
         {
-            SizeType result = p_query.GetResult(i)->VID;
-            p_query.SetMetadata(i, (result < 0) ? ByteArray::c_empty : m_pMetadata->GetMetadataCopy(result));
+            const BasicResult *src = batchRes->GetResult(i);
+            BasicResult *dst = p_query.GetResult(i);
+            if (src && dst)
+            {
+                dst->VID = src->VID;
+                dst->Dist = src->Dist;
+                dst->RelaxedMono = src->RelaxedMono;
+                if (p_query.WithMeta())
+                    p_query.SetMetadata(i, src->Meta);
+                if (p_query.WithVec())
+                    p_query.SetVec(i, src->Vec);
+            }
         }
+        p_query.SetScanned(batchRes->GetScanned());
     }
-    return ErrorCode::Success;
+    iter->Close();
+    return err;
 }
 
 template <typename T>
-std::shared_ptr<ResultIterator> Index<T>::GetIterator(const void *p_target, bool p_searchDeleted, std::function<bool(const ByteArray&)> p_filterFunc, int p_maxCheck) const
+std::shared_ptr<ResultIterator> Index<T>::GetIterator(const void *p_target, bool p_searchDeleted, std::function<bool(const ByteArray&)> p_filterFunc, int p_maxCheck, int p_maxPostingLimit) const
 {
+    (void)p_maxPostingLimit;
     if (!m_bReady)
         return nullptr;
 
@@ -759,7 +796,7 @@ ErrorCode Index<T>::SearchIndexIterativeNext(QueryResult &p_query, COMMON::WorkS
 {
     if (!m_bReady)
         return ErrorCode::EmptyIndex;
-    if (p_isFirst) workSpace->ResetResult(m_iMaxCheck, p_batch);
+    if (p_isFirst) workSpace->ResetResult(workSpace->m_iMaxCheck, p_batch);
     resultCount = SearchIndexIterative(*((COMMON::QueryResultSet<T> *)&p_query), *workSpace, p_isFirst, p_batch,
                                        p_searchDeleted, true);
 
@@ -769,6 +806,17 @@ ErrorCode Index<T>::SearchIndexIterativeNext(QueryResult &p_query, COMMON::WorkS
         {
             SizeType result = p_query.GetResult(i)->VID;
             p_query.SetMetadata(i, (result < 0) ? ByteArray::c_empty : m_pMetadata->GetMetadataCopy(result));
+        }
+    }
+    if (p_query.WithVec())
+    {
+        for (int i = 0; i < resultCount; ++i)
+        {
+            SizeType result = p_query.GetResult(i)->VID;
+            if (result >= 0)
+            {
+                p_query.SetVec(i, ByteArray((uint8_t *)(m_pSamples[result]), sizeof(T) * m_pSamples.C(), false));
+            }
         }
     }
     return ErrorCode::Success;
@@ -791,8 +839,14 @@ template <typename T> std::unique_ptr<COMMON::WorkSpace> Index<T>::RentWorkSpace
         workSpace.reset(new COMMON::WorkSpace());
         workSpace->Initialize(max(m_iMaxCheck, m_pGraph.m_iMaxCheckForRefineGraph), m_iHashTableExp);
     }
-    workSpace->Reset(p_maxCheck > 0? p_maxCheck: m_iMaxCheck, batch);
+    const int effectiveMaxCheck = p_maxCheck > 0 ? p_maxCheck : m_iMaxCheck;
+    if (workSpace->nodeCheckStatus.MaxCheck() < effectiveMaxCheck)
+    {
+        workSpace->nodeCheckStatus.Init(effectiveMaxCheck, m_iHashTableExp);
+    }
+    workSpace->Reset(effectiveMaxCheck, batch);
     workSpace->m_filterFunc = p_filterFunc;
+    workSpace->m_enforceMaxCheck = (p_maxCheck > 0 || p_filterFunc != nullptr);
     return std::move(workSpace);
 }
 

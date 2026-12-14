@@ -555,6 +555,7 @@ template <typename T> ErrorCode Index<T>::GrowTopLayerInternal()
             SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Rebuilding dynamic head with %lld representatives to meet memory target.\n",
                 (std::int64_t)candidate.m_options.m_headVectorCount);
         }
+        candidate.m_options.m_vectorSize = m_options.m_vectorSize;
         std::shared_ptr<Helper::KeyValueIO> db;
         if (m_options.m_storage == Storage::FILEIO) candidate.PrepareDB(db, layer);
         else db = CreateTiKVLayerDB(prefix);
@@ -942,6 +943,8 @@ template <typename T> ErrorCode Index<T>::LoadConfig(Helper::IniReader &p_reader
     if (ret == ErrorCode::Success && (m_options.m_enableDynamicLayers || !m_options.m_layerStoragePrefixes.empty())) {
         m_layerLockEnabled = true;
     }
+    this->m_iDataBlockSize = m_options.m_datasetRowsInBlock;
+    this->m_iDataCapacity = (std::max)(this->m_iDataCapacity, m_options.m_maxID);
     return ret;
 }
 
@@ -1285,7 +1288,12 @@ ErrorCode Index<T>::SearchIndexIterative(QueryResult &p_headQuery, QueryResult &
         return ErrorCode::EmptyIndex;
 
     const int internalResultNum = m_options.m_searchInternalResultNum;
-    const int refillBatch = max(1, internalResultNum / 2);
+    const int monoTarget = (p_extraWorkspace->m_monoPostingTarget > 0)
+        ? p_extraWorkspace->m_monoPostingTarget
+        : internalResultNum;
+    const int refillBatch = (monoTarget > internalResultNum)
+        ? internalResultNum
+        : max(1, internalResultNum / 2);
     const int headBatch = max(m_options.m_headBatch, internalResultNum);
 
     const bool iteratorStateSizeMismatch = static_cast<int>(p_extraWorkspace->m_iteratorLayerStates.size()) != layerCount;
@@ -1305,10 +1313,16 @@ ErrorCode Index<T>::SearchIndexIterative(QueryResult &p_headQuery, QueryResult &
 
     auto fetchHeadCandidates = [&](int p_count) {
         std::vector<BasicResult> candidates;
+        if (p_count <= 0)
+            return candidates;
         candidates.reserve(p_count);
         while (static_cast<int>(candidates.size()) < p_count)
         {
-            p_headQueryResults->SetResultNum(p_extraWorkspace->m_iteratorHeadInitialized ? headBatch : internalResultNum);
+            const int needed = p_count - static_cast<int>(candidates.size());
+            const int requestNum = p_extraWorkspace->m_iteratorHeadInitialized
+                ? (std::min)(needed, headBatch)
+                : internalResultNum;
+            p_headQueryResults->SetResultNum(requestNum);
             p_headQueryResults->Reset();
             bool found = m_topIndex->SearchIndexIterativeFromNeareast(
                 *p_headQueryResults, p_indexWorkspace, !p_extraWorkspace->m_iteratorHeadInitialized);
@@ -1413,7 +1427,18 @@ ErrorCode Index<T>::SearchIndexIterative(QueryResult &p_headQuery, QueryResult &
         auto& state = p_extraWorkspace->m_iteratorLayerStates[p_layer];
         while (state.Available() < p_desired)
         {
-            const int fetchBatch = (state.m_results.empty() && state.m_cursor == 0) ? internalResultNum : refillBatch;
+            if (p_layer == 0 && p_extraWorkspace->m_maxPostingLimit > 0 &&
+                p_extraWorkspace->m_loadedPostingNum >= p_extraWorkspace->m_maxPostingLimit)
+            {
+                break;
+            }
+            int fetchBatch = (state.m_results.empty() && state.m_cursor == 0) ? internalResultNum : refillBatch;
+            if (p_layer == 0 && p_extraWorkspace->m_maxPostingLimit > 0)
+            {
+                fetchBatch = (std::min)(fetchBatch, p_extraWorkspace->m_maxPostingLimit - p_extraWorkspace->m_loadedPostingNum);
+                if (fetchBatch <= 0)
+                    break;
+            }
             refillError = ErrorCode::Success;
             std::vector<BasicResult> postings = (p_layer == layerCount - 1)
                 ? fetchHeadCandidates(fetchBatch)
@@ -1427,7 +1452,7 @@ ErrorCode Index<T>::SearchIndexIterative(QueryResult &p_headQuery, QueryResult &
             ErrorCode ret = appendLayerResults(p_layer, postings);
             if (ret != ErrorCode::Success)
                 return ret;
-            if (state.m_results.size() == oldSize && postings.size() < static_cast<std::size_t>(refillBatch))
+            if (state.m_results.size() == oldSize && postings.size() < static_cast<std::size_t>(fetchBatch))
                 break;
         }
         return ErrorCode::Success;
@@ -1440,27 +1465,76 @@ ErrorCode Index<T>::SearchIndexIterative(QueryResult &p_headQuery, QueryResult &
     auto& finalState = p_extraWorkspace->m_iteratorLayerStates[0];
     while (resultCount < p_batch)
     {
-        if (finalState.Available() <= static_cast<std::size_t>(refillBatch))
+        if (finalState.Available() > 0 &&
+            finalState.m_results[finalState.m_cursor].Dist >= p_extraWorkspace->m_distanceUpperBound)
         {
+            finalState.m_results.clear();
+            finalState.m_cursor = 0;
+            if (p_extraWorkspace->m_loadedPostingNum >= monoTarget)
+            {
+                p_extraWorkspace->m_relaxedMono = true;
+                break;
+            }
+        }
+
+        if (finalState.Available() <= static_cast<std::size_t>(
+                (p_extraWorkspace->m_distanceUpperBound < MaxDist) ? 0 : refillBatch))
+        {
+            if (finalState.Available() == 0 && p_extraWorkspace->m_maxPostingLimit > 0 &&
+                p_extraWorkspace->m_loadedPostingNum >= p_extraWorkspace->m_maxPostingLimit)
+            {
+                p_extraWorkspace->m_relaxedMono = true;
+                break;
+            }
             ret = ensureLayerQueueFilled(0, finalState.Available() + refillBatch);
             if (ret != ErrorCode::Success)
                 return ret;
         }
 
         if (finalState.Available() == 0)
+        {
+            p_extraWorkspace->m_relaxedMono = true;
             break;
+        }
 
-        p_extraWorkspace->m_relaxedMono = p_extraWorkspace->m_loadedPostingNum > internalResultNum;
+        if (p_extraWorkspace->m_maxPostingLimit > 0)
+        {
+            if (p_extraWorkspace->m_loadedPostingNum > monoTarget)
+                p_extraWorkspace->m_relaxedMono = true;
+        }
+        else if (p_extraWorkspace->m_loadedPostingNum > internalResultNum)
+        {
+            p_extraWorkspace->m_relaxedMono = true;
+        }
+
         auto result = finalState.m_results[finalState.m_cursor++];
+        if (result.Dist >= p_extraWorkspace->m_distanceUpperBound)
+        {
+            finalState.m_results.clear();
+            finalState.m_cursor = 0;
+            if (p_extraWorkspace->m_loadedPostingNum >= monoTarget)
+            {
+                p_extraWorkspace->m_relaxedMono = true;
+                break;
+            }
+            continue;
+        }
         if (p_extraWorkspace->m_filterFunc != nullptr &&
-            (m_pMetadata == nullptr || !p_extraWorkspace->m_filterFunc(m_pMetadata->GetMetadata(result.VID))))
+            (m_pMetadata == nullptr || !m_pMetadata->CheckFilter(result.VID, p_extraWorkspace->m_filterFunc)))
         {
             continue;
         }
         if (p_queryResults->AddPoint(result.VID, result.Dist, result.Vec))
             resultCount++;
     }
+    if (p_extraWorkspace->m_maxPostingLimit > 0 &&
+        p_extraWorkspace->m_loadedPostingNum >= monoTarget &&
+        finalState.Available() == 0)
+    {
+        p_extraWorkspace->m_relaxedMono = true;
+    }
     p_queryResults->SortResult();
+    p_query.SetScanned(p_extraWorkspace->m_loadedPostingNum);
 
     if (p_query.WithMeta() && nullptr != m_pMetadata)
     {
@@ -1474,8 +1548,9 @@ ErrorCode Index<T>::SearchIndexIterative(QueryResult &p_headQuery, QueryResult &
 }
 
 template <typename T>
-std::shared_ptr<ResultIterator> Index<T>::GetIterator(const void *p_target, bool p_searchDeleted, std::function<bool(const ByteArray&)> p_filterFunc, int p_maxCheck) const
+std::shared_ptr<ResultIterator> Index<T>::GetIterator(const void *p_target, bool p_searchDeleted, std::function<bool(const ByteArray&)> p_filterFunc, int p_maxCheck, int p_maxPostingLimit) const
 {
+    (void)p_searchDeleted;
     std::shared_lock<LayerMutex> topology(m_layerMutex, std::defer_lock);
     if (m_layerLockEnabled) topology.lock();
     if (!m_bReady)
@@ -1490,13 +1565,37 @@ std::shared_ptr<ResultIterator> Index<T>::GetIterator(const void *p_target, bool
     {
         InitWorkSpace(extraWorkspace.get(), true);
     }
+
+    int monoPostingTarget = m_options.m_searchInternalResultNum;
+    int effectivePostingLimit = 0;
+    if (p_maxPostingLimit > 0)
+    {
+        monoPostingTarget = p_maxPostingLimit;
+        effectivePostingLimit = p_maxPostingLimit;
+    }
+    else if (p_filterFunc != nullptr)
+    {
+        if (m_options.m_filterPostingLimit > 0)
+        {
+            monoPostingTarget = m_options.m_filterPostingLimit;
+            effectivePostingLimit = m_options.m_filterPostingLimit;
+        }
+        else
+        {
+            monoPostingTarget = m_options.m_searchInternalResultNum;
+            effectivePostingLimit = (std::max)(m_options.m_searchInternalResultNum * 8,
+                                               (std::max)(m_options.m_headBatch * 4, 64));
+        }
+    }
+
     extraWorkspace->m_filterFunc = p_filterFunc;
+    extraWorkspace->m_monoPostingTarget = monoPostingTarget;
+    extraWorkspace->m_maxPostingLimit = effectivePostingLimit;
+    extraWorkspace->m_distanceUpperBound = MaxDist;
     extraWorkspace->m_versionReadPolicy = COMMON::VersionReadPolicy::BypassCacheNoFill;
     extraWorkspace->m_relaxedMono = false;
     extraWorkspace->m_loadedPostingNum = 0;
-    extraWorkspace->m_deduper.clear();
     extraWorkspace->m_postingIDs.clear();
-    extraWorkspace->ResetIteratorState(static_cast<int>(m_extraSearchers.size()), m_options.m_maxCheck, m_options.m_hashExp);
     std::shared_ptr<ResultIterator> resultIterator = std::make_shared<SPANNResultIterator<T>>(
         this, m_topIndex.get(), p_target, std::move(extraWorkspace),
         max(m_options.m_headBatch, m_options.m_searchInternalResultNum), p_maxCheck, std::move(topology));
@@ -1539,10 +1638,81 @@ bool Index<T>::SearchIndexIterativeFromNeareast(QueryResult &p_query, COMMON::Wo
 
 template <typename T>
 ErrorCode Index<T>::SearchIndexWithFilter(QueryResult &p_query, std::function<bool(const ByteArray &)> filterFunc,
-                                          int maxCheck, bool p_searchDeleted) const
+                                          int maxCheck, bool p_searchDeleted, int maxPostingLimit) const
 {
-    SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Not Support Filter on SPANN Index!\n");
-    return ErrorCode::Fail;
+    if (filterFunc == nullptr && maxCheck <= 0 && maxPostingLimit <= 0)
+    {
+        return SearchIndex(p_query, p_searchDeleted);
+    }
+    if (!m_bReady)
+        return ErrorCode::EmptyIndex;
+
+    const int targetNum = p_query.GetResultNum();
+    p_query.Reset();
+    if (targetNum <= 0)
+        return ErrorCode::Success;
+
+    auto iter = GetIterator(p_query.GetTarget(), p_searchDeleted, std::move(filterFunc), maxCheck, maxPostingLimit);
+    if (!iter)
+        return ErrorCode::EmptyIndex;
+
+    // Defer metadata copy until the final Top-K winners are selected
+    iter->SetWithMeta(false);
+    iter->SetWithVec(p_query.WithVec());
+
+    auto *p_queryResults = reinterpret_cast<COMMON::QueryResultSet<T> *>(&p_query);
+    int totalAdded = 0;
+    int lastScanned = 0;
+    ErrorCode err = ErrorCode::Success;
+
+    while (true)
+    {
+        if (totalAdded >= targetNum)
+        {
+            iter->SetDistanceUpperBound(p_queryResults->worstDist());
+            if (iter->GetRelaxedMono())
+                break;
+        }
+
+        auto batchRes = iter->Next(targetNum);
+        err = iter->GetErrorCode();
+        if (err != ErrorCode::Success)
+            break;
+
+        const int got = batchRes ? batchRes->GetResultNum() : 0;
+        if (batchRes)
+            lastScanned = batchRes->GetScanned();
+
+        for (int i = 0; i < got; ++i)
+        {
+            const BasicResult *src = batchRes->GetResult(i);
+            if (src && src->VID >= 0)
+            {
+                p_queryResults->AddPoint(src->VID, src->Dist, src->Vec);
+                ++totalAdded;
+            }
+        }
+
+        if (got == 0)
+            break;
+    }
+
+    p_queryResults->SortResult();
+    const bool finalRelaxed = iter->GetRelaxedMono();
+    for (int i = 0; i < targetNum; ++i)
+    {
+        BasicResult *dst = p_query.GetResult(i);
+        if (dst == nullptr || dst->VID < 0)
+            break;
+        dst->RelaxedMono = finalRelaxed;
+        if (p_query.WithMeta() && m_pMetadata != nullptr)
+        {
+            p_query.SetMetadata(i, m_pMetadata->GetMetadataCopy(dst->VID));
+        }
+    }
+    p_query.SetScanned(lastScanned);
+    iter->Close();
+    return err;
 }
 
 template <typename T> 

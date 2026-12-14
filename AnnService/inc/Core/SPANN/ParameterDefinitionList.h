@@ -226,6 +226,7 @@ DefineSSDParameter(m_centeringToZero, bool, false, "CenteringToZero")
     
 // Iterative
 DefineSSDParameter(m_headBatch, int, 32, "IterativeSearchHeadBatch") // Mutable
+DefineSSDParameter(m_filterPostingLimit, int, 0, "FilterPostingLimit") // Mutable
 
 // Multi layers
 DefineSSDParameter(m_layers, int, 1, "Layers")

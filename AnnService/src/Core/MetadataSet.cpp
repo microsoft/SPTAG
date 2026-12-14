@@ -86,6 +86,15 @@ MetadataSet::~MetadataSet()
 {
 }
 
+bool MetadataSet::CheckFilter(SizeType p_vectorID, const std::function<bool(const ByteArray &)> &p_filterFunc) const
+{
+    if (!p_filterFunc)
+        return true;
+    if (p_vectorID < 0 || p_vectorID >= Count())
+        return false;
+    return p_filterFunc(GetMetadata(p_vectorID));
+}
+
 bool MetadataSet::GetMetadataOffsets(const std::uint8_t *p_meta, const std::uint64_t p_metaLength,
                                      std::uint64_t *p_offsets, std::uint64_t p_offsetLength, char p_delimiter)
 {
@@ -171,38 +180,67 @@ FileMetadataSet::~FileMetadataSet()
 
 ByteArray FileMetadataSet::GetMetadata(SizeType p_vectorID) const
 {
-    std::unique_lock<std::shared_timed_mutex> lock(*static_cast<std::shared_timed_mutex *>(m_lock.get()));
-    std::uint64_t startoff = m_offsets[p_vectorID];
-    std::uint64_t bytes = m_offsets[p_vectorID + 1] - startoff;
-    if (p_vectorID < m_count)
-    {
-        ByteArray b = ByteArray::Alloc(bytes);
-        m_fp->ReadBinary(bytes, (char *)b.Data(), startoff);
-        return b;
-    }
-    else
-    {
-        return ByteArray((std::uint8_t *)m_newdata.data() + startoff - m_offsets[m_count], bytes, false);
-    }
+    return GetMetadataCopy(p_vectorID);
 }
 
 ByteArray FileMetadataSet::GetMetadataCopy(SizeType p_vectorID) const
 {
-    std::unique_lock<std::shared_timed_mutex> lock(*static_cast<std::shared_timed_mutex *>(m_lock.get()));
-    std::uint64_t startoff = m_offsets[p_vectorID];
-    std::uint64_t bytes = m_offsets[p_vectorID + 1] - startoff;
+    if (p_vectorID < 0)
+        return ByteArray::c_empty;
     if (p_vectorID < m_count)
     {
+        std::unique_lock<std::shared_timed_mutex> lock(*static_cast<std::shared_timed_mutex *>(m_lock.get()));
+        if (static_cast<std::size_t>(p_vectorID + 1) >= m_offsets.size())
+            return ByteArray::c_empty;
+        std::uint64_t startoff = m_offsets[p_vectorID];
+        std::uint64_t bytes = m_offsets[p_vectorID + 1] - startoff;
         ByteArray b = ByteArray::Alloc(bytes);
         m_fp->ReadBinary(bytes, (char *)b.Data(), startoff);
         return b;
     }
     else
     {
+        std::shared_lock<std::shared_timed_mutex> lock(*static_cast<std::shared_timed_mutex *>(m_lock.get()));
+        if (static_cast<std::size_t>(p_vectorID + 1) >= m_offsets.size())
+            return ByteArray::c_empty;
+        std::uint64_t startoff = m_offsets[p_vectorID];
+        std::uint64_t bytes = m_offsets[p_vectorID + 1] - startoff;
         ByteArray b = ByteArray::Alloc(bytes);
-        memcpy(b.Data(), m_newdata.data() + (startoff - m_offsets[m_count]), bytes);
+        if (bytes > 0)
+        {
+            memcpy(b.Data(), m_newdata.data() + (startoff - m_offsets[m_count]), bytes);
+        }
         return b;
     }
+}
+
+bool FileMetadataSet::CheckFilter(SizeType p_vectorID, const std::function<bool(const ByteArray &)> &p_filterFunc) const
+{
+    if (!p_filterFunc)
+        return true;
+    if (p_vectorID < 0)
+        return false;
+    if (p_vectorID < m_count)
+    {
+        ByteArray b;
+        {
+            std::unique_lock<std::shared_timed_mutex> lock(*static_cast<std::shared_timed_mutex *>(m_lock.get()));
+            if (static_cast<std::size_t>(p_vectorID + 1) >= m_offsets.size())
+                return false;
+            std::uint64_t startoff = m_offsets[p_vectorID];
+            std::uint64_t bytes = m_offsets[p_vectorID + 1] - startoff;
+            b = ByteArray::Alloc(bytes);
+            m_fp->ReadBinary(bytes, (char *)b.Data(), startoff);
+        }
+        return p_filterFunc(b);
+    }
+    std::shared_lock<std::shared_timed_mutex> lock(*static_cast<std::shared_timed_mutex *>(m_lock.get()));
+    if (static_cast<std::size_t>(p_vectorID + 1) >= m_offsets.size())
+        return false;
+    std::uint64_t startoff = m_offsets[p_vectorID];
+    std::uint64_t bytes = m_offsets[p_vectorID + 1] - startoff;
+    ByteArray view(const_cast<std::uint8_t *>(m_newdata.data()) + (startoff - m_offsets[m_count]), bytes, false);
+    return p_filterFunc(view);
 }
 
 SizeType FileMetadataSet::Count() const
@@ -233,8 +271,8 @@ void FileMetadataSet::Add(const ByteArray &data)
 ErrorCode FileMetadataSet::SaveMetadata(std::shared_ptr<Helper::DiskIO> p_metaOut,
                                         std::shared_ptr<Helper::DiskIO> p_metaIndexOut)
 {
-    std::shared_lock<std::shared_timed_mutex> lock(*static_cast<std::shared_timed_mutex *>(m_lock.get()));
-    SizeType count = Count();
+    std::unique_lock<std::shared_timed_mutex> lock(*static_cast<std::shared_timed_mutex *>(m_lock.get()));
+    SizeType count = static_cast<SizeType>(m_offsets.size() - 1);
     IOBINARY(p_metaIndexOut, WriteBinary, sizeof(SizeType), (const char *)&count);
     IOBINARY(p_metaIndexOut, WriteBinary, sizeof(std::uint64_t) * m_offsets.size(), (const char *)m_offsets.data());
 
@@ -365,7 +403,12 @@ MemMetadataSet::MemMetadataSet(ByteArray p_metadata, ByteArray p_offsets, SizeTy
 {
     m_pOffsets.reset(new MetadataOffsets, std::default_delete<MetadataOffsets>());
     auto &m_offsets = *static_cast<MetadataOffsets *>(m_pOffsets.get());
-    m_offsets.reserve(p_count + 1, p_count + 1);
+    const std::uint64_t minEntries = static_cast<std::uint64_t>(p_count) + 1;
+    const std::uint64_t blockSize = (p_count > 1) ? (std::max<std::uint64_t>)(minEntries, 65536ULL) : minEntries;
+    const std::uint64_t maxCap = (p_count > 1)
+        ? (std::max<std::uint64_t>)(minEntries, static_cast<std::uint64_t>(MaxSize))
+        : minEntries;
+    m_offsets.reserve(blockSize, maxCap);
     const std::uint64_t *newdata = reinterpret_cast<const std::uint64_t *>(p_offsets.Data());
     m_offsets.assign(newdata, newdata + p_count + 1);
     m_lock.reset(new std::shared_timed_mutex, std::default_delete<std::shared_timed_mutex>());
@@ -390,38 +433,71 @@ MemMetadataSet::~MemMetadataSet()
 
 ByteArray MemMetadataSet::GetMetadata(SizeType p_vectorID) const
 {
+    if (p_vectorID < 0)
+        return ByteArray::c_empty;
     auto &m_offsets = *static_cast<MetadataOffsets *>(m_pOffsets.get());
-    std::uint64_t startoff = m_offsets[p_vectorID];
-    std::uint64_t bytes = m_offsets[p_vectorID + 1] - startoff;
     if (p_vectorID < m_count)
     {
+        std::uint64_t startoff = m_offsets[p_vectorID];
+        std::uint64_t bytes = m_offsets[p_vectorID + 1] - startoff;
         return ByteArray(m_metadataHolder.Data() + startoff, bytes, false);
     }
-    else
-    {
-        std::shared_lock<std::shared_timed_mutex> lock(*static_cast<std::shared_timed_mutex *>(m_lock.get()));
-        return ByteArray((std::uint8_t *)m_newdata.data() + startoff - m_offsets[m_count], bytes, false);
-    }
+    return GetMetadataCopy(p_vectorID);
 }
 
 ByteArray MemMetadataSet::GetMetadataCopy(SizeType p_vectorID) const
 {
+    if (p_vectorID < 0)
+        return ByteArray::c_empty;
     auto &m_offsets = *static_cast<MetadataOffsets *>(m_pOffsets.get());
-    std::uint64_t startoff = m_offsets[p_vectorID];
-    std::uint64_t bytes = m_offsets[p_vectorID + 1] - startoff;
     if (p_vectorID < m_count)
     {
+        std::uint64_t startoff = m_offsets[p_vectorID];
+        std::uint64_t bytes = m_offsets[p_vectorID + 1] - startoff;
         ByteArray b = ByteArray::Alloc(bytes);
-        memcpy(b.Data(), m_metadataHolder.Data() + startoff, bytes);
+        if (bytes > 0)
+        {
+            memcpy(b.Data(), m_metadataHolder.Data() + startoff, bytes);
+        }
         return b;
     }
     else
     {
-        ByteArray b = ByteArray::Alloc(bytes);
         std::shared_lock<std::shared_timed_mutex> lock(*static_cast<std::shared_timed_mutex *>(m_lock.get()));
-        memcpy(b.Data(), m_newdata.data() + (startoff - m_offsets[m_count]), bytes);
+        if (static_cast<std::uint64_t>(p_vectorID + 1) >= m_offsets.size())
+            return ByteArray::c_empty;
+        std::uint64_t startoff = m_offsets[p_vectorID];
+        std::uint64_t bytes = m_offsets[p_vectorID + 1] - startoff;
+        ByteArray b = ByteArray::Alloc(bytes);
+        if (bytes > 0)
+        {
+            memcpy(b.Data(), m_newdata.data() + (startoff - m_offsets[m_count]), bytes);
+        }
         return b;
     }
+}
+
+bool MemMetadataSet::CheckFilter(SizeType p_vectorID, const std::function<bool(const ByteArray &)> &p_filterFunc) const
+{
+    if (!p_filterFunc)
+        return true;
+    if (p_vectorID < 0)
+        return false;
+    auto &m_offsets = *static_cast<MetadataOffsets *>(m_pOffsets.get());
+    if (p_vectorID < m_count)
+    {
+        std::uint64_t startoff = m_offsets[p_vectorID];
+        std::uint64_t bytes = m_offsets[p_vectorID + 1] - startoff;
+        ByteArray view(m_metadataHolder.Data() + startoff, bytes, false);
+        return p_filterFunc(view);
+    }
+    std::shared_lock<std::shared_timed_mutex> lock(*static_cast<std::shared_timed_mutex *>(m_lock.get()));
+    if (static_cast<std::uint64_t>(p_vectorID + 1) >= m_offsets.size())
+        return false;
+    std::uint64_t startoff = m_offsets[p_vectorID];
+    std::uint64_t bytes = m_offsets[p_vectorID + 1] - startoff;
+    ByteArray view(const_cast<std::uint8_t *>(m_newdata.data()) + (startoff - m_offsets[m_count]), bytes, false);
+    return p_filterFunc(view);
 }
 
 SizeType MemMetadataSet::Count() const

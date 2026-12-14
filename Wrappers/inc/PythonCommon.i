@@ -10,6 +10,16 @@
 
 %typemap(out) std::shared_ptr<QueryResult>
 %{
+    if (PyErr_Occurred())
+    {
+        SWIG_fail;
+    }
+    if (!$1)
+    {
+        Py_INCREF(Py_None);
+        $result = Py_None;
+    }
+    else
     {
         $result = PyTuple_New(4);
         int resNum = $1->GetResultNum();
@@ -101,6 +111,83 @@ struct PyBufferHolder
 
     bool shouldRelease;
 };
+
+struct PyFilterCallable
+{
+    std::shared_ptr<PyObject> m_callable;
+
+    explicit PyFilterCallable(PyObject* obj)
+        : m_callable(obj, [](PyObject* p) {
+              if (p != nullptr && Py_IsInitialized())
+              {
+                  PyGILState_STATE gstate = PyGILState_Ensure();
+                  Py_DECREF(p);
+                  PyGILState_Release(gstate);
+              }
+          })
+    {
+        Py_INCREF(obj);
+    }
+
+    bool operator()(const SPTAG::ByteArray& meta) const
+    {
+        PyGILState_STATE gstate = PyGILState_Ensure();
+        if (PyErr_Occurred())
+        {
+            PyGILState_Release(gstate);
+            return false;
+        }
+        const char* rawPtr = (meta.Data() != nullptr) ? reinterpret_cast<const char*>(meta.Data()) : "";
+        PyObject* arg = PyBytes_FromStringAndSize(rawPtr, static_cast<Py_ssize_t>(meta.Length()));
+        if (arg == nullptr)
+        {
+            PyGILState_Release(gstate);
+            return false;
+        }
+        PyObject* res = PyObject_CallFunctionObjArgs(m_callable.get(), arg, NULL);
+        Py_DECREF(arg);
+        if (res == nullptr)
+        {
+            PyGILState_Release(gstate);
+            return false;
+        }
+        int truthy = PyObject_IsTrue(res);
+        Py_DECREF(res);
+        PyGILState_Release(gstate);
+        return truthy > 0;
+    }
+};
+%}
+
+%typemap(typecheck, precedence=SWIG_TYPECHECK_STRING) ByteArray
+%{
+#if (PY_VERSION_HEX >= 0x03030000)
+    $1 = (PyBytes_Check($input) || PyObject_CheckBuffer($input) || PyUnicode_Check($input)) ? 1 : 0;
+#else
+    $1 = (PyBytes_Check($input) || PyObject_CheckBuffer($input)) ? 1 : 0;
+#endif
+%}
+
+%typemap(typecheck, precedence=SWIG_TYPECHECK_POINTER) std::function<bool(const SPTAG::ByteArray&)>
+%{
+    $1 = ($input == Py_None || PyCallable_Check($input)) ? 1 : 0;
+%}
+
+%typemap(in) std::function<bool(const SPTAG::ByteArray&)>
+%{
+    if ($input == Py_None)
+    {
+        $1 = nullptr;
+    }
+    else if (PyCallable_Check($input))
+    {
+        $1 = PyFilterCallable($input);
+    }
+    else
+    {
+        PyErr_SetString(PyExc_TypeError, "Expected a Python callable or None for filter function.");
+        SWIG_fail;
+    }
 %}
 
 %typemap(in) ByteArray (PyBufferHolder bufferHolder)

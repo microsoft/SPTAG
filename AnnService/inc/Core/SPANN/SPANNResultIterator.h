@@ -40,18 +40,23 @@ namespace SPTAG
 			virtual std::shared_ptr<QueryResult> Next(int batch)
 			{
                 LayerReadLock context(m_spannIndex->m_layerMutex, m_topologyLock.owns_lock(), true);
-				if (m_queryResult == nullptr) {
-					m_queryResult = std::make_unique<QueryResult>(m_target, batch, true);
+				if (batch <= 0) {
+					return std::make_shared<QueryResult>(m_target, 0, m_withMeta, m_withVec);
 				}
-				else if (batch <= m_queryResult->GetResultNum()) {
-					m_queryResult->SetResultNum(batch);
+				if (m_queryResult == nullptr || batch > m_queryResultCapacity ||
+					m_queryResult->WithMeta() != m_withMeta || m_queryResult->WithVec() != m_withVec) {
+					m_queryResult = std::make_unique<QueryResult>(m_target, batch, m_withMeta, m_withVec);
+					m_queryResultCapacity = batch;
 				}
 				else {
-					batch = m_queryResult->GetResultNum();
+					m_queryResult->SetResultNum(batch);
 				}
 
 			     m_queryResult->Reset();
-				 if (m_workspace == nullptr) return m_queryResult;
+				 if (m_workspace == nullptr || m_extraWorkspace == nullptr) {
+					 m_queryResult->SetResultNum(0);
+					 return m_queryResult;
+				 }
 
 				 int resultCount = 0;
 			     m_errorCode = m_spannIndex->SearchIndexIterative(*m_headQueryResult, *m_queryResult,
@@ -76,6 +81,14 @@ namespace SPTAG
 			virtual ErrorCode GetErrorCode()
 			{
                 return m_errorCode;
+			}
+
+			void SetDistanceUpperBound(float p_upperBound) override
+			{
+				if (m_extraWorkspace != nullptr)
+				{
+					m_extraWorkspace->m_distanceUpperBound = p_upperBound;
+				}
 			}
 
 			virtual void Close()

@@ -2357,7 +2357,7 @@ namespace SPTAG::SPANN {
                     char* vectorInfo = p_postingListFullData + i * m_vectorInfoSize;
                     SizeType vectorID = *(reinterpret_cast<SizeType*>(vectorInfo));
 
-                    if (vectorID < 0 || vectorID >= m_versionMap->Count())
+                    if (vectorID < 0 || (isTiKV && vectorID >= m_versionMap->Count()) || vectorID >= m_opt->m_maxID)
                         return ErrorCode::Key_OverFlow;
                     if (p_exWorkSpace->Deduper().CheckAndSet(vectorID))
                         continue;

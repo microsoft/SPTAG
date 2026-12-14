@@ -353,8 +353,9 @@ template <typename T> ErrorCode Index<T>::SearchIndex(QueryResult &p_query, bool
 }
 
 template <typename T>
-std::shared_ptr<ResultIterator> Index<T>::GetIterator(const void *p_target, bool p_searchDeleted,  std::function<bool(const ByteArray&)> p_filterFunc, int p_maxCheck) const
+std::shared_ptr<ResultIterator> Index<T>::GetIterator(const void *p_target, bool p_searchDeleted, std::function<bool(const ByteArray&)> p_filterFunc, int p_maxCheck, int p_maxPostingLimit) const
 {
+    (void)p_maxPostingLimit;
     SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "ITERATIVE NOT SUPPORT FOR KDT");
     return nullptr;
 }
@@ -396,8 +397,13 @@ template <typename T> std::unique_ptr<COMMON::WorkSpace> Index<T>::RentWorkSpace
 
 template <typename T>
 ErrorCode Index<T>::SearchIndexWithFilter(QueryResult &p_query, std::function<bool(const ByteArray &)> filterFunc,
-                                          int maxCheck, bool p_searchDeleted) const
+                                          int maxCheck, bool p_searchDeleted, int maxPostingLimit) const
 {
+    (void)maxPostingLimit;
+    if (filterFunc == nullptr && maxCheck <= 0)
+    {
+        return SearchIndex(p_query, p_searchDeleted);
+    }
     SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Not Support Filter on KDT Index!\n");
     return ErrorCode::Fail;
 }

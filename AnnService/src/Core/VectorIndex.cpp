@@ -601,6 +601,56 @@ ErrorCode VectorIndex::SearchIndex(const void *p_vector, int p_vectorCount, int 
     return ErrorCode::Success;
 }
 
+ErrorCode VectorIndex::SearchIndexWithFilter(const void *p_vector, int p_vectorCount, int p_neighborCount,
+                                             bool p_withMeta, BasicResult *p_results,
+                                             std::function<bool(const ByteArray &)> p_filterFunc,
+                                             int p_maxCheck, int p_maxPostingLimit) const
+{
+    if (p_vectorCount <= 0 || p_neighborCount <= 0)
+        return ErrorCode::Success;
+    if (p_vector == nullptr || p_results == nullptr)
+        return ErrorCode::EmptyData;
+    size_t vectorSize = m_pQuantizer
+                            ? (m_pQuantizer->GetEnableADC() ? m_pQuantizer->ReconstructSize()
+                                                            : m_pQuantizer->QuantizeSize())
+                            : GetValueTypeSize(GetVectorValueType()) * GetFeatureDim();
+    std::vector<std::thread> mythreads;
+    int maxthreads = (std::max)(1, static_cast<int>(std::thread::hardware_concurrency()));
+    maxthreads = (std::min)(maxthreads, p_vectorCount);
+    mythreads.reserve(maxthreads);
+    std::atomic_size_t sent(0);
+    std::atomic<int> firstErr(static_cast<int>(ErrorCode::Success));
+    for (int tid = 0; tid < maxthreads; tid++)
+    {
+        mythreads.emplace_back([&]() {
+            while (true)
+            {
+                size_t i = sent.fetch_add(1);
+                if (i < static_cast<size_t>(p_vectorCount))
+                {
+                    QueryResult res((const char *)p_vector + i * vectorSize, p_neighborCount, p_withMeta,
+                                    p_results + i * p_neighborCount);
+                    ErrorCode ret = SearchIndexWithFilter(res, p_filterFunc, p_maxCheck, false, p_maxPostingLimit);
+                    if (ret != ErrorCode::Success)
+                    {
+                        int expected = static_cast<int>(ErrorCode::Success);
+                        firstErr.compare_exchange_strong(expected, static_cast<int>(ret));
+                    }
+                }
+                else
+                {
+                    return;
+                }
+            }
+        });
+    }
+    for (auto &t : mythreads)
+    {
+        t.join();
+    }
+    return static_cast<ErrorCode>(firstErr.load());
+}
+
 ErrorCode VectorIndex::AddIndex(std::shared_ptr<VectorSet> p_vectorSet, std::shared_ptr<MetadataSet> p_metadataSet,
                                 bool p_withMetaIndex, bool p_normalized)
 {

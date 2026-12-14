@@ -207,6 +207,7 @@ namespace SPTAG {
 
             // Iterative
             int m_headBatch;
+            int m_filterPostingLimit;
             int m_asyncAppendQueueSize;
             bool m_allowZeroReplica;
 

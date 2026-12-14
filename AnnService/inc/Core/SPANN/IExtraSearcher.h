@@ -559,6 +559,12 @@ namespace SPTAG {
 
             int m_loadedPostingNum = 0;
 
+            int m_monoPostingTarget = 0;
+
+            int m_maxPostingLimit = 0;
+
+            float m_distanceUpperBound = MaxDist;
+
             bool m_iteratorHeadInitialized = false;
 
             struct IteratorLayerState
