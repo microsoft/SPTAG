@@ -43,7 +43,7 @@ public:
 
     std::string m_outputFile;
 
-    SPTAG::DistCalcMethod m_distCalcMethod;
+    SPTAG::DistCalcMethod m_distCalcMethod = SPTAG::DistCalcMethod::L2;
 
     std::string m_outputFullVecFile;
 

@@ -25,7 +25,7 @@ namespace SPTAG
         public:
             PQQuantizer();
 
-            PQQuantizer(DimensionType NumSubvectors, int KsPerSubvector, DimensionType DimPerSubvector, bool EnableADC, std::unique_ptr<T[]>&& Codebooks);
+            PQQuantizer(DimensionType NumSubvectors, int KsPerSubvector, DimensionType DimPerSubvector, bool EnableADC, std::unique_ptr<T[]>&& Codebooks, DistCalcMethod distCalcMethod = DistCalcMethod::L2);
 
             ~PQQuantizer();
 
@@ -88,7 +88,7 @@ namespace SPTAG
             DimensionType m_DimPerSubvector;
             int m_BlockSize;
             bool m_EnableADC;
-            DistCalcMethod m_distCalcMethod;
+            DistCalcMethod m_distCalcMethod = DistCalcMethod::L2;
             const int m_base = COMMON::Utils::GetBase<T>() * COMMON::Utils::GetBase<T>();
 
             inline int m_DistIndexCalc(int i, int j, int k) const;
@@ -99,12 +99,12 @@ namespace SPTAG
         };
 
         template <typename T>
-        PQQuantizer<T>::PQQuantizer() : m_NumSubvectors(0), m_KsPerSubvector(0), m_DimPerSubvector(0), m_BlockSize(0), m_EnableADC(false)
+        PQQuantizer<T>::PQQuantizer() : m_NumSubvectors(0), m_KsPerSubvector(0), m_DimPerSubvector(0), m_BlockSize(0), m_EnableADC(false), m_distCalcMethod(DistCalcMethod::L2)
         {
         }
 
         template <typename T>
-        PQQuantizer<T>::PQQuantizer(DimensionType NumSubvectors, int KsPerSubvector, DimensionType DimPerSubvector, bool EnableADC, std::unique_ptr<T[]>&& Codebooks) : m_NumSubvectors(NumSubvectors), m_KsPerSubvector(KsPerSubvector), m_DimPerSubvector(DimPerSubvector), m_BlockSize(KsPerSubvector* KsPerSubvector), m_codebooks(std::move(Codebooks)), m_EnableADC(EnableADC)
+        PQQuantizer<T>::PQQuantizer(DimensionType NumSubvectors, int KsPerSubvector, DimensionType DimPerSubvector, bool EnableADC, std::unique_ptr<T[]>&& Codebooks, DistCalcMethod distCalcMethod) : m_NumSubvectors(NumSubvectors), m_KsPerSubvector(KsPerSubvector), m_DimPerSubvector(DimPerSubvector), m_BlockSize(KsPerSubvector* KsPerSubvector), m_EnableADC(EnableADC), m_distCalcMethod(distCalcMethod), m_codebooks(std::move(Codebooks))
         {
             InitializeDistanceTables();
         }
