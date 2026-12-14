@@ -1,0 +1,329 @@
+# RaBitQ 4-Bit Inner-Product Indexing and Rerank Guide (`256D Int8`)
+
+This guide specifies the end-to-end workflow, mathematical invariants, binary layouts, and configuration parameters for building and serving **RaBitQ 4-bit** SPANN / SPFresh indexes on `256D Int8` semantic embeddings under `DistCalcMethod=InnerProduct` with **4× oversampling and full-precision rerank (`Recall10@40`)**.
+
+---
+
+## 1. End-to-End Architecture Overview
+
+The pipeline consists of four stages that preserve the original unshifted `InnerProduct` Ground Truth while reducing SSD index footprint by **40%–44%** and disk read latency by **~47%**:
+
+1. **Origin Translation (`center_vectors.py`)**: Translates base `Int8` embeddings by subtracting the per-dimension corpus mean $c \in \mathbb{Z}^{256}$:
+   $$x' = \mathrm{clip}(x - c,\; -128,\; 127)$$
+   Under `InnerProduct`, $\langle q, x - c \rangle = \langle q, x \rangle - \langle q, c \rangle$. Because $-\langle q, c \rangle$ is constant across all base vectors $x$ for a given query $q$, the exact Top-$K$ ranking over $x'$ matches the unshifted `InnerProduct` Ground Truth while centering the point cloud at the origin for balanced tree partitioning, RNG graph pruning, and residual quantization.
+2. **RaBitQ 4-Bit v5 Rotated Global Encoding (`quantizer`)**: Scales vectors to unit-sphere `Float32` ($v = x' / 127.0$, $q_f = q / 127.0$), trains a deterministic $256 \times 256$ Haar orthogonal rotation matrix $R$ ($R R^\top = I_{256}$) and rotated centroid $\mu = \mathbb{E}[v R^\top]$ on `1,000,000` base samples, and encodes each rotated residual $r = v R^\top - \mu$ into a **`152`-byte** compact record (`128 B` packed 4-bit RaBitQ+ codes + `24 B` floating-point estimator factors).
+3. **Hybrid SPANN / SPFresh Construction (`Random` Head Sampling + Full-Precision `Int8` `BuildHead` + Quantized Code Swap + `BuildSSDIndex`)**:
+   - **Stage 3a (`SelectHead=Random` + `Int8` `BuildHead`)**: Samples `Ratio = 0.2` head IDs uniformly at random (`ChaCha8Rng(5489)` streaming pass) from the centered `Int8` corpus and builds the in-memory BKT head graph (`tree.bin` + `graph.bin`) using exact `Int8` SIMD inner-product distances, yielding both faster head construction and higher graph routing accuracy.
+   - **Stage 3b (Head Vector Code Swap)**: Replaces `HeadIndex/vectors.bin` with the corresponding `152 B` RaBitQ 4-bit codewords indexed by `SPTAGHeadVectorIDs.bin`, copies `rabitq_b4_model.bin` to `HeadIndex/quantizer.bin`, and sets `ValueType=UInt8` and `[Quantizer]` in `HeadIndex/indexloader.ini`.
+   - **Stage 3c (`BuildSSDIndex`)**: Assigns all `N` RaBitQ 4-bit base codewords across the quantized `HeadIndex` using direct stored-code-to-ADC lookup tables (`prepare_stored_code_query`) and RNG pruning, then writes `EnableADC=true`, `ResultNum=40`, and `SpdkBatchSize` into `indexloader.ini`.
+4. **Asymmetric Querying (`ADC`) + Top-40 Rerank (`Recall10@40`)**: Online search rotates the raw query once ($q_r = q_f R^\top$), precomputes query-only scalar factors (`1,036 B` ADC buffer), routes `MaxCheck = 32,768` head nodes to select `SearchInternalResultNum = 256` SSD postings via `O_DIRECT + libaio`, scores packed 4-bit entries directly with SIMD `ip_fx_u4`, and returns **Top-40 (`SearchK=40`)** candidate IDs. An external forward store fetches those `40` raw `256 B` vectors and computes exact $\langle q, x \rangle$ to emit the final **Top-10**.
+
+---
+
+## 2. Binary Record Layouts & Storage Accounting (`D = 256`)
+
+For `D = 256` (`padded_dimension = 256`, multiple of `64`) and `bits = 4`, the IP-capable **RaBitQ v5** global model produces the following exact byte widths:
+
+| Component | Formula (`D = 256, bits = 4`) | Byte Size | Notes |
+| :--- | :--- | :---: | :--- |
+| **Packed 4-bit Codeword** | `256 × 4 / 8` | `128 B` | `1` sign bit + `3` magnitude bits per rotated dimension |
+| **Estimator Factors (`6 × f32`)** | `(f_add, f_rescale, f_error, delta, vl, ip_add)` | `24 B` | Stored contiguously after the `128 B` packed codeword |
+| **Encoded `.u8bin` Row** | `128 + 24` (`num_subvectors = 152`) | **`152 B`** | Stored in SPTAG `DEFAULT` container (`[count:i32][152:i32][payload]`) |
+| **SPANN SSD Posting Entry** | `VID (4 B) + Version (1 B) + Code (152 B)` | **`157 B`** | `40%` smaller than unquantized `Int8` (`261 B` / entry) |
+| **RaBitQ Model File (`.bin`)** | `2 B prefix + 24 B header + (256 + 256²) × 4 B` | **`263,194 B`** | `~258 KiB`; holds `centroid` (`1 KiB`) + `rotation` (`256 KiB`) |
+| **ADC Query Buffer (Runtime)** | `(256 + 2 + 1) × 4 B` | **`1,036 B`** | Prepared once per query (`rotated_q` + `k1xsumq` + `centroid_dot`) |
+
+### Disk & Memory Footprint Scaling (`Ratio = 0.2`, `NeighborhoodSize = 64`)
+
+| Representation & Setting | Entry Bytes | **10M Measured `HeadIndex`** | **10M Measured `Postings`** | **10M Total Disk** | **213.2M Full-Scale Disk** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Unquantized `Int8` (`64 / 12 / 12`)** | `261 B` | `1.00 GiB` | `~35–39 GiB` | `~36–40 GiB` | `~770 GiB` |
+| **Unquantized `Int8` (`64 / 16 / 16`)** | `261 B` | `1.00 GiB` | `~45 GiB` | `~46 GiB` | `~960 GiB` |
+| **RaBitQ `4-bit` (`64 / 12 / 12`)** | `157 B` | **`821 MiB`** | **`20 GiB`** | **`22 GiB`** | **`~468 GiB`** |
+| **RaBitQ `4-bit` (`64 / 16 / 16`)** | `157 B` | **`821 MiB`** | **`24 GiB`** | **`26 GiB`** | **`~554 GiB`** |
+
+---
+
+## 3. Step-by-Step Workflow
+
+### Step 1: Center Base `Int8` Vectors by Plain Mean
+
+Compute the corpus mean `center.bin` (`256` signed `int8` bytes) and shift the base vectors without `--norm_center` and without `--norm`. Leave query files and Ground-Truth files unshifted:
+
+```bash
+python3 Tools/preprocessing/center_vectors.py \
+  /path/to/raw_base_vectors.i8bin \
+  /path/to/center.bin \
+  /path/to/plain_centered_base.i8bin
+```
+
+### Step 2: Convert Queries to Unit-Scale `Float32` and Train / Encode RaBitQ 4-Bit
+
+Scale the raw `Int8` queries by `1.0 / 127.0` into SPTAG `DEFAULT` `Float32` format (`[count: i32][dim: i32][float32 payload]`):
+
+```bash
+python3 - <<'PY'
+import struct, numpy as np
+
+inv = np.float32(1.0 / 127.0)
+with open("/path/to/raw_queries.i8bin", "rb") as fin, \
+     open("/path/to/queries_unit.fbin", "wb") as fout:
+    nq, dim = struct.unpack("<II", fin.read(8))
+    q_f32 = np.frombuffer(fin.read(nq * dim), dtype=np.int8).astype(np.float32) * inv
+    fout.write(struct.pack("<ii", nq, dim) + q_f32.tobytes())
+PY
+```
+
+Train the 4-bit RaBitQ `InnerProduct` model on `1,000,000` vectors and encode `plain_centered_base.i8bin` directly in streaming `1M`-vector batches (`Int8` inputs are converted in memory per batch via `x / 127.0`, requiring zero intermediate `Float32` base file on disk):
+
+```bash
+target/release/quantizer \
+  -d 256 -v Int8 -f DEFAULT -t 80 \
+  -i /path/to/plain_centered_base.i8bin \
+  -o /path/to/base_rabitq_b4.u8bin \
+  -q RaBitQ --bits 4 --dist InnerProduct --train-samples 1000000 \
+  -oq /path/to/rabitq_b4_model.bin
+```
+
+*(Note: If your source base vectors are already `Float32`, pass `-v Float -i /path/to/base.fbin`; if running the legacy C++ `Release/quantizer` binary which only accepts `Float`, convert `.i8bin` to `.fbin` via `/ 127.0` first.)*
+
+> **Model & Code Pairing Rule**: `rabitq_b4_model.bin` stores the random orthogonal matrix $R$ and rotated centroid $\mu$ used to pack `base_rabitq_b4.u8bin`. Keep each `.u8bin` file paired with the exact `rabitq_b4_model.bin` produced in the same training run.
+
+### Step 3: Build SPANN Index (`Random` + `Int8` `BuildHead` -> Swap Quantized Codes -> `BuildSSDIndex`)
+
+Index construction runs in three deterministic sub-steps:
+
+#### Step 3.1: `SelectHead=Random` and Full-Precision `Int8` `BuildHead`
+
+Save `head_int8.ini` to select `Ratio = 0.2` head vectors and build the BKT head graph directly on `plain_centered_base.i8bin` (`BuildSSDIndex` disabled):
+
+```ini
+[Base]
+ValueType=Int8
+DistCalcMethod=InnerProduct
+IndexAlgoType=BKT
+Dim=256
+VectorPath=/path/to/plain_centered_base.i8bin
+VectorType=DEFAULT
+IndexDirectory=/path/to/spann_rabitq4_idx
+
+[SelectHead]
+isExecute=true
+SelectHeadType=Random
+Ratio=0.2
+NumberOfThreads=80
+
+[BuildHead]
+isExecute=true
+NeighborhoodSize=64
+RefineIterations=2
+BKTLambdaFactor=100.0
+AddCountForRebuild=10000
+MaxCheck=8192
+NumberOfThreads=80
+
+[BuildSSDIndex]
+isExecute=false
+BuildSsdIndex=false
+```
+
+Execute `ssdserving`:
+
+```bash
+target/release/ssdserving /path/to/head_int8.ini
+```
+
+#### Step 3.2: Swap `HeadIndex/vectors.bin` to RaBitQ 4-Bit Codes
+
+Stream `base_rabitq_b4.u8bin` along the sorted IDs in `SPTAGHeadVectorIDs.bin` to write the quantized `HeadIndex/vectors.bin`, copy `rabitq_b4_model.bin` to `HeadIndex/quantizer.bin`, and update `HeadIndex/indexloader.ini`:
+
+```bash
+python3 - <<'PY'
+import numpy as np, shutil, struct
+
+idx_dir = "/path/to/spann_rabitq4_idx"
+b4_path = "/path/to/base_rabitq_b4.u8bin"
+model_path = "/path/to/rabitq_b4_model.bin"
+
+with open(f"{idx_dir}/SPTAGHeadVectorIDs.bin", "rb") as fh:
+    h_cnt, _ = struct.unpack("<ii", fh.read(8))
+    hids = np.frombuffer(fh.read(h_cnt * 4), dtype=np.int32)
+
+with open(b4_path, "rb") as fb, open(f"{idx_dir}/HeadIndex/vectors.bin", "wb") as fout:
+    n_rows, qdim = struct.unpack("<ii", fb.read(8))
+    fout.write(struct.pack("<ii", h_cnt, qdim))
+    chunk_rows = 1_048_576
+    pos = 0
+    sel_i = 0
+    while pos < n_rows and sel_i < h_cnt:
+        take = min(chunk_rows, n_rows - pos)
+        buf = np.frombuffer(fb.read(take * qdim), dtype=np.uint8).reshape(take, qdim)
+        end_pos = pos + take
+        next_i = int(np.searchsorted(hids, end_pos, side="left"))
+        if next_i > sel_i:
+            fout.write(buf[hids[sel_i:next_i] - pos].tobytes())
+            sel_i = next_i
+        pos = end_pos
+
+shutil.copy2(model_path, f"{idx_dir}/HeadIndex/quantizer.bin")
+
+ini_path = f"{idx_dir}/HeadIndex/indexloader.ini"
+txt = open(ini_path, "r", encoding="utf-8").read().replace("ValueType=Int8", "ValueType=UInt8")
+if "[Quantizer]" not in txt:
+    txt = "[Quantizer]\nQuantizerFilePath=quantizer.bin\n\n" + txt
+open(ini_path, "w", encoding="utf-8").write(txt)
+PY
+```
+
+#### Step 3.3: Build SSD Postings on All RaBitQ 4-Bit Vectors (`RebuildSSDOnly=true`)
+
+Save `build_ssd.ini` (keep `[BuildSSDIndex] MaxCheck=8192` and `InternalResultNum=128` during construction for fast posting assignment; query-time `MaxCheck=32768` and `SearchInternalResultNum=256` are applied during evaluation):
+
+```ini
+[Benchmark]
+VectorPath=/path/to/base_rabitq_b4.u8bin
+QueryPath=/path/to/queries_unit.fbin
+TruthPath=/path/to/unshifted_ip_truth_k10.bin
+QuantizerFilePath=/path/to/rabitq_b4_model.bin
+IndexPath=/path/to/spann_rabitq4_idx
+OutputFile=/path/to/build_output.json
+ValueType=Float
+Dimension=256
+BaseVectorCount=213188895
+InsertVectorCount=0
+DeleteVectorCount=0
+BatchNum=1
+TopK=10
+SearchK=40
+NumBuildThreads=80
+NumSearchThreads=32
+NumInsertThreads=16
+NumQueries=3000
+DistMethod=InnerProduct
+Rebuild=false
+RebuildSSDOnly=true
+Layers=1
+
+[BuildSSDIndex]
+Storage=FILEIO
+NumberOfThreads=80
+ReplicaCount=16
+PostingPageLimit=16
+SearchPostingPageLimit=16
+BufferLength=16
+InternalResultNum=128
+SearchInternalResultNum=256
+SpdkBatchSize=256
+EnableADC=true
+LatencyLimit=50
+AppendThreadNum=48
+MaxCheck=8192
+MaxSizeGB=680
+StartFileSizeGB=500
+GrowthFileSizeGB=20
+ShareDB=true
+DisableCheckpoint=true
+DistributedVersionMap=false
+SearchCheckVersionMapOnlyLayer0=true
+```
+
+Run `SPTAGTest` to build the SSD postings against the swapped quantized `HeadIndex`:
+
+```bash
+BENCHMARK_CONFIG=/path/to/build_ssd.ini \
+BENCHMARK_OUTPUT=/path/to/build_output.json \
+  target/release/SPTAGTest --run_test=SPFreshTest/BenchmarkFromConfig
+```
+
+To evaluate all query sets at `MaxCheck=32768, SearchInternalResultNum=256` against the completed index, set `Rebuild=false`, `RebuildSSDOnly=false`, and `[BuildSSDIndex] MaxCheck=32768` (`SearchInternalResultNum=256, SpdkBatchSize=256`), pointing `QueryPath`, `TruthPath`, `NumQueries`, and `OutputFile` to each query set.
+
+### Step 4: Online Full-Precision Rerank (`Top-40 -> Top-10`)
+
+In production serving, `SpannIndex::search_index` returns `SearchK = 40` candidate `VID`s ranked by asymmetric 4-bit RaBitQ inner-product estimates. Fetch the `40` raw `256 B` `Int8` vectors from your forward store / KV table and rerank by exact integer dot product against the raw `Int8` query:
+
+```python
+def rerank_top40_to_top10(raw_query_i8, candidate_vids_40, forward_store):
+    """
+    raw_query_i8: int8[256] (unshifted raw query)
+    candidate_vids_40: list[int] of up to 40 VIDs from RaBitQ 4-bit SPANN search
+    forward_store: lookup returning raw unshifted (or plain-centered) int8[256] per VID
+    """
+    q_i32 = raw_query_i8.astype("int32")
+    scored = []
+    for vid in candidate_vids_40:
+        if vid < 0:
+            continue
+        vec_i32 = forward_store.get_int8_vector(vid).astype("int32")
+        exact_dot = int(q_i32 @ vec_i32)
+        scored.append((exact_dot, vid))
+    # Larger dot product wins; break ties by smaller VID
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [vid for _, vid in scored[:10]]
+```
+
+Because `40 × 256 B = 10 KiB` of exact SIMD dot products takes `< 2 µs` on CPU, `Recall10@40` reported by `SPTAGTest` directly measures the exact post-rerank `Recall@10` once the 40 raw vectors are retrieved.
+
+---
+
+## 4. Measured 10M Benchmark Reference (`FBV9 A` 10M + `GLAPI` 3,000 Queries)
+
+* **Host**: Dual Intel Xeon Gold 6530 (`128` logical cores, AVX-512), `125 GiB` DDR5, PCIe Gen4 NVMe (`O_DIRECT + libaio`)
+* **Fixed Search Settings**: `Layers=1`, `DistMethod=InnerProduct`, `MaxCheck=8192`, `SearchInternalResultNum=128`, `SpdkBatchSize=128`, `NumSearchThreads=32`, evaluated against exact unshifted `GLAPI` (`3,000` queries) `InnerProduct` `TopK=10` Ground Truth.
+
+| Mode | `[BuildHead]` / `[BuildSSDIndex]` (`nb/rep/pg`) | Metric | **Recall** | **Mean** (ms) | **P50 / P95 / P99** (ms) | **QPS** (32T) | `Head / Disk / Comp` (ms) | **10M Disk (`Head` + `Post`)** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Unquantized `Int8`** | `64 / 12 / 12` | `R10@10` | `0.8246` | `25.26` | `25.48 / 29.30 / 31.71` | `1,248` | `2.28 / 21.72 / 1.24` | `~36–40 GiB` |
+| **Unquantized `Int8`** | `64 / 16 / 16` | `R10@10` | **`0.8483`** | `28.25` | `28.52 / 33.99 / 37.14` | `1,110` | `2.33 / 24.18 / 1.72` | `~46 GiB` |
+| **RaBitQ `2-bit`** | `64 / 12 / 12` | `R10@40` | `0.7372` | `13.24` | `13.29 / 15.64 / 17.31` | `2,369` | `2.50 / 8.43 / 2.29` | `15 GiB` (`686M + 14G`) |
+| **RaBitQ `4-bit`** | `64 / 12 / 12` | `R10@40` | **`0.8136`** | **`16.84`** | `16.88 / 20.38 / 22.33` | **`1,864`** | `3.17 / 11.21 / 2.43` | **`22 GiB`** (`821M + 20G`) |
+| **RaBitQ `4-bit`** | `64 / 16 / 16` | `R10@40` | **`0.8385`** | **`19.29`** | `19.45 / 23.26 / 26.24` | **`1,622`** | `3.30 / 12.98 / 3.00` | **`26 GiB`** (`821M + 24G`) |
+
+---
+
+## 5. Measured Full-Scale `213.2M` Results (`FBV9 A` `213,188,895` Vectors, All 5 Query Sets)
+
+* **Measured Disk Sizes**:
+  * **Unquantized `Int8 64/12/12`** (3×SATA RAID0, 40c): **`793 GiB`** (`HeadIndex = 22 GiB` + `Postings = ~771 GiB`)
+  * **RaBitQ `4-bit 64/16/16`** (PCIe Gen4 NVMe, 128c): **`536 GiB`** (`HeadIndex = 18 GiB` + `Postings = 501 GiB` + `17 GiB` block/meta)
+
+### 5.1 Five-Query-Set Comparison (`MaxCheck = 8192`, `SIR = 128`, `SpdkBatchSize = 128`, `32` Search Threads)
+
+| Query Set | Queries | **Unquantized `Int8` (`64/12/12`) `R10@10`** | **RaBitQ `4-bit` (`64/16/16`) `R10@40`** | **RaBitQ4 Mean** (ms) | **P50 / P95 / P99** (ms) | **QPS** (32T) | **`Head / Disk / Comp`** (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`GLAPI`** *(Hardest)* | `3,000` | `0.7762` | **`0.7806`** | `21.97` | `21.83 / 29.15 / 32.28` | `1,418` | `4.09 / 13.51 / 4.36` |
+| **`BC`** *(Hard)* | `1,988` | `0.7930` | `0.7692` | `22.41` | `22.25 / 29.98 / 32.88` | `1,261` | `3.89 / 14.21 / 4.30` |
+| **`SBC5K`** *(Core)* | `5,000` | `0.9346` | **`0.9147`** | `19.19` | `18.71 / 24.73 / 28.92` | `1,381` | `4.30 / 11.16 / 3.72` |
+| **`DQA`** *(Easy)* | `2,000` | `0.9600` | **`0.9558`** | `19.66` | `19.63 / 26.11 / 30.12` | `1,571` | `3.22 / 12.79 / 3.64` |
+| **`AAO`** *(Domain)* | `1,761` | `0.9346` | **`0.9274`** | `21.06` | `21.11 / 27.71 / 31.01` | `1,454` | `3.21 / 13.85 / 3.99` |
+| **Weighted Total** | `13,749` | **`0.8833`** | **`0.8720`** | — | — | — | — |
+
+### 5.2 Scaling Query-Time `MaxCheck` and `SIR` (`128` vs `256`) at `213.2M` (`GLAPI`)
+
+At `213.2M` (`~43.8M` head nodes), scaling `MaxCheck` (`16,384` / `32,768`) and `SIR = 256` exceeds the `0.86` `GLAPI` recall target on both indexes (**`0.8750`** on `RaBitQ 4-bit 64/16/16` and **`0.8671`** on `Unquantized Int8 64/12/12`):
+
+| Mode & Setting | Query `MaxCheck` | `SIR` (`bs`) | **`GLAPI` Recall** | **Mean** (ms) | **P50 / P95 / P99** (ms) | **QPS** (32T) | `Head / Disk / Comp` (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **RaBitQ `4-bit` (`64/16/16`, NVMe)** | `8,192` | `128` (`128`) | `0.7806` (`R10@40`) | `21.97` | `21.83 / 29.15 / 32.28` | `1,418` | `4.09 / 13.51 / 4.36` |
+| **RaBitQ `4-bit` (`64/16/16`, NVMe)** | `16,384` | `128` (`128`) | `0.8143` (`R10@40`) | `23.05` | `22.49 / 32.03 / 36.57` | `1,302` | `7.23 / 10.93 / 4.89` |
+| **RaBitQ `4-bit` (`64/16/16`, NVMe)** | `32,768` | `128` (`128`) | `0.8323` (`R10@40`) | `31.87` | `31.82 / 43.11 / 46.37` | `940` | `13.54 / 11.81 / 6.50` |
+| **RaBitQ `4-bit` (`64/16/16`, NVMe)** | **`16,384`** | **`256`** (`128`) | **`0.8531`** (`R10@40`) | **`45.37`** | `46.61 / 62.44 / 66.55` | **`669`** | `7.74 / 28.14 / 9.46` |
+| **RaBitQ `4-bit` (`64/16/16`, NVMe)** | **`16,384`** | **`256`** (`256`) | **`0.8531`** (`R10@40`) | `46.65` | `49.09 / 66.39 / 70.07` | `658` | `6.78 / 28.64 / 11.21` |
+| **RaBitQ `4-bit` (`64/16/16`, NVMe)** | **`32,768`** | **`256`** (`256`) | **`0.8750`** (`R10@40`) | **`54.04`** | `56.34 / 74.71 / 78.96` | **`548`** | `13.70 / 27.76 / 12.56` |
+| **Unquantized `Int8` (`64/12/12`, RAID0)** | `8,192` | `128` (`128`) | `0.7762` (`R10@10`) | `73.34` | `73.35 / 93.88 / 105.52` | `428` | `1.96 / 69.88 / 1.49` |
+| **Unquantized `Int8` (`64/12/12`, RAID0)** | `16,384` | `128` (`128`) | `0.8083` (`R10@10`) | `71.79` | `71.96 / 90.89 / 99.67` | `438` | `3.81 / 66.45 / 1.52` |
+| **Unquantized `Int8` (`64/12/12`, RAID0)** | `32,768` | `128` (`128`) | `0.8263` (`R10@10`) | `72.47` | `72.79 / 90.53 / 99.17` | `432` | `8.13 / 62.67 / 1.65` |
+| **Unquantized `Int8` (`64/12/12`, RAID0)** | **`16,384`** | **`256`** (`256`) | **`0.8472`** (`R10@10`) | `140.98` | `142.44 / 175.79 / 193.45` | `223` | `3.82 / 134.22 / 2.91` |
+| **Unquantized `Int8` (`64/12/12`, RAID0)** | **`32,768`** | **`256`** (`256`) | **`0.8671`** (`R10@10`) | `141.56` | `142.31 / 174.40 / 191.26` | `221` | `7.87 / 130.57 / 3.09` |
+
+### 5.3 Five-Query-Set Overall Summary at `MaxCheck = 32,768, SIR = 256` (`RaBitQ 4-bit 64/16/16`, `213.2M`)
+
+*(Note: `Recall@10` below is post-rerank `Recall10@40`. `SSD Posting Cmps` is `listElementsMean` across the 256 scanned postings; `Total Cmps` adds the `~32,768` in-memory `HeadIndex` routing checks and `40` full-precision rerank dot products.)*
+
+| Query Set | Queries | **Recall@10** (`R10@40`) | **SSD Posting Cmps** | **Total Cmps (`Head + SSD + Rerank`)** | **Mean** (ms) | **P50 / P95 / P99** (ms) | **QPS** (32T) | `Head / Disk / Comp` (ms) |
+| :--- | ---: | :---: | ---: | ---: | :---: | :---: | :---: | :---: |
+| **BC** | `1,988` | `86.57%` | `25,184.1` | **~57,992** | `54.20` | `54.27 / 77.59 / 85.24` | `559` | `17.40 / 25.90 / 10.88` |
+| **GLAPI** | `3,000` | **`87.50%`** | `24,415.5` | **~57,224** | `54.04` | `56.34 / 74.71 / 78.96` | `548` | `13.70 / 27.76 / 12.56` |
+| **SBC5K** | `5,000` | `95.80%` | `21,011.5` | **~53,820** | `44.71` | `43.36 / 63.94 / 75.69` | `674` | `19.09 / 15.28 / 10.32` |
+| **DQA** | `2,000` | `98.16%` | `21,299.6` | **~54,108** | `49.34` | `49.91 / 69.94 / 75.89` | `622` | `13.88 / 24.46 / 10.99` |
+| **AAO** | `1,761` | `96.39%` | `23,105.0` | **~55,913** | `50.80` | `50.31 / 73.70 / 81.19` | `578` | `16.50 / 23.47 / 10.81` |
+| **ALL（全局加权）** | **13,749** | **93.07%** | **22,667.6** | **~55,476** | **49.57** | **49.61 / 70.39 / 78.52** | **610** | — |
