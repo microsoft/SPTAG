@@ -1,4 +1,6 @@
-use crate::Core::Common::workspace::{basic_result_less, prepare_query_quantized_target, query_add_point, query_sort_result};
+use crate::Core::Common::workspace::{
+    basic_result_less, make_query_from_stored_code, query_add_point, query_sort_result,
+};
 use byteorder::{LittleEndian, WriteBytesExt};
 use parking_lot::Mutex;
 use rand::seq::SliceRandom;
@@ -94,7 +96,8 @@ impl Default for Edge {
 }
 
 pub fn sort_selections(selections: &mut [Edge]) {
-    selections.sort_by(|a, b| {
+    use rayon::prelude::*;
+    selections.par_sort_unstable_by(|a, b| {
         a.node
             .cmp(&b.node)
             .then_with(|| a.distance.total_cmp(&b.distance))
@@ -108,7 +111,13 @@ pub trait GraphIndexContext<T: VectorElement>: Sync {
     fn data_block_size(&self) -> SizeType;
     fn data_capacity(&self) -> SizeType;
     fn quantizer(&self) -> Option<Arc<dyn IQuantizer>>;
+    fn needs_raw_query_target(&self) -> bool {
+        true
+    }
     fn dist_between_stored(&self, x: &[T], y: &[T]) -> f32;
+    fn dist_from_prepared_query(&self, prepared_x: &[u8], stored_y: &[T]) -> f32 {
+        self.dist_between_stored(bytemuck::cast_slice(prepared_x), stored_y)
+    }
     fn refine_search(&self, query: &mut QueryResult, search_deleted: bool);
 }
 
@@ -322,7 +331,13 @@ impl NeighborhoodGraph {
         let mut count = 0usize;
         let samples = ctx.samples();
         let dim = samples.cols().max(0) as usize;
+        let quantizer = ctx.quantizer();
         let mut cand_buf = vec![T::zeroed(); dim];
+        let mut existing_prepared: Vec<Option<Vec<u8>>> = if quantizer.is_some() {
+            Vec::with_capacity(out_cap)
+        } else {
+            Vec::new()
+        };
 
         for item in query_results.iter().take(num_results) {
             if count >= out_cap {
@@ -341,18 +356,27 @@ impl NeighborhoodGraph {
                     continue;
                 };
                 let mut good = true;
-                for &existing_vid in &nodes_out[..count] {
-                    let dominated = samples
-                        .with_row(existing_vid, |existing_vec| {
-                            rng_factor * ctx.dist_between_stored(existing_vec, &cand_buf) < item.dist
-                        })
-                        .unwrap_or(false);
+                for (slot_idx, &existing_vid) in nodes_out[..count].iter().enumerate() {
+                    let dominated = if let Some(Some(ref prep)) = existing_prepared.get(slot_idx) {
+                        rng_factor * ctx.dist_from_prepared_query(prep, &cand_buf) < item.dist
+                    } else {
+                        samples
+                            .with_row(existing_vid, |existing_vec| {
+                                rng_factor * ctx.dist_between_stored(existing_vec, &cand_buf)
+                                    < item.dist
+                            })
+                            .unwrap_or(false)
+                    };
                     if dominated {
                         good = false;
                         break;
                     }
                 }
                 if good {
+                    if let Some(ref q) = quantizer {
+                        existing_prepared
+                            .push(q.prepare_stored_code_query(bytemuck::cast_slice(&cand_buf)));
+                    }
                     nodes_out[count] = item.vid;
                     count += 1;
                 }
@@ -490,11 +514,13 @@ impl NeighborhoodGraph {
             return;
         };
         let mut query = if let Some(q) = ctx.quantizer() {
-            let mut rec_bytes = vec![0u8; q.reconstruct_size()];
-            q.reconstruct_vector(bytemuck::cast_slice(&sample_row), &mut rec_bytes);
-            let mut qr = QueryResult::new(&rec_bytes, cef + 1, false);
-            prepare_query_quantized_target(&mut qr, &q);
-            qr
+            make_query_from_stored_code(
+                bytemuck::cast_slice(&sample_row),
+                cef + 1,
+                false,
+                &q,
+                ctx.needs_raw_query_target(),
+            )
         } else {
             QueryResult::new(bytemuck::cast_slice(&sample_row), cef + 1, false)
         };
@@ -857,6 +883,7 @@ impl NeighborhoodGraph {
                     let tasks_ref = &all_tasks;
                     let indices_ref = &all_indices;
                     let knn_ref = &node_knn;
+                    let q_opt = ctx.quantizer();
                     s.spawn(move || {
                         let mut buf_p1 = vec![T::zeroed(); dim];
                         loop {
@@ -877,10 +904,17 @@ impl NeighborhoodGraph {
                                 let p1 = idmap
                                     .and_then(|m| m.get(&raw_p1).copied())
                                     .unwrap_or(raw_p1);
+                                let prep_p1 = q_opt.as_ref().and_then(|q| {
+                                    q.prepare_stored_code_query(bytemuck::cast_slice(&buf_p1))
+                                });
                                 for y in (x + 1)..=end_index {
                                     let raw_p2 = tree_indices[y as usize];
                                     let Some(dist) = samples.with_row(raw_p2, |r2| {
-                                        ctx.dist_between_stored(&buf_p1, r2)
+                                        if let Some(ref prep) = prep_p1 {
+                                            ctx.dist_from_prepared_query(prep, r2)
+                                        } else {
+                                            ctx.dist_between_stored(&buf_p1, r2)
+                                        }
                                     }) else {
                                         continue;
                                     };
@@ -936,6 +970,7 @@ impl NeighborhoodGraph {
                         let leaves_ref = &tpt_leaves;
                         let indices_ref = &tpt_indices;
                         let knn_ref = &node_knn;
+                        let q_opt = ctx.quantizer();
                         s.spawn(move || {
                             let mut buf_p1 = vec![T::zeroed(); dim];
                             loop {
@@ -955,10 +990,17 @@ impl NeighborhoodGraph {
                                     let p1 = idmap
                                         .and_then(|m| m.get(&raw_p1).copied())
                                         .unwrap_or(raw_p1);
+                                    let prep_p1 = q_opt.as_ref().and_then(|q| {
+                                        q.prepare_stored_code_query(bytemuck::cast_slice(&buf_p1))
+                                    });
                                     for y in (x + 1)..=end_index {
                                         let raw_p2 = indices_ref[y as usize];
                                         let Some(dist) = samples.with_row(raw_p2, |r2| {
-                                            ctx.dist_between_stored(&buf_p1, r2)
+                                            if let Some(ref prep) = prep_p1 {
+                                                ctx.dist_from_prepared_query(prep, r2)
+                                            } else {
+                                                ctx.dist_between_stored(&buf_p1, r2)
+                                            }
                                         }) else {
                                             continue;
                                         };
@@ -1233,11 +1275,13 @@ impl NeighborhoodGraph {
                         continue;
                     };
                     let mut query = if let Some(q) = ctx.quantizer() {
-                        let mut rec_bytes = vec![0u8; q.reconstruct_size()];
-                        q.reconstruct_vector(bytemuck::cast_slice(&sample_row), &mut rec_bytes);
-                        let mut qr = QueryResult::new(&rec_bytes, cef + 1, false);
-                        prepare_query_quantized_target(&mut qr, &q);
-                        qr
+                        make_query_from_stored_code(
+                            bytemuck::cast_slice(&sample_row),
+                            cef + 1,
+                            false,
+                            &q,
+                            ctx.needs_raw_query_target(),
+                        )
                     } else {
                         QueryResult::new(bytemuck::cast_slice(&sample_row), cef + 1, false)
                     };
@@ -1343,16 +1387,13 @@ pub fn approximate_rng(
     let workers = num_threads.max(1).min(total);
     let next_full_id = AtomicUsize::new(0);
     let quantizer = head_index.get_quantizer();
-
-    let selection_chunks: Vec<Mutex<&mut [Edge]>> = selections[..total * replica_count]
-        .chunks_mut(replica_count)
-        .map(Mutex::new)
-        .collect();
+    let needs_raw = head_index.get_index_algo_type() == crate::Core::IndexAlgoType::KDT;
+    let dist_method = head_index.get_dist_calc_method();
+    let sel_ptr_usize = selections.as_mut_ptr() as usize;
 
     std::thread::scope(|s| {
         for _ in 0..workers {
             let next_ref = &next_full_id;
-            let chunks_ref = &selection_chunks;
             let q_ref = quantizer.clone();
             s.spawn(move || loop {
                 let full_id = next_ref.fetch_add(1, Ordering::Relaxed);
@@ -1366,11 +1407,7 @@ pub fn approximate_rng(
                     &full_vectors[full_id * vector_stride_bytes..(full_id + 1) * vector_stride_bytes];
 
                 let mut result_set = if let Some(q) = &q_ref {
-                    let mut rec = vec![0u8; q.reconstruct_size()];
-                    q.reconstruct_vector(raw_slice, &mut rec);
-                    let mut qr = QueryResult::new(&rec, candidate_num, false);
-                    prepare_query_quantized_target(&mut qr, q);
-                    qr
+                    make_query_from_stored_code(raw_slice, candidate_num, false, q, needs_raw)
                 } else {
                     QueryResult::new(raw_slice, candidate_num, false)
                 };
@@ -1388,12 +1425,31 @@ pub fn approximate_rng(
                         continue;
                     };
                     let mut ok = true;
-                    for (_, _, prev_stored) in &accepted {
-                        let nn_dist = head_index
-                            .compute_distance_between_stored_vectors(&cand_stored, prev_stored);
-                        if rng_factor * nn_dist < cand.dist {
-                            ok = false;
-                            break;
+                    if !accepted.is_empty() {
+                        let cand_prep = if accepted.len() >= 2 {
+                            q_ref
+                                .as_ref()
+                                .and_then(|q| q.prepare_stored_code_query(&cand_stored))
+                        } else {
+                            None
+                        };
+                        for (_, _, prev_stored) in &accepted {
+                            let nn_dist = match (&q_ref, &cand_prep) {
+                                (Some(q), Some(prep)) => match dist_method {
+                                    crate::Core::DistCalcMethod::L2 => {
+                                        q.l2_distance(prep, prev_stored)
+                                    }
+                                    _ => q.cosine_distance(prep, prev_stored),
+                                },
+                                _ => head_index.compute_distance_between_stored_vectors(
+                                    &cand_stored,
+                                    prev_stored,
+                                ),
+                            };
+                            if rng_factor * nn_dist < cand.dist {
+                                ok = false;
+                                break;
+                            }
                         }
                     }
                     if ok {
@@ -1401,10 +1457,12 @@ pub fn approximate_rng(
                     }
                 }
 
-                let mut slot_guard = chunks_ref[full_id].lock();
-                for (r_idx, (vid, dist, _)) in accepted.into_iter().enumerate() {
-                    slot_guard[r_idx].node = vid;
-                    slot_guard[r_idx].distance = dist;
+                unsafe {
+                    let base = (sel_ptr_usize as *mut Edge).add(full_id * replica_count);
+                    for (r_idx, (vid, dist, _)) in accepted.into_iter().enumerate() {
+                        (*base.add(r_idx)).node = vid;
+                        (*base.add(r_idx)).distance = dist;
+                    }
                 }
             });
         }

@@ -1280,3 +1280,42 @@ fn test_polymorphic_loader_none_and_invalid_inputs() {
         Err(ErrorCode::FailedParseValue)
     ));
 }
+
+#[test]
+fn test_rabitq_prepare_stored_code_query_bit_exact_with_sdc() {
+    let dim = 256usize;
+    let count = 32usize;
+    let raw = make_rabitq_test_vectors(count, dim);
+    let centroids = &raw[..4 * dim];
+
+    for bits in [2u8, 4u8, 8u8] {
+        for local in [None, Some(centroids)] {
+            let q = train_rabitq(&raw, count, dim as DimensionType, bits, false, local).unwrap();
+            let code_len = q.num_subvectors() as usize;
+            let mut codes = vec![vec![0u8; code_len]; count];
+            for i in 0..count {
+                let row_bytes = bytemuck::cast_slice(&raw[i * dim..(i + 1) * dim]);
+                q.quantize_vector(row_bytes, &mut codes[i], false);
+            }
+
+            for adc_flag in [false, true] {
+                q.set_enable_adc(adc_flag);
+                for x in 0..8 {
+                    let prep = q
+                        .prepare_stored_code_query(&codes[x])
+                        .expect("expected predecoded stored query buffer");
+                    assert!(q.is_valid_query_target_len(prep.len()));
+                    for y in 0..count {
+                        let l2_sdc = q.l2_distance_sdc(&codes[x], &codes[y]);
+                        let l2_fast = q.l2_distance(&prep, &codes[y]);
+                        assert_eq!(l2_sdc.to_bits(), l2_fast.to_bits());
+
+                        let ip_sdc = q.cosine_distance_sdc(&codes[x], &codes[y]);
+                        let ip_fast = q.cosine_distance(&prep, &codes[y]);
+                        assert_eq!(ip_sdc.to_bits(), ip_fast.to_bits());
+                    }
+                }
+            }
+        }
+    }
+}

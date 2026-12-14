@@ -246,6 +246,7 @@ pub fn select_head_internal<InternalT: VectorElement>(
         count + 1,
         Some(&typed_data),
     );
+    drop(typed_data);
 
     select_head_adjust_options(opts, data.rows() as i32);
 

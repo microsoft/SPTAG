@@ -22,6 +22,17 @@ pub trait IQuantizer: Send + Sync {
     fn quantize_vector(&self, raw_vec: &[u8], vec_out: &mut [u8], adc: bool);
     fn quantize_size(&self) -> usize;
 
+    /// Returns true if `len` matches a valid `QueryResult::quantized_target` buffer for this quantizer.
+    fn is_valid_query_target_len(&self, len: usize) -> bool {
+        len == self.quantize_size()
+    }
+
+    /// Prepares a fast predecoded query buffer directly from an already-encoded stored codeword `stored_code`,
+    /// avoiding redundant `reconstruct_vector` + `quantize_vector` roundtrips and per-candidate re-unpacking.
+    fn prepare_stored_code_query(&self, _stored_code: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
     fn reconstruct_vector(&self, qvec: &[u8], vec_out: &mut [u8]);
     fn reconstruct_size(&self) -> usize;
     fn reconstruct_dim(&self) -> DimensionType;

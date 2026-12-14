@@ -593,6 +593,7 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
                     .with_block_pool(start_blocks, growth_blocks, max_blocks)
                     .with_disable_checkpoint(opts.disable_checkpoint);
                 fio_opts.search_posting_page_limit = search_posting_page_limit;
+                fio_opts.spdk_batch_size = opts.spdk_batch_size.max(1) as usize;
                 fio_opts.growth_threshold = opts.grow_threshold;
                 fio_opts.enable_checksum = opts.checksum_check;
                 fio_opts.checksum_in_multiget = opts.checksum_in_read;
@@ -634,6 +635,7 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
                     .with_block_pool(512, 2048, 1 << 22)
                     .with_disable_checkpoint(opts.disable_checkpoint);
                 fio_opts.search_posting_page_limit = search_posting_page_limit;
+                fio_opts.spdk_batch_size = opts.spdk_batch_size.max(1) as usize;
                 if opts.recovery && !opts.persistent_buffer_path.is_empty() {
                     fio_opts = fio_opts.with_recovery(&opts.persistent_buffer_path);
                 }
@@ -796,11 +798,13 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
         } else {
             dim
         };
-        let (begin, end) = top.add_index_id(vector_bytes, 1, stored_dim)?;
-        {
-            // Publish `top_local_to_global_id[begin] = vid` BEFORE `top.add_index_idx` links `begin`
-            // into the navigable BKT graph so lock-free readers always see a valid global VID.
+        let (begin, end) = {
             let _wg = self.top_local_to_global_write_lock.lock();
+            if let Some(local_id) = self.top_global_to_local_id.get(&vid).map(|v| *v) {
+                let _ = top.reset_index_by_id(local_id);
+                return Ok(());
+            }
+            let (b, e) = top.add_index_id(vector_bytes, 1, stored_dim)?;
             let cur_rows = self.top_local_to_global_id.rows();
             if cur_rows == 0 {
                 let blk = self.data_block_size();
@@ -809,13 +813,14 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
                     .initialize(0, 1, blk, cap, None);
             }
             let cur_rows = self.top_local_to_global_id.rows();
-            if begin >= cur_rows {
-                let needed = begin - cur_rows + 1;
+            if b >= cur_rows {
+                let needed = b - cur_rows + 1;
                 self.top_local_to_global_id.add_batch(needed, None)?;
             }
-            self.top_local_to_global_id.set_row(begin, &[vid])?;
-            self.top_global_to_local_id.insert(vid, begin);
-        }
+            self.top_local_to_global_id.set_row(b, &[vid])?;
+            self.top_global_to_local_id.insert(vid, b);
+            (b, e)
+        };
         top.add_index_idx(begin, end)
     }
 

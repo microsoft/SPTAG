@@ -19,7 +19,7 @@ use crate::Core::{
 };
 use crate::Core::Common::workspace::results_add_point;
 use crate::Core::Graph::{
-    approximate_rng, kmeans_clustering, prepare_query_quantized_target, query_add_point,
+    approximate_rng, kmeans_clustering, make_query_from_stored_code, query_add_point,
     query_sort_result, sort_selections, Edge, KmeansArgs,
 };
 use crate::Core::SPANN::{FileIO, FileIOOptions, LocalVersionMap, MemoryKV, PersistentBuffer};
@@ -130,6 +130,167 @@ pub struct ExtraDynamicSearcher<T: VectorElement> {
 impl<T: VectorElement> Drop for ExtraDynamicSearcher<T> {
     fn drop(&mut self) {
         self.inner.shutdown_workers();
+    }
+}
+
+enum BuildVectorSource {
+    #[cfg(target_os = "linux")]
+    Mmap {
+        ptr: *mut libc::c_void,
+        map_len: usize,
+        header_len: usize,
+        count: SizeType,
+        dim: crate::Core::DimensionType,
+        vt: VectorValueType,
+        per_vec_bytes: usize,
+    },
+    Owned(BasicVectorSet),
+}
+
+unsafe impl Send for BuildVectorSource {}
+unsafe impl Sync for BuildVectorSource {}
+
+impl Drop for BuildVectorSource {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let BuildVectorSource::Mmap { ptr, map_len, .. } = *self {
+            if !ptr.is_null() && map_len > 0 {
+                unsafe {
+                    let _ = libc::munmap(ptr, map_len);
+                }
+            }
+        }
+    }
+}
+
+impl BuildVectorSource {
+    #[cfg(target_os = "linux")]
+    fn try_mmap_default(
+        path: &Path,
+        expected_vt: VectorValueType,
+        expected_dim: crate::Core::DimensionType,
+    ) -> Option<Self> {
+        use std::os::unix::io::AsRawFd;
+        let f = std::fs::File::open(path).ok()?;
+        let file_len = f.metadata().ok()?.len() as usize;
+        let header_len =
+            std::mem::size_of::<SizeType>() + std::mem::size_of::<crate::Core::DimensionType>();
+        if file_len < header_len {
+            return None;
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                file_len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                f.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            return None;
+        }
+        unsafe {
+            let _ = libc::madvise(ptr, file_len, libc::MADV_SEQUENTIAL);
+        }
+        let hdr = unsafe { std::slice::from_raw_parts(ptr as *const u8, header_len) };
+        let count = i32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as SizeType;
+        let dim = i32::from_le_bytes([
+            hdr[header_len - 4],
+            hdr[header_len - 3],
+            hdr[header_len - 2],
+            hdr[header_len - 1],
+        ]);
+        if count <= 0 || dim <= 0 || (expected_dim > 0 && dim != expected_dim) {
+            unsafe {
+                let _ = libc::munmap(ptr, file_len);
+            }
+            return None;
+        }
+        let per_vec_bytes = (dim as usize) * expected_vt.element_size();
+        let needed = header_len.checked_add((count as usize).checked_mul(per_vec_bytes)?)?;
+        if file_len < needed {
+            unsafe {
+                let _ = libc::munmap(ptr, file_len);
+            }
+            return None;
+        }
+        Some(BuildVectorSource::Mmap {
+            ptr,
+            map_len: file_len,
+            header_len,
+            count,
+            dim,
+            vt: expected_vt,
+            per_vec_bytes,
+        })
+    }
+
+    #[inline]
+    fn count(&self) -> SizeType {
+        match self {
+            #[cfg(target_os = "linux")]
+            BuildVectorSource::Mmap { count, .. } => *count,
+            BuildVectorSource::Owned(vs) => vs.count(),
+        }
+    }
+
+    #[inline]
+    fn dimension(&self) -> crate::Core::DimensionType {
+        match self {
+            #[cfg(target_os = "linux")]
+            BuildVectorSource::Mmap { dim, .. } => *dim,
+            BuildVectorSource::Owned(vs) => vs.dimension(),
+        }
+    }
+
+    #[inline]
+    fn value_type(&self) -> VectorValueType {
+        match self {
+            #[cfg(target_os = "linux")]
+            BuildVectorSource::Mmap { vt, .. } => *vt,
+            BuildVectorSource::Owned(vs) => vs.value_type(),
+        }
+    }
+
+    #[inline]
+    fn per_vector_data_size(&self) -> usize {
+        match self {
+            #[cfg(target_os = "linux")]
+            BuildVectorSource::Mmap { per_vec_bytes, .. } => *per_vec_bytes,
+            BuildVectorSource::Owned(vs) => vs.per_vector_data_size(),
+        }
+    }
+
+    #[inline]
+    fn data(&self) -> &[u8] {
+        match self {
+            #[cfg(target_os = "linux")]
+            BuildVectorSource::Mmap {
+                ptr,
+                header_len,
+                count,
+                per_vec_bytes,
+                ..
+            } => unsafe {
+                std::slice::from_raw_parts(
+                    (*ptr as *const u8).add(*header_len),
+                    (*count as usize) * (*per_vec_bytes),
+                )
+            },
+            BuildVectorSource::Owned(vs) => vs.data(),
+        }
+    }
+
+    #[inline]
+    fn get_vector(&self, idx: SizeType) -> Option<&[u8]> {
+        if idx < 0 || idx >= self.count() {
+            return None;
+        }
+        let pvb = self.per_vector_data_size();
+        let s = (idx as usize) * pvb;
+        Some(&self.data()[s..s + pvb])
     }
 }
 
@@ -514,12 +675,12 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         let max_replicas = opts.replica_count.max(1) as usize;
         let rng_factor = opts.rng_factor;
 
-        let mut qr = if let Some(q) = self.parent.quantizer_ref() {
-            let mut rec = vec![0u8; q.reconstruct_size()];
-            q.reconstruct_vector(stored_query_vec, &mut rec);
-            let mut query = QueryResult::new(&rec, cand_num, false);
-            prepare_query_quantized_target(&mut query, q);
-            query
+        let needs_raw = opts.index_algo_type == crate::Core::IndexAlgoType::KDT;
+        let dist_method = opts.dist_calc_method;
+        let q_opt = self.parent.quantizer_ref();
+
+        let mut qr = if let Some(ref q) = q_opt {
+            make_query_from_stored_code(stored_query_vec, cand_num, false, q, needs_raw)
         } else {
             QueryResult::new(stored_query_vec, cand_num, false)
         };
@@ -537,11 +698,26 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             let cand_vec_opt = self.get_head_stored_vector(cand.vid);
             let mut rng_accepted = true;
             if let Some(ref cand_vec) = cand_vec_opt {
-                for prev_vec in &selected_vecs {
-                    let nn_dist = self.parent.compute_stored_distance(cand_vec, prev_vec);
-                    if rng_factor * nn_dist <= cand.dist {
-                        rng_accepted = false;
-                        break;
+                if !selected_vecs.is_empty() {
+                    let cand_prep = if selected_vecs.len() >= 2 {
+                        q_opt
+                            .as_ref()
+                            .and_then(|q| q.prepare_stored_code_query(cand_vec))
+                    } else {
+                        None
+                    };
+                    for prev_vec in &selected_vecs {
+                        let nn_dist = match (&q_opt, &cand_prep) {
+                            (Some(q), Some(prep)) => match dist_method {
+                                crate::Core::DistCalcMethod::L2 => q.l2_distance(prep, prev_vec),
+                                _ => q.cosine_distance(prep, prev_vec),
+                            },
+                            _ => self.parent.compute_stored_distance(cand_vec, prev_vec),
+                        };
+                        if rng_factor * nn_dist <= cand.dist {
+                            rng_accepted = false;
+                            break;
+                        }
                     }
                 }
             }
@@ -1143,12 +1319,9 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
 
         if opts.reassign_k > 0 {
             let rk = opts.reassign_k as usize;
+            let needs_raw = opts.index_algo_type == crate::Core::IndexAlgoType::KDT;
             let mut nearby_qr = if let Some(q) = self.parent.quantizer() {
-                let mut rec = vec![0u8; q.reconstruct_size()];
-                q.reconstruct_vector(head_vector, &mut rec);
-                let mut query = QueryResult::new(&rec, rk, false);
-                prepare_query_quantized_target(&mut query, &q);
-                query
+                make_query_from_stored_code(head_vector, rk, false, &q, needs_raw)
             } else {
                 QueryResult::new(head_vector, rk, false)
             };
@@ -1993,12 +2166,9 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         drop(head_guard);
 
         let head_vec_slice = &head_entry[META_BYTES..META_BYTES + vec_data_size];
+        let needs_raw = opts.index_algo_type == crate::Core::IndexAlgoType::KDT;
         let mut qr = if let Some(q) = self.parent.quantizer_ref() {
-            let mut rec = vec![0u8; q.reconstruct_size()];
-            q.reconstruct_vector(head_vec_slice, &mut rec);
-            let mut query = QueryResult::new(&rec, cand_num, false);
-            prepare_query_quantized_target(&mut query, q);
-            query
+            make_query_from_stored_code(head_vec_slice, cand_num, false, &q, needs_raw)
         } else {
             QueryResult::new(head_vec_slice, cand_num, false)
         };
@@ -2978,8 +3148,39 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             return false;
         }
 
-        let Ok(mut all_vectors) = reader.get_all_vectors() else {
-            return false;
+        let need_inplace_norm = opts.dist_calc_method == crate::Core::DistCalcMethod::Cosine
+            && !reader.is_normalized()
+            && head_index.get_quantizer().is_none();
+        let all_vectors: BuildVectorSource = {
+            #[cfg(target_os = "linux")]
+            let mmap_opt = if !need_inplace_norm
+                && self.inner.layer == 0
+                && opts.vector_type == crate::Core::VectorFileType::DEFAULT
+                && !opts.vector_path.is_empty()
+            {
+                let (exp_vt, exp_dim) = if let Some(q) = head_index.get_quantizer() {
+                    (VectorValueType::UInt8, q.num_subvectors())
+                } else {
+                    (T::VALUE_TYPE, opts.dim)
+                };
+                BuildVectorSource::try_mmap_default(Path::new(&opts.vector_path), exp_vt, exp_dim)
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "linux"))]
+            let mmap_opt: Option<BuildVectorSource> = None;
+
+            if let Some(m) = mmap_opt {
+                m
+            } else {
+                let Ok(mut vs) = reader.get_all_vectors() else {
+                    return false;
+                };
+                if need_inplace_norm {
+                    vs.normalize(opts.ssd_number_of_threads.max(1) as usize);
+                }
+                BuildVectorSource::Owned(vs)
+            }
         };
         let mut full_count = all_vectors.count();
         if upper_bound > 0 && upper_bound < full_count {
@@ -2997,13 +3198,6 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             .vector_info_size
             .store(META_BYTES + per_vec_bytes, Ordering::Release);
         self.inner.refresh_limits_from_options(opts);
-
-        if opts.dist_calc_method == crate::Core::DistCalcMethod::Cosine
-            && !reader.is_normalized()
-            && head_index.get_quantizer().is_none()
-        {
-            all_vectors.normalize(opts.ssd_number_of_threads.max(1) as usize);
-        }
 
         let replica_cap = opts.replica_count.max(1) as usize;
         let candidate_num = opts.internal_result_num.max(1) as usize;
@@ -3276,9 +3470,11 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                                 failed_ref.store(true, Ordering::Release);
                                 return;
                             };
-                            self.inner
-                                .head_vectors
-                                .insert(posting_id, head_sample.clone());
+                            if head_count <= 2_000_000 {
+                                self.inner
+                                    .head_vectors
+                                    .insert(posting_id, head_sample.clone());
+                            }
 
                             let mut final_count = count;
                             if !has_head {
@@ -3364,6 +3560,9 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                 }
             }
         }
+        drop(selections);
+        drop(posting_list_sizes);
+        drop(replica_counts);
 
         // Persist `head_to_global` to `head_id_file` (especially critical for multi-layer mapping!)
         let index_dir = Path::new(&opts.index_directory);

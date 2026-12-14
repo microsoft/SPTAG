@@ -347,10 +347,11 @@ impl<T: VectorElement> BktInner<T> {
         let trees = self.trees.clone();
         let graph = self.graph.clone();
         let running_flag = self.rebuild_running.clone();
+        let rebuild_threads = self.params.read().number_of_threads.clamp(1, 32) as usize;
         let mut new_trees = trees.read().clone_config();
 
         let handle = std::thread::spawn(move || {
-            new_trees.build_trees(&samples, dist_method, 1, None, None, false, None);
+            new_trees.build_trees(&samples, dist_method, rebuild_threads, None, None, true, None);
             {
                 let nb_last = graph.neighborhood_size() - 1;
                 for (&k, _) in trees.load().sample_map() {
@@ -1270,6 +1271,11 @@ impl<T: VectorElement> GraphIndexContext<T> for BktInner<T> {
     }
 
     #[inline]
+    fn needs_raw_query_target(&self) -> bool {
+        false
+    }
+
+    #[inline]
     fn dist_between_stored(&self, x: &[T], y: &[T]) -> f32 {
         let method = self.fast_dist_method();
         if let Some(q) = self.fast_quantizer() {
@@ -1281,6 +1287,19 @@ impl<T: VectorElement> GraphIndexContext<T> for BktInner<T> {
             };
         }
         compute_distance(x, y, method)
+    }
+
+    #[inline]
+    fn dist_from_prepared_query(&self, prepared_x: &[u8], stored_y: &[T]) -> f32 {
+        let method = self.fast_dist_method();
+        if let Some(q) = self.fast_quantizer() {
+            let yb = bytemuck::cast_slice(stored_y);
+            return match method {
+                DistCalcMethod::L2 => q.l2_distance(prepared_x, yb),
+                _ => q.cosine_distance(prepared_x, yb),
+            };
+        }
+        compute_distance(bytemuck::cast_slice(prepared_x), stored_y, method)
     }
 
     fn refine_search(&self, query: &mut QueryResult, search_deleted: bool) {

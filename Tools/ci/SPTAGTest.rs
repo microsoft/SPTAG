@@ -741,8 +741,10 @@ fn run_benchmark_typed<T: VectorElement>(
     let layers = ini.get_parameter::<usize>("Benchmark", "Layers", 1).max(1);
     let dist_str = ini.get_parameter::<String>("Benchmark", "DistMethod", "L2".to_string());
     let dist_method = DistCalcMethod::from_str(&dist_str).unwrap_or(DistCalcMethod::L2);
-    let rebuild = ini.get_parameter::<bool>("Benchmark", "Rebuild", true)
-        || ini.get_parameter::<bool>("Benchmark", "RebuildSSDOnly", false);
+    let rebuild_full = ini.get_parameter::<bool>("Benchmark", "Rebuild", true);
+    let rebuild_ssd_only =
+        !rebuild_full && ini.get_parameter::<bool>("Benchmark", "RebuildSSDOnly", false);
+    let rebuild = rebuild_full || rebuild_ssd_only;
     let resume = ini.get_parameter::<i32>("Benchmark", "Resume", -1);
 
     let insert_batch_size = insert_vector_count / batches;
@@ -905,7 +907,16 @@ fn run_benchmark_typed<T: VectorElement>(
     } else {
         let built_seconds: f64;
         let index = if rebuild || !index_path.is_dir() {
-            if index_path.exists() {
+            if rebuild_ssd_only && index_path.is_dir() {
+                if let Ok(entries) = fs::read_dir(&index_path) {
+                    for ent in entries.flatten() {
+                        let fname = ent.file_name().to_string_lossy().to_string();
+                        if fname.starts_with("ssdmapping_") || fname == "indexloader.ini" {
+                            let _ = fs::remove_file(ent.path());
+                        }
+                    }
+                }
+            } else if index_path.exists() {
                 let _ = fs::remove_dir_all(&index_path);
             }
             fs::create_dir_all(&index_path)
@@ -923,8 +934,12 @@ fn run_benchmark_typed<T: VectorElement>(
         idx.set_parameter("IndexDirectory", &index_path_str, Some("Base"))
             .unwrap();
 
-        idx.set_parameter("isExecute", "true", Some("SelectHead"))
-            .unwrap();
+        idx.set_parameter(
+            "isExecute",
+            if rebuild_ssd_only { "false" } else { "true" },
+            Some("SelectHead"),
+        )
+        .unwrap();
         idx.set_parameter("SelectHeadType", "BKT", Some("SelectHead"))
             .unwrap();
         idx.set_parameter("SelectThreshold", "0", Some("SelectHead"))
@@ -944,8 +959,12 @@ fn run_benchmark_typed<T: VectorElement>(
         )
         .unwrap();
 
-        idx.set_parameter("isExecute", "true", Some("BuildHead"))
-            .unwrap();
+        idx.set_parameter(
+            "isExecute",
+            if rebuild_ssd_only { "false" } else { "true" },
+            Some("BuildHead"),
+        )
+        .unwrap();
         idx.set_parameter("AddCountForRebuild", "10000", Some("BuildHead"))
             .unwrap();
         idx.set_parameter("RefineIterations", "2", Some("BuildHead"))

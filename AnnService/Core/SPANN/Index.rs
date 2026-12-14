@@ -384,6 +384,40 @@ impl<T: VectorElement> SpannIndex<T> {
         let need_base_vectors = opts.select_head || opts.build_ssd_index;
         if need_base_vectors && !opts.vector_path.is_empty() {
             let load_ok = match reader.load_file(&opts.vector_path) {
+                Ok(()) if opts.vector_type == VectorFileType::DEFAULT => {
+                    let v1 = reader.get_vector_set(0, 1);
+                    if let (Ok(one), Ok(mut f)) = (&v1, File::open(&opts.vector_path)) {
+                        use std::io::Read;
+                        let mut hdr = [0u8; 8];
+                        if f.read_exact(&mut hdr).is_ok() {
+                            let cnt =
+                                i32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as SizeType;
+                            let fdim = if let Some(ref q) = quantizer {
+                                if opts.dim > 0 {
+                                    opts.dim
+                                } else {
+                                    q.reconstruct_dim()
+                                }
+                            } else {
+                                one.dimension()
+                            };
+                            self.state.options.update(|og| {
+                                og.vector_size = cnt;
+                                if og.dim <= 0 {
+                                    og.dim = fdim;
+                                }
+                            });
+                            self.state.allocator.set_vector_size(cnt);
+                            if self.state.metadata.read().is_none() {
+                                if let Ok(Some(meta)) = reader.get_metadata_set() {
+                                    self.state.metadata.store(Some(meta));
+                                }
+                            }
+                            return self.build_index_internal(reader.as_ref());
+                        }
+                    }
+                    v1
+                }
                 Ok(()) => reader.get_all_vectors(),
                 Err(e) => Err(e),
             };
@@ -603,7 +637,7 @@ impl<T: VectorElement> SpannIndex<T> {
         if !is_mem_dir && any_build {
             let final_opts = self.state.options.read().clone();
             let last_hv = Path::new(&final_opts.index_directory).join(&final_opts.head_vector_file);
-            if last_hv.exists() {
+            if init_opts.select_head && last_hv.exists() {
                 let _ = fs::remove_file(last_hv);
             }
             let _ = self.write_index_ini(Path::new(&final_opts.index_directory));
@@ -698,7 +732,7 @@ impl<T: VectorElement> SpannIndex<T> {
                     BasicVectorSet::new(vt, dim)
                 } else {
                     let hv_path = Path::new(&opts.index_directory).join(&opts.head_vector_file);
-                    if opts.build_head || hv_path.exists() {
+                    if opts.build_head {
                         BasicVectorSet::load(&hv_path, vt)?
                     } else {
                         BasicVectorSet::new(vt, dim)
@@ -759,6 +793,7 @@ impl<T: VectorElement> SpannIndex<T> {
             if !is_mem_dir {
                 let head_folder = Path::new(&opts.index_directory).join(&opts.head_index_folder);
                 top_idx.save_index_to_folder(&head_folder)?;
+                drop(top_idx);
                 let reloaded = load_mem_index_from_folder(&head_folder)?;
                 reloaded.set_quantizer(quantizer.clone());
                 self.state.top_index.store(Some(reloaded));

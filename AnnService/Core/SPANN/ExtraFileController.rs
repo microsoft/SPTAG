@@ -81,10 +81,15 @@ mod linux_direct_aio {
     pub struct AioContextPool {
         contexts: Vec<parking_lot::Mutex<AioContext>>,
         rr: AtomicUsize,
+        batch_size: usize,
     }
 
     impl AioContextPool {
-        pub fn new(num_contexts: usize, max_events_per_ctx: usize) -> Option<Self> {
+        pub fn new(
+            num_contexts: usize,
+            max_events_per_ctx: usize,
+            batch_size: usize,
+        ) -> Option<Self> {
             let mut contexts: Vec<parking_lot::Mutex<AioContext>> =
                 Vec::with_capacity(num_contexts);
             for _ in 0..num_contexts {
@@ -113,6 +118,7 @@ mod linux_direct_aio {
                 Some(Self {
                     contexts,
                     rr: AtomicUsize::new(0),
+                    batch_size: batch_size.max(1),
                 })
             }
         }
@@ -125,72 +131,76 @@ mod linux_direct_aio {
             let ctx_guard = self.contexts[idx].lock();
             let ctx = *ctx_guard;
 
-            let total = cbs.len();
-            let mut ptrs: Vec<*mut IoCb> = cbs.iter_mut().map(|cb| cb as *mut IoCb).collect();
-            let mut events = vec![
-                IoEvent {
-                    data: 0,
-                    obj: 0,
-                    res: 0,
-                    res2: 0,
-                };
-                total
-            ];
+            let chunk_cap = self.batch_size.max(1);
+            for chunk_cbs in cbs.chunks_mut(chunk_cap) {
+                let total = chunk_cbs.len();
+                let mut ptrs: Vec<*mut IoCb> =
+                    chunk_cbs.iter_mut().map(|cb| cb as *mut IoCb).collect();
+                let mut events = vec![
+                    IoEvent {
+                        data: 0,
+                        obj: 0,
+                        res: 0,
+                        res2: 0,
+                    };
+                    total
+                ];
 
-            let mut submitted = 0usize;
-            while submitted < total {
-                let s = unsafe {
-                    libc::syscall(
-                        libc::SYS_io_submit,
-                        ctx,
-                        (total - submitted) as libc::c_long,
-                        ptrs.as_mut_ptr().add(submitted),
-                    )
-                };
-                if s > 0 {
-                    submitted += s as usize;
-                } else {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
+                let mut submitted = 0usize;
+                while submitted < total {
+                    let s = unsafe {
+                        libc::syscall(
+                            libc::SYS_io_submit,
+                            ctx,
+                            (total - submitted) as libc::c_long,
+                            ptrs.as_mut_ptr().add(submitted),
+                        )
+                    };
+                    if s > 0 {
+                        submitted += s as usize;
+                    } else {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
                 }
-            }
 
-            let mut done = 0usize;
-            while done < total {
-                let wait = (total - done) as libc::c_long;
-                let d = unsafe {
-                    libc::syscall(
-                        libc::SYS_io_getevents,
-                        ctx,
-                        wait,
-                        wait,
-                        events.as_mut_ptr().add(done),
-                        std::ptr::null::<libc::timespec>(),
-                    )
-                };
-                if d >= 0 {
-                    done += d as usize;
-                } else {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
+                let mut done = 0usize;
+                while done < total {
+                    let wait = (total - done) as libc::c_long;
+                    let d = unsafe {
+                        libc::syscall(
+                            libc::SYS_io_getevents,
+                            ctx,
+                            wait,
+                            wait,
+                            events.as_mut_ptr().add(done),
+                            std::ptr::null::<libc::timespec>(),
+                        )
+                    };
+                    if d >= 0 {
+                        done += d as usize;
+                    } else {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
                 }
-            }
 
-            for ev in &events {
-                if ev.res < 0 {
-                    return Err(std::io::Error::from_raw_os_error((-ev.res) as i32));
-                }
-                if is_write && (ev.res as usize) != PAGE_SIZE {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::WriteZero,
-                        "short O_DIRECT page write in Linux AIO",
-                    ));
+                for ev in &events {
+                    if ev.res < 0 {
+                        return Err(std::io::Error::from_raw_os_error((-ev.res) as i32));
+                    }
+                    if is_write && (ev.res as usize) != PAGE_SIZE {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "short O_DIRECT page write in Linux AIO",
+                        ));
+                    }
                 }
             }
             Ok(())
@@ -271,6 +281,7 @@ pub struct FileIOOptions {
     pub layer: usize,
     pub posting_page_limit: usize,
     pub search_posting_page_limit: usize,
+    pub spdk_batch_size: usize,
     pub buffer_length: usize,
     pub start_blocks: AddressType,
     pub growth_blocks: AddressType,
@@ -318,6 +329,7 @@ impl FileIOOptions {
             layer: 0,
             posting_page_limit: 12,
             search_posting_page_limit: 12,
+            spdk_batch_size: 64,
             buffer_length: 4,
             start_blocks: 256,
             growth_blocks: 256,
@@ -753,7 +765,8 @@ impl BlockController {
 
         #[cfg(target_os = "linux")]
         let aio_pool = if direct_io {
-            linux_direct_aio::AioContextPool::new(64, 512)
+            let bs = opt.spdk_batch_size.max(1);
+            linux_direct_aio::AioContextPool::new(64, bs.max(512), bs)
         } else {
             None
         };

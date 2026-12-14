@@ -1448,6 +1448,7 @@ impl Options {
         writeln!(out, "MaxDistRatio={}", self.max_dist_ratio).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "SearchInternalResultNum={}", self.search_internal_result_num).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "SearchPostingPageLimit={}", self.search_posting_page_limit).map_err(|_| ErrorCode::DiskIOFail)?;
+        writeln!(out, "SpdkBatchSize={}", self.spdk_batch_size).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "Rerank={}", self.rerank).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "EnableADC={}", self.enable_adc).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "Update={}", self.update).map_err(|_| ErrorCode::DiskIOFail)?;
