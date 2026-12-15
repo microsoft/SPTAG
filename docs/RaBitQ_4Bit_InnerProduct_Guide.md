@@ -215,6 +215,8 @@ ReplicaCount=16
 PostingPageLimit=16
 SearchPostingPageLimit=16
 BufferLength=16
+PostingVectorLimit=1
+ExcludeHead=false
 InternalResultNum=128
 SearchInternalResultNum=256
 SpdkBatchSize=256
@@ -331,3 +333,48 @@ At `213.2M` (`~43.8M` head nodes), scaling `MaxCheck` (`16,384` / `32,768`) and 
 | **DQA** | `2,000` | `98.16%` | `21,299.6` | **~54,108** | `49.34` | `49.91 / 69.94 / 75.89` | `622` | `13.88 / 24.46 / 10.99` |
 | **AAO** | `1,761` | `96.39%` | `23,105.0` | **~55,913** | `50.80` | `50.31 / 73.70 / 81.19` | `578` | `16.50 / 23.47 / 10.81` |
 | **ALL（全局加权）** | **13,749** | **93.07%** | **22,667.6** | **~55,476** | **49.57** | **49.61 / 70.39 / 78.52** | **610** | — |
+
+---
+
+## 6. Parameter Governance & Hidden Engine Behaviors
+
+Because `SPTAG` inherits separate default tables across `BKT` (`NeighborhoodGraph`), `SPANN::Options`, `ssdserving`, and `SPTAGTest`, omitting parameters in `.ini` files can trigger implicit fallback behaviors. Use the three-tier classification below when configuring builds and serving.
+
+### 6.1 Recommended Tuning Knobs (Safe to Adjust per Workload & Hardware)
+
+| Parameter | Section | Recommended Range | Effect & Guidance |
+| :--- | :---: | :---: | :--- |
+| **`MaxCheck` *(Query-time)*** | `[BuildHead]` & `[BuildSSDIndex]` | `16384` – `32768` | Hot-tunable without rebuilding. Caps `HeadIndex` routing checks; raising `8192 -> 32768` at `200M+` recovers `+5%` to `+9%` recall. |
+| **`SearchInternalResultNum` (`SIR`)** | `[BuildSSDIndex]` | `128` – `256` | Hot-tunable without rebuilding. Controls how many SSD postings are read per query (`128` for `<25 ms` high QPS; `256` for `93%+` weighted recall). |
+| **`SpdkBatchSize`** | `[BuildSSDIndex]` | Match `SIR` (`128` / `256`) | Hot-tunable. Controls Linux `libaio` `io_submit` page batch size; matching `SIR` minimizes syscall overhead. |
+| **`SearchK` / `ResultNum`** | `[Benchmark]` / `[BuildSSDIndex]` | `40` (`4× TopK`) | Candidate count returned for full-precision `Int8` rerank (`20` to reduce forward-store reads; `40–80` for maximum recall). |
+| **`ReplicaCount` / `PostingPageLimit` / `BufferLength`** | `[BuildSSDIndex]` | `16 / 16 / 16` *(or `12 / 12 / 12`)* | Build-time storage vs. recall knob. Keep all three equal (`16` = high-recall flagship `~536 GiB` @ 213M; `12` = disk-saving `~465 GiB` @ 213M). |
+| **`NumberOfThreads` / `AppendThreadNum`** | `[SelectHead]` / `[BuildHead]` / `[BuildSSDIndex]` | `80%–95%` of CPU cores / `32–48` | Scale build threads to physical host logical cores; size `AppendThreadNum` for dynamic SPFresh split workers. |
+| **`StartFileSizeGB` / `MaxSizeGB`** | `[BuildSSDIndex]` | `~2.5 GiB` per `1M` vecs (`16p`) | Pre-allocates the `_postings` file to avoid online file-growth stalls during bulk build and streaming inserts. |
+
+### 6.2 Guardrail Parameters (Must Pin Explicitly in `.ini` — Do Not Omit)
+
+| Parameter | Pin Value | Why Omitting It Hurts |
+| :--- | :---: | :--- |
+| **`GraphNeighborhoodScale` & `GraphCEFScale`** | `1` & `1` | If omitted in custom `.ini`, `BKT` falls back to single-index defaults (`2.0` & `2.0`, expanding `CEF` to `2000` and neighbors to `128`), making `BuildHead` **`3.6×` slower** and adding **`+30 GiB` RAM**. |
+| **`CEF` & `MaxCheckForRefineGraph`** | `500` & `4096` | Paired with `RefineIterations=2`, preserves `99.7%+` of full-scale routing recall while keeping `200M+` `BuildHead` fast. |
+| **`RefineIterations`** | `2` | Setting `0` skips RNG highway-edge pruning and causes **`~5%` recall loss** while slowing down `BuildSSDIndex` due to poor BKT early-stopping. |
+| **`[BuildSSDIndex] MaxCheck` *(Build-time)*** | `4096` | Using `8192` during `BuildSSDIndex` slows SSD posting assignment by **`2.5×`** with `0.0%` recall gain at query time. |
+| **`ExcludeHead`** | `false` | `SPANN::Options` defaults to `true` (`SPTAGTest` overrides to `false`); pinning `false` ensures the `20%` head vectors are also written into SSD postings for uniform ADC scoring. |
+| **`PostingVectorLimit`** | `1` | `SPANN::Options` defaults to `118`, which silently forces `PostingPageLimit >= ceil(118 * entry_bytes / 4096)` even when a smaller page limit is requested. |
+| **`MaxID`** *(when corpus + inserts > `1B`)* | `2147483647` | `SPANN::Options` defaults to `1,000,000,000` (`1B`); any `VID >= MaxID` is **silently skipped** during posting scan without error. |
+
+### 6.3 Parameters Not Recommended to Modify
+
+* **Origin-shift flags (`--norm`, `--norm_center` in `center_vectors.py`)**: Keep disabled. Only pure translation $x - c$ preserves exact `InnerProduct` ordering; L2 normalization alters vector norms and invalidates unshifted `InnerProduct` Ground Truth.
+* **`SelectHeadType=Random` when `Ratio <= 0.1` or `PostingPageLimit <= 8`**: `Random` relies on high sampling density (`Ratio = 0.2`) and wide `16`-page slack (`417` entries vs. `~88` mean). If lowering `Ratio` to `0.05–0.1` or `PostingPageLimit` to `8`, switch `SelectHeadType` to `BKT` so sparse tail clusters are still covered.
+* **`EnableDataCompression` (zstd) & `EnableDeltaEncoding` on RaBitQ codes**: Keep `false`. Orthogonally rotated 4-bit RaBitQ codewords have near-maximal bit entropy, yielding minimal compression savings while adding per-query CPU decompression latency.
+* **Standalone `SearchPostingPageLimit` tuning in `FILEIO` mode**: Currently `ExtraDynamicSearcher` enforces `search_posting_page_limit = posting_page_limit` internally, so setting a smaller `SearchPostingPageLimit` alone has no runtime effect.
+
+### 6.4 Hardcoded Engine Constants Relevant to Production Operations
+
+Several runtime constants are currently compiled into the engine rather than exposed in `.ini` (candidates for externalization if deploying multi-shard or all-in-RAM nodes):
+
+1. **Linux `O_DIRECT` & `AioContextPool(64, max(bs, 512))` (`ExtraFileController.rs`)**: `FILEIO` always opens `_postings` with `O_DIRECT` on Linux (ignoring `UseDirectIO`) and allocates `64` kernel AIO contexts × `>=512` events (`>=32,768` AIO slots per shard). When running multiple shard processes on one host, raise `sudo sysctl -w fs.aio-max-nr=1048576` so later shards do not silently fall back from `libaio` to synchronous `pread`.
+2. **Background BKT Tree Rebuild Thread Cap (`BKT/Index.rs`)**: Capped at `number_of_threads.clamp(1, 32)` to avoid starving online search threads during dynamic SPFresh head splits (`AddCountForRebuild=10000`).
+3. **Deterministic Random Seeds (`SelectHead.rs`, `QuantizerCli.rs`)**: `SelectHeadType=Random` uses fixed seed `5489` (`ChaCha8Rng`), and `quantizer` uses `--seed 42` by default for reproducible rotation matrices.
