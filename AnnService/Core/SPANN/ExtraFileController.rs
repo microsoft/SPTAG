@@ -282,6 +282,7 @@ pub struct FileIOOptions {
     pub posting_page_limit: usize,
     pub search_posting_page_limit: usize,
     pub spdk_batch_size: usize,
+    pub aio_context_count: usize,
     pub buffer_length: usize,
     pub start_blocks: AddressType,
     pub growth_blocks: AddressType,
@@ -330,6 +331,7 @@ impl FileIOOptions {
             posting_page_limit: 12,
             search_posting_page_limit: 12,
             spdk_batch_size: 64,
+            aio_context_count: 64,
             buffer_length: 4,
             start_blocks: 256,
             growth_blocks: 256,
@@ -766,7 +768,15 @@ impl BlockController {
         #[cfg(target_os = "linux")]
         let aio_pool = if direct_io {
             let bs = opt.spdk_batch_size.max(1);
-            linux_direct_aio::AioContextPool::new(64, bs.max(512), bs)
+            let desired_ctx = opt.aio_context_count.max(1);
+            linux_direct_aio::AioContextPool::new(desired_ctx, bs, bs)
+                .or_else(|| {
+                    let fallback = desired_ctx.min(32).max(1);
+                    (fallback < desired_ctx)
+                        .then(|| linux_direct_aio::AioContextPool::new(fallback, bs, bs))
+                        .flatten()
+                })
+                .or_else(|| linux_direct_aio::AioContextPool::new(8.min(desired_ctx), bs, bs))
         } else {
             None
         };

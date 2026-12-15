@@ -40,6 +40,7 @@ struct BktParams {
     add_count_for_rebuild: SizeType,
     delete_percentage_for_refine: f32,
     number_of_threads: i32,
+    rebuild_threads: i32,
     dist_calc_method: DistCalcMethod,
     max_check: i32,
     threshold_no_better_propagation: i32,
@@ -65,6 +66,7 @@ impl Default for BktParams {
             add_count_for_rebuild: 1000,
             delete_percentage_for_refine: 0.4,
             number_of_threads: 1,
+            rebuild_threads: 1,
             dist_calc_method: DistCalcMethod::Cosine,
             max_check: 8192,
             threshold_no_better_propagation: 3,
@@ -347,7 +349,11 @@ impl<T: VectorElement> BktInner<T> {
         let trees = self.trees.clone();
         let graph = self.graph.clone();
         let running_flag = self.rebuild_running.clone();
-        let rebuild_threads = self.params.read().number_of_threads.clamp(1, 32) as usize;
+        let host_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let configured_rebuild = self.params.read().rebuild_threads.max(1) as usize;
+        let rebuild_threads = configured_rebuild.min(host_cpus).max(1);
         let mut new_trees = trees.read().clone_config();
 
         let handle = std::thread::spawn(move || {
@@ -994,6 +1000,7 @@ impl<T: VectorElement> BktInner<T> {
             "tptbalancefactor" => g.tpt_balance_factor.to_string(),
             "paralleltptbuild" => g.tpt_parallel_build.to_string(),
             "numberofthreads" => p.number_of_threads.to_string(),
+            "rebuildthreads" => p.rebuild_threads.to_string(),
             "distcalcmethod" => format_dist_method(p.dist_calc_method).to_string(),
             "deletepercentageforrefine" => p.delete_percentage_for_refine.to_string(),
             "addcountforrebuild" => p.add_count_for_rebuild.to_string(),
@@ -1166,6 +1173,11 @@ impl<T: VectorElement> BktInner<T> {
                 if let Ok(x) = v.parse() {
                     self.params.update(|p| p.number_of_threads = x);
                     self.graph.config.update(|c| c.thread_num = x);
+                }
+            }
+            "rebuildthreads" => {
+                if let Ok(x) = v.parse() {
+                    self.params.update(|p| p.rebuild_threads = x);
                 }
             }
             "distcalcmethod" => {

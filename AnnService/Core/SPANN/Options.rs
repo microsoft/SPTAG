@@ -893,7 +893,7 @@ impl Options {
                         self.max_dist_ratio = v;
                     }
                 }
-                "iothreadsperhandler" => {
+                "iothreadsperhandler" | "iothreads" => {
                     if let Ok(v) = val.parse() {
                         self.io_threads = v;
                     }

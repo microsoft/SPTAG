@@ -594,6 +594,17 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
                     .with_disable_checkpoint(opts.disable_checkpoint);
                 fio_opts.search_posting_page_limit = search_posting_page_limit;
                 fio_opts.spdk_batch_size = opts.spdk_batch_size.max(1) as usize;
+                let cpp_aio_contexts = opts
+                    .io_threads
+                    .max(
+                        2 * opts.search_thread_num.max(opts.ssd_number_of_threads)
+                            + (opts.layers + 1)
+                                * (opts.insert_thread_num
+                                    + opts.reassign_thread_num
+                                    + opts.append_thread_num),
+                    )
+                    .max(1) as usize;
+                fio_opts.aio_context_count = cpp_aio_contexts;
                 fio_opts.growth_threshold = opts.grow_threshold;
                 fio_opts.enable_checksum = opts.checksum_check;
                 fio_opts.checksum_in_multiget = opts.checksum_in_read;
@@ -1055,4 +1066,3 @@ impl<T: VectorElement> SpannParentOps for WeakParentOps<T> {
             .search_head_index(query, to_layer, ws)
     }
 }
-
