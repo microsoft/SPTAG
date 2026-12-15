@@ -12,10 +12,10 @@ The pipeline consists of four stages that preserve the original unshifted `Inner
    $$x' = \mathrm{clip}(x - c,\; -128,\; 127)$$
    Under `InnerProduct`, $\langle q, x - c \rangle = \langle q, x \rangle - \langle q, c \rangle$. Because $-\langle q, c \rangle$ is constant across all base vectors $x$ for a given query $q$, the exact Top-$K$ ranking over $x'$ matches the unshifted `InnerProduct` Ground Truth while centering the point cloud at the origin for balanced tree partitioning, RNG graph pruning, and residual quantization.
 2. **RaBitQ 4-Bit v5 Rotated Global Encoding (`quantizer`)**: Scales vectors to unit-sphere `Float32` ($v = x' / 127.0$, $q_f = q / 127.0$), trains a deterministic $256 \times 256$ Haar orthogonal rotation matrix $R$ ($R R^\top = I_{256}$) and rotated centroid $\mu = \mathbb{E}[v R^\top]$ on `1,000,000` base samples, and encodes each rotated residual $r = v R^\top - \mu$ into a **`152`-byte** compact record (`128 B` packed 4-bit RaBitQ+ codes + `24 B` floating-point estimator factors).
-3. **Hybrid SPANN / SPFresh Construction (`Random` Head Sampling + Full-Precision `Int8` `BuildHead` + Quantized Code Swap + `BuildSSDIndex`)**:
-   - **Stage 3a (`SelectHead=Random` + `Int8` `BuildHead`)**: Samples `Ratio = 0.2` head IDs uniformly at random (`ChaCha8Rng(5489)` streaming pass) from the centered `Int8` corpus and builds the in-memory BKT head graph (`tree.bin` + `graph.bin`) using exact `Int8` SIMD inner-product distances, yielding both faster head construction and higher graph routing accuracy.
+3. **Hybrid SPANN / SPFresh Construction (`BKT` Head Selection + Full-Precision `Int8` `BuildHead` + Quantized Code Swap + `BuildSSDIndex`)**:
+   - **Stage 3a (`SelectHead=BKT` + `Int8` `BuildHead`)**: Selects `Ratio = 0.2` balanced cluster centroids via parallel `Int8` `BKT` clustering (`SelectHeadType=BKT, ParallelBKTBuild=true`) to prevent dense-cluster overflow splits, and builds a lean in-memory BKT head graph (`NeighborhoodSize=32, TPTNumber=8, RefineIterations=1, Scale=1, CEF=500, MaxCheck=4096`) using exact `Int8` SIMD inner-product distances.
    - **Stage 3b (Head Vector Code Swap)**: Replaces `HeadIndex/vectors.bin` with the corresponding `152 B` RaBitQ 4-bit codewords indexed by `SPTAGHeadVectorIDs.bin`, copies `rabitq_b4_model.bin` to `HeadIndex/quantizer.bin`, and sets `ValueType=UInt8` and `[Quantizer]` in `HeadIndex/indexloader.ini`.
-   - **Stage 3c (`BuildSSDIndex`)**: Assigns all `N` RaBitQ 4-bit base codewords across the quantized `HeadIndex` using direct stored-code-to-ADC lookup tables (`prepare_stored_code_query`) and RNG pruning, then writes `EnableADC=true`, `ResultNum=40`, and `SpdkBatchSize` into `indexloader.ini`.
+   - **Stage 3c (`BuildSSDIndex`)**: Assigns all `N` RaBitQ 4-bit base codewords across the quantized `HeadIndex` (`MaxCheck=4096, InternalResultNum=128`) using direct stored-code-to-ADC lookup tables (`prepare_stored_code_query`) and RNG pruning, then writes `EnableADC=true`, `ResultNum=40`, and `SpdkBatchSize` into `indexloader.ini`.
 4. **Asymmetric Querying (`ADC`) + Top-40 Rerank (`Recall10@40`)**: Online search rotates the raw query once ($q_r = q_f R^\top$), precomputes query-only scalar factors (`1,036 B` ADC buffer), routes `MaxCheck = 32,768` head nodes to select `SearchInternalResultNum = 256` SSD postings via `O_DIRECT + libaio`, scores packed 4-bit entries directly with SIMD `ip_fx_u4`, and returns **Top-40 (`SearchK=40`)** candidate IDs. An external forward store fetches those `40` raw `256 B` vectors and computes exact $\langle q, x \rangle$ to emit the final **Top-10**.
 
 ---
@@ -33,14 +33,15 @@ For `D = 256` (`padded_dimension = 256`, multiple of `64`) and `bits = 4`, the I
 | **RaBitQ Model File (`.bin`)** | `2 B prefix + 24 B header + (256 + 256²) × 4 B` | **`263,194 B`** | `~258 KiB`; holds `centroid` (`1 KiB`) + `rotation` (`256 KiB`) |
 | **ADC Query Buffer (Runtime)** | `(256 + 2 + 1) × 4 B` | **`1,036 B`** | Prepared once per query (`rotated_q` + `k1xsumq` + `centroid_dot`) |
 
-### Disk & Memory Footprint Scaling (`Ratio = 0.2`, `NeighborhoodSize = 64`)
+### Disk & Memory Footprint Scaling (`Ratio = 0.2`)
 
 | Representation & Setting | Entry Bytes | **10M Measured `HeadIndex`** | **10M Measured `Postings`** | **10M Total Disk** | **213.2M Full-Scale Disk** |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Unquantized `Int8` (`64 / 12 / 12`)** | `261 B` | `1.00 GiB` | `~35–39 GiB` | `~36–40 GiB` | `~770 GiB` |
 | **Unquantized `Int8` (`64 / 16 / 16`)** | `261 B` | `1.00 GiB` | `~45 GiB` | `~46 GiB` | `~960 GiB` |
-| **RaBitQ `4-bit` (`64 / 12 / 12`)** | `157 B` | **`821 MiB`** | **`20 GiB`** | **`22 GiB`** | **`~468 GiB`** |
-| **RaBitQ `4-bit` (`64 / 16 / 16`)** | `157 B` | **`821 MiB`** | **`24 GiB`** | **`26 GiB`** | **`~554 GiB`** |
+| **RaBitQ `4-bit` (`64 / 12 / 12`)** | `157 B` | `821 MiB` | `20 GiB` | `22 GiB` | `~468 GiB` |
+| **RaBitQ `4-bit` (`64 / 16 / 16`)** | `157 B` | `821 MiB` | `24 GiB` | `26 GiB` | `~536 GiB` |
+| **RaBitQ `4-bit` (`32 / 16 / 16`, Recommended)** | `157 B` | **`560 MiB`** | **`24 GiB`** | **`26 GiB`** | **`~530 GiB`** (`~12 GiB` Head) |
 
 ---
 
@@ -89,13 +90,13 @@ target/release/quantizer \
 
 > **Model & Code Pairing Rule**: `rabitq_b4_model.bin` stores the random orthogonal matrix $R$ and rotated centroid $\mu$ used to pack `base_rabitq_b4.u8bin`. Keep each `.u8bin` file paired with the exact `rabitq_b4_model.bin` produced in the same training run.
 
-### Step 3: Build SPANN Index (`Random` + `Int8` `BuildHead` -> Swap Quantized Codes -> `BuildSSDIndex`)
+### Step 3: Build SPANN Index (`BKT` `SelectHead` + `Int8` `BuildHead` -> Swap Quantized Codes -> `BuildSSDIndex`)
 
 Index construction runs in three deterministic sub-steps:
 
-#### Step 3.1: `SelectHead=Random` and Full-Precision `Int8` `BuildHead`
+#### Step 3.1: `SelectHead=BKT` and Full-Precision `Int8` `BuildHead` (`nb=32, TPT=8, Iter=1`)
 
-Save `head_int8.ini` to select `Ratio = 0.2` head vectors and build the BKT head graph directly on `plain_centered_base.i8bin` (`BuildSSDIndex` disabled):
+Save `head_int8.ini` to select `Ratio = 0.2` balanced head centroids via `BKT` and build the lean `32`-neighbor BKT head graph directly on `plain_centered_base.i8bin` (`BuildSSDIndex` disabled):
 
 ```ini
 [Base]
@@ -109,14 +110,16 @@ IndexDirectory=/path/to/spann_rabitq4_idx
 
 [SelectHead]
 isExecute=true
-SelectHeadType=Random
+SelectHeadType=BKT
+ParallelBKTBuild=true
 Ratio=0.2
 NumberOfThreads=80
 
 [BuildHead]
 isExecute=true
-NeighborhoodSize=64
-RefineIterations=2
+NeighborhoodSize=32
+TPTNumber=8
+RefineIterations=1
 GraphNeighborhoodScale=1
 GraphCEFScale=1
 CEF=500
@@ -208,6 +211,10 @@ Rebuild=false
 RebuildSSDOnly=true
 Layers=1
 
+[BuildHead]
+NeighborhoodSize=32
+MaxCheck=4096
+
 [BuildSSDIndex]
 Storage=FILEIO
 NumberOfThreads=80
@@ -284,6 +291,14 @@ Because `40 × 256 B = 10 KiB` of exact SIMD dot products takes `< 2 µs` on CPU
 | **RaBitQ `4-bit`** | `64 / 12 / 12` | `R10@40` | **`0.8136`** | **`16.84`** | `16.88 / 20.38 / 22.33` | **`1,864`** | `3.17 / 11.21 / 2.43` | **`22 GiB`** (`821M + 20G`) |
 | **RaBitQ `4-bit`** | `64 / 16 / 16` | `R10@40` | **`0.8385`** | **`19.29`** | `19.45 / 23.26 / 26.24` | **`1,622`** | `3.30 / 12.98 / 3.00` | **`26 GiB`** (`821M + 24G`) |
 
+### 4.1 10M Build-Time & Five-Query-Set Ablation (`MC = 32,768, SIR = 256`, 40-Core Host)
+
+| Build Configuration (`0.2 / 16 / 16`) | `SelectHead` | `BuildHead` | `BuildSSD` | **Total Build** | `HeadIndex` | **ALL R@10** | **BC / GLAPI** | **SBC5K / DQA / AAO** |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: |
+| `Random` + `nb=64, Scale=2, CEF=1000, Iter=2, SSD_MC=8192` | `~2 s` | `2,937.1 s` | `2,239.0 s` | `5,179.3 s` (`1.00×`) | `821 MiB` | — | `— / 90.84%` | `96.58% / — / —` |
+| `Random` + `nb=32, TPT=8, Scale=1, CEF=500, Iter=1, SSD_MC=4096` | `~2 s` | `231.0 s` | `1,868.2 s` | `2,102.4 s` (`2.46×`) | `560 MiB` | `94.36%` | `90.80% / 90.61%` | `95.87% / 97.56% / 96.80%` |
+| **`BKT` + `nb=32, TPT=8, Scale=1, CEF=500, Iter=1, SSD_MC=4096` *(Recommended)*** | **`56.9 s`** | **`220.7 s`** | **`649.8 s`** | **`930.8 s` (`5.56×`)** | **`560 MiB`** | **`94.37%`** | **`90.79% / 90.87%`** | **`95.78% / 97.45% / 96.87%`** |
+
 ---
 
 ## 5. Measured Full-Scale `213.2M` Results (`FBV9 A` `213,188,895` Vectors, All 5 Query Sets)
@@ -356,10 +371,11 @@ Because `SPTAG` inherits separate default tables across `BKT` (`NeighborhoodGrap
 
 | Parameter | Pin Value | Why Omitting It Hurts |
 | :--- | :---: | :--- |
+| **`SelectHeadType` & `ParallelBKTBuild`** | `BKT` & `true` | Uniform `BKT` clustering (`~1 min` @ 10M) prevents dense clusters from overflowing `PostingPageLimit` during `BuildSSDIndex`, eliminating **`2.9×` slower** `zero_replica_set` online split storms caused by `Random` sampling. |
+| **`NeighborhoodSize` & `TPTNumber` & `RefineIterations`** | `32`, `8`, `1` | Cuts `HeadIndex` RAM by **32%** and accelerates `BuildHead` by **`3.7×`** vs. `nb=64, TPT=32, Iter=2` with zero recall loss (`94.37%` ALL R@10). Setting `RefineIterations=0` causes `~5%` recall loss. |
 | **`GraphNeighborhoodScale` & `GraphCEFScale`** | `1` & `1` | If omitted in custom `.ini`, `BKT` falls back to single-index defaults (`2.0` & `2.0`, expanding `CEF` to `2000` and neighbors to `128`), making `BuildHead` **`3.6×` slower** and adding **`+30 GiB` RAM**. |
-| **`CEF` & `MaxCheckForRefineGraph`** | `500` & `4096` | Paired with `RefineIterations=2`, preserves `99.7%+` of full-scale routing recall while keeping `200M+` `BuildHead` fast. |
-| **`RefineIterations`** | `2` | Setting `0` skips RNG highway-edge pruning and causes **`~5%` recall loss** while slowing down `BuildSSDIndex` due to poor BKT early-stopping. |
-| **`[BuildSSDIndex] MaxCheck` *(Build-time)*** | `4096` | Using `8192` during `BuildSSDIndex` slows SSD posting assignment by **`2.5×`** with `0.0%` recall gain at query time. |
+| **`CEF` & `MaxCheckForRefineGraph`** | `500` & `4096` | Paired with `RefineIterations=1`, preserves full-scale routing recall while keeping `200M+` `BuildHead` under `~1 h`. |
+| **`[BuildSSDIndex] MaxCheck` & `InternalResultNum` *(Build-time)*** | `4096` & `128` | Exact lossless knee point: `8192` slows `BuildSSDIndex` by `2.5×` with `0%` gain, while dropping to `(2048, 64)` loses `-0.8%` recall on `BC/GLAPI` and saves `<7%` time. |
 | **`ExcludeHead`** | `false` | `SPANN::Options` defaults to `true` (`SPTAGTest` overrides to `false`); pinning `false` ensures the `20%` head vectors are also written into SSD postings for uniform ADC scoring. |
 | **`PostingVectorLimit`** | `1` | `SPANN::Options` defaults to `118`, which silently forces `PostingPageLimit >= ceil(118 * entry_bytes / 4096)` even when a smaller page limit is requested. |
 | **`MaxID`** *(when corpus + inserts > `1B`)* | `2147483647` | `SPANN::Options` defaults to `1,000,000,000` (`1B`); any `VID >= MaxID` is **silently skipped** during posting scan without error. |
@@ -367,7 +383,7 @@ Because `SPTAG` inherits separate default tables across `BKT` (`NeighborhoodGrap
 ### 6.3 Parameters Not Recommended to Modify
 
 * **Origin-shift flags (`--norm`, `--norm_center` in `center_vectors.py`)**: Keep disabled. Only pure translation $x - c$ preserves exact `InnerProduct` ordering; L2 normalization alters vector norms and invalidates unshifted `InnerProduct` Ground Truth.
-* **`SelectHeadType=Random` when `Ratio <= 0.1` or `PostingPageLimit <= 8`**: `Random` relies on high sampling density (`Ratio = 0.2`) and wide `16`-page slack (`417` entries vs. `~88` mean). If lowering `Ratio` to `0.05–0.1` or `PostingPageLimit` to `8`, switch `SelectHeadType` to `BKT` so sparse tail clusters are still covered.
+* **`SelectHeadType=Random` on skewed web corpora**: Dense duplicate/template clusters exceed `PostingPageLimit` under uniform random sampling, triggering hours of online `zero_replica_set` `Split + Reassign` refills during `BuildSSDIndex`. Always prefer `SelectHeadType=BKT` (`ParallelBKTBuild=true`).
 * **`EnableDataCompression` (zstd) & `EnableDeltaEncoding` on RaBitQ codes**: Keep `false`. Orthogonally rotated 4-bit RaBitQ codewords have near-maximal bit entropy, yielding minimal compression savings while adding per-query CPU decompression latency.
 * **Standalone `SearchPostingPageLimit` tuning in `FILEIO` mode**: Currently `ExtraDynamicSearcher` enforces `search_posting_page_limit = posting_page_limit` internally, so setting a smaller `SearchPostingPageLimit` alone has no runtime effect.
 
