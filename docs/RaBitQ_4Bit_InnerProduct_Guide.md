@@ -117,9 +117,13 @@ NumberOfThreads=80
 isExecute=true
 NeighborhoodSize=64
 RefineIterations=2
+GraphNeighborhoodScale=1
+GraphCEFScale=1
+CEF=500
+MaxCheckForRefineGraph=4096
+MaxCheck=4096
 BKTLambdaFactor=100.0
 AddCountForRebuild=10000
-MaxCheck=8192
 NumberOfThreads=80
 
 [BuildSSDIndex]
@@ -177,7 +181,7 @@ PY
 
 #### Step 3.3: Build SSD Postings on All RaBitQ 4-Bit Vectors (`RebuildSSDOnly=true`)
 
-Save `build_ssd.ini` (keep `[BuildSSDIndex] MaxCheck=8192` and `InternalResultNum=128` during construction for fast posting assignment; query-time `MaxCheck=32768` and `SearchInternalResultNum=256` are applied during evaluation):
+Save `build_ssd.ini` (keep `[BuildSSDIndex] MaxCheck=4096` and `InternalResultNum=128` during construction for fast posting assignment; query-time `MaxCheck=32768` and `SearchInternalResultNum=256` are applied during evaluation):
 
 ```ini
 [Benchmark]
@@ -217,7 +221,7 @@ SpdkBatchSize=256
 EnableADC=true
 LatencyLimit=50
 AppendThreadNum=48
-MaxCheck=8192
+MaxCheck=4096
 MaxSizeGB=680
 StartFileSizeGB=500
 GrowthFileSizeGB=20
