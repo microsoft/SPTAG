@@ -96,7 +96,14 @@ Index construction runs in three deterministic sub-steps:
 
 #### Step 3.1: `SelectHead=BKT` and Full-Precision `Int8` `BuildHead`
 
-Save `head_int8.ini` to select `Ratio = 0.2` balanced head centroids via `BKT` and build the BKT head graph directly on `plain_centered_base.i8bin` (`BuildSSDIndex` disabled; for `< 1.5 h` ultra-fast / `12 GiB` low-RAM builds at `~91.3%` recall, change `NeighborhoodSize=32` and `RefineIterations=1`):
+Choose one of the two verified `[BuildHead]` presets depending on your build-time vs. recall budget (note: this exact `[BuildHead]` section also applies directly to unquantized `Int8` SPANN builds without RaBitQ):
+
+| Preset | `[BuildHead]` Key Settings | `213.2M` `BuildHead` (`Ratio=0.2` / `0.1`) | `213.2M` `GLAPI` / `SBC5K` (`MC=32k, SIR=256`) |
+| :--- | :---: | :---: | :---: |
+| **High-Recall Default** *(shown below)* | `NeighborhoodSize=64, TPTNumber=8, RefineIterations=2` | **`~2.8 h`** / `~1.1 h` | **`~87.5%` / `~95.8%`** (`ALL ~93.0%`) |
+| **Fast / Low-RAM (`12 GiB` Head)** | `NeighborhoodSize=32, TPTNumber=8, RefineIterations=1` | **`1.30 h`** / **`~0.5 h`** | **`85.84%` / `94.17%`** (`ALL 91.33%`) |
+
+Save `head_int8.ini` (`BuildSSDIndex` disabled):
 
 ```ini
 [Base]
@@ -420,8 +427,8 @@ At `213.2M` (`~43.8M` head nodes), scaling `MaxCheck` (`16,384` / `32,768`) and 
 | **0. Pre-Optimization Baseline** (`RaBitQ-4b` SDC) | `nb=64, TPT=32, Iter=2, Scale=2, CEF=1000, MC=8192` | `~40.6 h` *(Select+Head `42.0 h`)* | `1.0×` | `18.0 GiB` | `93.07%` |
 | **1. Hybrid `Int8` `BuildHead` (`D0` Full Scale)** | `nb=64, TPT=32, Iter=2, Scale=2, CEF=1000, MC=8192` | `~21.5 h` | `1.9×` | `18.0 GiB` | `~93.1%` |
 | **2. Aligned Standard Scale (`D2`)** | `nb=64, TPT=32, Iter=2, Scale=1, CEF=500, MC=4096` | **`4.15 h`** (`14,957 s`) | **`9.8×`** | `18.0 GiB` | `~93.0%` |
-| **3. Recommended Balanced (`TPT=8, Iter=2`)** | `nb=64, TPT=8, Iter=2, Scale=1, CEF=500, MC=4096` | **`~2.8 h`** *(nb=32: `~2.2 h`)* | **`~14.5×`** | `18.0 GiB` *(12.0 GiB)* | **`~93.0%`** |
-| **4. Ultra-Fast Single-Pass (`nb=32, TPT=8, Iter=1`)** | `nb=32, TPT=8, Iter=1, Scale=1, CEF=500, MC=4096` | **`1.30 h`** (`4,688 s`) | **`31.2×`** | **`12.0 GiB`** | `91.33%` (`GLAPI 85.84%`) |
+| **3. Recommended Balanced (`TPT=8, Iter=2`)** | `nb=64, TPT=8, Iter=2, Scale=1, CEF=500, MC=4096` | **`~2.8 h`** *(nb=32: `~2.2 h`)* | **`~14.5×`** | `18.0 GiB` *(12.0 GiB)* | **`~93.0%`** (`GLAPI ~87.5%, SBC5K ~95.8%`) |
+| **4. Ultra-Fast Single-Pass (`nb=32, TPT=8, Iter=1`)** | `nb=32, TPT=8, Iter=1, Scale=1, CEF=500, MC=4096` | **`1.30 h`** (`4,688 s`) | **`31.2×`** | **`12.0 GiB`** | `91.33%` (`GLAPI 85.84%, SBC5K 94.17%`) |
 
 ---
 

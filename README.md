@@ -29,7 +29,7 @@ compatibility with C++ SPTAG (`users/qiazh/pre-merge-tikv-bugfix`).
 | Search vectors in memory | `BKT` / `KDT` (`BktIndex<T>`, `KdtIndex<T>`) | [CLI quick start](docs/CLIQuickStart.md), [Parameters](docs/Parameters.md) |
 | Search disk-backed postings | `SPANN` (`STATIC` / `FILEIO`) | [SPANN configuration](docs/GettingStart.md#spann-index-build) |
 | Maintain a changing corpus | `SPFresh` incremental insert/delete, split/merge/reassign & WAL | [Dynamic indexing](docs/Architecture.md#dynamic-index-maintenance) |
-| Reduce vector storage cost | `PQ` / `OPQ` and Global `RaBitQ` (L2 & InnerProduct, auto-tuner) | [Quantization and tuning](docs/RaBitQ_Global_Quantizer.md) |
+| Reduce vector storage cost | `PQ` / `OPQ` and Global `RaBitQ` (L2 & InnerProduct, auto-tuner) | [RaBitQ 4-Bit IP Guide](docs/RaBitQ_4Bit_InnerProduct_Guide.md), [Quantization and tuning](docs/RaBitQ_Global_Quantizer.md) |
 | Put dynamic postings in a storage cluster | `TiKV` RawKV backend (`TIKVIO` + lazy `0xff` `TiKVVersionMap`) | [TiKV integration](docs/TiKV-Integration.md) |
 | Scale serving & construction across machines | `server`, `aggregator`, `client`, `balanceddatapartition`; SPIRE lineage | [Construction architecture](docs/Architecture.md#construction-and-multi-layer-indexes) |
 
