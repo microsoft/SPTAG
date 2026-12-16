@@ -224,6 +224,7 @@ SearchPostingPageLimit=16
 BufferLength=16
 PostingVectorLimit=1
 ExcludeHead=false
+AllowZeroReplica=true
 InternalResultNum=128
 SearchInternalResultNum=256
 SpdkBatchSize=256
@@ -248,7 +249,7 @@ BENCHMARK_OUTPUT=/path/to/build_output.json \
   target/release/SPTAGTest --run_test=SPFreshTest/BenchmarkFromConfig
 ```
 
-To evaluate all query sets at `MaxCheck=32768, SearchInternalResultNum=256` against the completed index, set `Rebuild=false`, `RebuildSSDOnly=false`, and `[BuildSSDIndex] MaxCheck=32768` (`SearchInternalResultNum=256, SpdkBatchSize=256`), pointing `QueryPath`, `TruthPath`, `NumQueries`, and `OutputFile` to each query set.
+To evaluate all query sets at `MaxCheck=32768, SearchInternalResultNum=256` against the completed index, set `Rebuild=false`, `RebuildSSDOnly=false`, `[BuildHead] MaxCheck=32768`, and `[BuildSSDIndex] MaxCheck=32768` (`SearchInternalResultNum=256, SpdkBatchSize=256`; set `NumSearchThreads=1` for single-query latency/I/O benchmarks or `NumSearchThreads=32` for multi-threaded throughput QPS), pointing `QueryPath`, `TruthPath`, `NumQueries`, and `OutputFile` to each query set.
 
 ### Step 4: Online Full-Precision Rerank (`Top-40 -> Top-10`)
 
@@ -377,6 +378,7 @@ Because `SPTAG` inherits separate default tables across `BKT` (`NeighborhoodGrap
 | **`CEF` & `MaxCheckForRefineGraph`** | `500` & `4096` | Paired with `RefineIterations=1`, preserves full-scale routing recall while keeping `200M+` `BuildHead` under `~1 h`. |
 | **`[BuildSSDIndex] MaxCheck` & `InternalResultNum` *(Build-time)*** | `4096` & `128` | Exact lossless knee point: `8192` slows `BuildSSDIndex` by `2.5×` with `0%` gain, while dropping to `(2048, 64)` loses `-0.8%` recall on `BC/GLAPI` and saves `<7%` time. |
 | **`ExcludeHead`** | `false` | `SPANN::Options` defaults to `true` (`SPTAGTest` overrides to `false`); pinning `false` ensures the `20%` head vectors are also written into SSD postings for uniform ADC scoring. |
+| **`AllowZeroReplica`** | `true` *(Static)* / `false` *(100% ID Audit)* | `SPTAGTest` defaults to `false`, which spends `2–3 h` splitting >`834`-duplicate boilerplate clusters after `BuildSSDIndex` finishes. Set `true` to match `ssdserving` immediate exit (`~4.6 h`), or `false` only when every duplicate DocID must be self-reachable. |
 | **`PostingVectorLimit`** | `1` | `SPANN::Options` defaults to `118`, which silently forces `PostingPageLimit >= ceil(118 * entry_bytes / 4096)` even when a smaller page limit is requested. |
 | **`MaxID`** *(when corpus + inserts > `1B`)* | `2147483647` | `SPANN::Options` defaults to `1,000,000,000` (`1B`); any `VID >= MaxID` is **silently skipped** during posting scan without error. |
 
