@@ -1,0 +1,262 @@
+{
+  "kind": "custom-command",
+  "description": "In-process multi-tenant SPANN query & dynamic Insert correctness, LRU dirty-eviction/WAL crash-recovery, RSS/thread stability, and optional Base-vs-PR A/B gate",
+  "suites": ["multitenant-suite"],
+  "min_free_gib": 8,
+  "command": [
+    "python3",
+    "{repo_root}/Tools/ci/multitenant_bench_gate.py",
+    "--repo-root", "{repo_root}",
+    "--work-dir", "{work_dir}",
+    "--metrics-json", "{metrics_json}",
+    "--sift-data-dir", "{sift_data_dir}",
+    "--allow-synthetic"
+  ],
+  "rules": [
+    {
+      "metric": "total_errors",
+      "op": "==",
+      "value": 0,
+      "severity": "block",
+      "description": "Zero query or insert errors across legacy, all-resident, LRU churn, and crash-recovery modes"
+    },
+    {
+      "metric": "insert_errors",
+      "op": "==",
+      "value": 0,
+      "severity": "block",
+      "description": "Zero dynamic Insert, concurrent read, or post-reopen verification errors"
+    },
+    {
+      "metric": "insert_vid_verified",
+      "op": "==",
+      "value": 1,
+      "severity": "block",
+      "description": "Contiguous duplicate-free VID assignment across all concurrent writers and tenants"
+    },
+    {
+      "metric": "failed_nodes",
+      "op": "==",
+      "value": 0,
+      "severity": "block",
+      "description": "TenantIndexManager must never enter failed state"
+    },
+    {
+      "metric": "over_byte_target",
+      "op": "==",
+      "value": 0,
+      "severity": "block",
+      "description": "Resident byte target must not remain exceeded"
+    },
+    {
+      "metric": "lru_slot_excess",
+      "op": "==",
+      "value": 0,
+      "severity": "block",
+      "description": "Resident tenant count must strictly obey maxResidentTenants across query and insert"
+    },
+    {
+      "metric": "insert_reopen_thread_excess",
+      "op": "==",
+      "value": 0,
+      "severity": "block",
+      "description": "Read-only reopen after dynamic Insert + Checkpoint must not respawn background update threads"
+    },
+    {
+      "metric": "resident_recall_at_5",
+      "op": ">=",
+      "value": 0.94,
+      "severity": "block",
+      "description": "Exact Top-5 recall floor in all-resident mode"
+    },
+    {
+      "metric": "lru_recall_at_5",
+      "op": ">=",
+      "value": 0.94,
+      "severity": "block",
+      "description": "Exact Top-5 recall floor after full-pass LRU eviction and reload"
+    },
+    {
+      "metric": "lru_vs_resident_recall_abs_diff",
+      "op": "<=",
+      "value": 0.005,
+      "severity": "block",
+      "description": "LRU eviction/reload must preserve resident index recall"
+    },
+    {
+      "metric": "insert_resident_recall_at_5",
+      "op": ">=",
+      "value": 0.94,
+      "severity": "block",
+      "description": "Exact post-Insert + post-Checkpoint Top-5 recall floor in all-resident mode"
+    },
+    {
+      "metric": "insert_lru_recall_at_5",
+      "op": ">=",
+      "value": 0.94,
+      "severity": "block",
+      "description": "Exact post-Insert Top-5 recall floor after dirty-tenant LRU evictions and Checkpoint"
+    },
+    {
+      "metric": "insert_crash_recall_at_5",
+      "op": ">=",
+      "value": 0.94,
+      "severity": "block",
+      "description": "Exact post-Insert Top-5 recall floor after dirty-LRU churn, uncheckpointed _exit(0) crash, and WAL replay"
+    },
+    {
+      "metric": "lru_total_loads",
+      "op": ">",
+      "value": 0,
+      "severity": "block",
+      "description": "Constrained-LRU run must exercise cold tenant loads"
+    },
+    {
+      "metric": "lru_total_evictions",
+      "op": ">",
+      "value": 0,
+      "severity": "block",
+      "description": "Constrained-LRU run must exercise tenant evictions"
+    },
+    {
+      "metric": "insert_lru_evictions",
+      "op": ">",
+      "value": 0,
+      "severity": "block",
+      "description": "Constrained-LRU Insert run must exercise dirty tenant snapshot evictions"
+    },
+    {
+      "metric": "lru_hot_t0_hit_rate",
+      "op": ">=",
+      "value": 0.55,
+      "severity": "block",
+      "description": "Hot tenant must stay cached under 70/30 Zipf-like skew"
+    },
+    {
+      "metric": "peak_rss_mib",
+      "op": "<=",
+      "value": 1536.0,
+      "severity": "block",
+      "description": "Read-only query peak RSS ceiling guarding lazy allocation and LRU reclamation"
+    },
+    {
+      "metric": "insert_peak_rss_mib",
+      "op": "<=",
+      "value": 2048.0,
+      "severity": "block",
+      "description": "Dynamic Insert peak RSS ceiling across 12 dirty tenants and LRU eviction"
+    },
+    {
+      "metric": "resident_vs_legacy_qps_ratio",
+      "op": ">=",
+      "value": 0.70,
+      "severity": "perf",
+      "description": "All-resident multi-tenant QPS relative to single-tenant SPANN"
+    },
+    {
+      "metric": "resident_vs_legacy_p95_ratio",
+      "op": "<=",
+      "value": 1.45,
+      "severity": "perf",
+      "description": "All-resident multi-tenant P95 latency relative to single-tenant SPANN"
+    },
+    {
+      "metric": "insert_resident_vs_legacy_vec_ratio",
+      "op": ">=",
+      "value": 0.55,
+      "severity": "perf",
+      "description": "Multi-tenant concurrent Insert vec/s across 12 tenants relative to single-tenant legacy SPANN"
+    },
+    {
+      "metric": "lru_max_load_ms",
+      "op": "<=",
+      "value": 500.0,
+      "severity": "perf",
+      "description": "Cold tenant load latency ceiling"
+    },
+    {
+      "metric": "lru_max_eviction_ms",
+      "op": "<=",
+      "value": 500.0,
+      "severity": "perf",
+      "description": "LRU tenant eviction latency ceiling"
+    },
+    {
+      "metric": "ab_resident_recall_delta",
+      "op": ">=",
+      "value": -0.002,
+      "severity": "block",
+      "description": "Candidate vs Base resident Recall@5 delta"
+    },
+    {
+      "metric": "ab_lru_recall_delta",
+      "op": ">=",
+      "value": -0.002,
+      "severity": "block",
+      "description": "Candidate vs Base LRU Recall@5 delta"
+    },
+    {
+      "metric": "ab_insert_recall_delta",
+      "op": ">=",
+      "value": -0.002,
+      "severity": "block",
+      "description": "Candidate vs Base post-Insert Recall@5 delta"
+    },
+    {
+      "metric": "ab_resident_qps_ratio",
+      "op": ">=",
+      "value": 0.90,
+      "severity": "perf",
+      "description": "Candidate vs Base all-resident QPS ratio"
+    },
+    {
+      "metric": "ab_resident_p95_ratio",
+      "op": "<=",
+      "value": 1.15,
+      "severity": "perf",
+      "description": "Candidate vs Base all-resident P95 latency ratio"
+    },
+    {
+      "metric": "ab_lru_hot_qps_ratio",
+      "op": ">=",
+      "value": 0.85,
+      "severity": "perf",
+      "description": "Candidate vs Base LRU hot-skew QPS ratio"
+    },
+    {
+      "metric": "ab_lru_hot_p95_ratio",
+      "op": "<=",
+      "value": 1.20,
+      "severity": "perf",
+      "description": "Candidate vs Base LRU hot-skew P95 latency ratio"
+    },
+    {
+      "metric": "ab_peak_rss_ratio",
+      "op": "<=",
+      "value": 1.15,
+      "severity": "perf",
+      "description": "Candidate vs Base peak RSS ratio"
+    },
+    {
+      "metric": "ab_insert_resident_vec_ratio",
+      "op": ">=",
+      "value": 0.85,
+      "severity": "perf",
+      "description": "Candidate vs Base all-resident dynamic Insert throughput ratio"
+    },
+    {
+      "metric": "ab_insert_resident_p95_ratio",
+      "op": "<=",
+      "value": 1.25,
+      "severity": "perf",
+      "description": "Candidate vs Base all-resident dynamic Insert P95 latency ratio"
+    },
+    {
+      "metric": "ab_insert_lru_hot_vec_ratio",
+      "op": ">=",
+      "value": 0.85,
+      "severity": "perf",
+      "description": "Candidate vs Base constrained-LRU dynamic Insert throughput ratio"
+    }
+  ]
+}

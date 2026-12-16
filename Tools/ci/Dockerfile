@@ -25,6 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libboost-test-dev \
     libboost-thread-dev \
     libnuma-dev \
+    librocksdb-dev \
     libtbb-dev \
     ninja-build \
     nodejs \

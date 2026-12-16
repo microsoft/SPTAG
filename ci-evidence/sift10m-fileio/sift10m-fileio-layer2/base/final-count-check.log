@@ -1,267 +1,277 @@
-[1] 2026-12-14 01:05:00 Using AVX512 InstructionSet!
-[1] 2026-12-14 01:05:00 Setting DataBlockSize with value 1048576
-[1] 2026-12-14 01:05:00 Setting DataCapacity with value 2147483647
-[1] 2026-12-14 01:05:00 Setting DeletedIDs with value DeletedIDs.bin
-[1] 2026-12-14 01:05:00 Setting DeleteHeadVectors with value false
-[1] 2026-12-14 01:05:00 Setting Dim with value 128
-[1] 2026-12-14 01:05:00 Setting DistCalcMethod with value L2
-[1] 2026-12-14 01:05:00 Setting GenerateTruth with value false
-[1] 2026-12-14 01:05:00 Setting GlobalIDPath with value 
-[1] 2026-12-14 01:05:00 Setting HeadIndexFolder with value HeadIndex
-[1] 2026-12-14 01:05:00 Setting HeadVectorIDs with value SPTAGHeadVectorIDs.bin
-[1] 2026-12-14 01:05:00 Setting HeadVectors with value SPTAGHeadVectors.bin
-[1] 2026-12-14 01:05:00 Setting IndexAlgoType with value BKT
-[1] 2026-12-14 01:05:00 Setting IndexDirectory with value /raid/qiazh/sift10m-ci/sift10m-runs/sift10m-fileio-layer2-base/index_9
-[1] 2026-12-14 01:05:00 Setting QuantizerFilePath with value 
-[1] 2026-12-14 01:05:00 Setting QueryDelimiter with value |
-[1] 2026-12-14 01:05:00 Setting QueryPath with value 
-[1] 2026-12-14 01:05:00 Setting QuerySize with value -1
-[1] 2026-12-14 01:05:00 Setting QueryType with value Undefined
-[1] 2026-12-14 01:05:00 Setting SSDIndex with value SPTAGFullList.bin
-[1] 2026-12-14 01:05:00 Setting SSDIndexFileNum with value 1
-[1] 2026-12-14 01:05:00 Setting TruthPath with value 
-[1] 2026-12-14 01:05:00 Setting TruthType with value Undefined
-[1] 2026-12-14 01:05:00 Setting ValueType with value UInt8
-[1] 2026-12-14 01:05:00 Setting VectorDelimiter with value |
-[1] 2026-12-14 01:05:00 Setting VectorPath with value perftest_vector.bin.UInt8_9900000_128
-[1] 2026-12-14 01:05:00 Setting VectorSize with value 10000000
-[1] 2026-12-14 01:05:00 Setting VectorType with value DEFAULT
-[1] 2026-12-14 01:05:00 Setting WarmupDelimiter with value |
-[1] 2026-12-14 01:05:00 Setting WarmupPath with value 
-[1] 2026-12-14 01:05:00 Setting WarmupSize with value -1
-[1] 2026-12-14 01:05:00 Setting WarmupType with value Undefined
-[1] 2026-12-14 01:05:00 Setting AnalyzeOnly with value false
-[1] 2026-12-14 01:05:00 Setting BKTKmeansK with value 32
-[1] 2026-12-14 01:05:00 Setting BKTLambdaFactor with value -1.000000
-[1] 2026-12-14 01:05:00 Setting BKTLeafSize with value 8
-[1] 2026-12-14 01:05:00 Setting CalcStd with value false
-[1] 2026-12-14 01:05:00 Setting Count with value 0
-[1] 2026-12-14 01:05:00 Setting isExecute with value true
-[1] 2026-12-14 01:05:00 Setting NoOutput with value false
-[1] 2026-12-14 01:05:00 Setting NumberOfThreads with value 80
-[1] 2026-12-14 01:05:00 Setting ParallelBKTBuild with value true
-[1] 2026-12-14 01:05:00 Setting PrintSizeCount with value true
-[1] 2026-12-14 01:05:00 Setting Ratio with value 0.200000
-[1] 2026-12-14 01:05:00 Setting RecursiveCheckSmallCluster with value true
-[1] 2026-12-14 01:05:00 Setting SamplesNumber with value 1000
-[1] 2026-12-14 01:05:00 Setting SaveBKT with value false
-[1] 2026-12-14 01:05:00 Setting SelectDynamically with value true
-[1] 2026-12-14 01:05:00 Setting SelectHeadType with value BKT
-[1] 2026-12-14 01:05:00 Setting SelectThreshold with value 5
-[1] 2026-12-14 01:05:00 Setting SplitFactor with value 5
-[1] 2026-12-14 01:05:00 Setting SplitMaxTry with value 8
-[1] 2026-12-14 01:05:00 Setting SplitThreshold with value 10
-[1] 2026-12-14 01:05:00 Setting TreeNumber with value 1
-[1] 2026-12-14 01:05:00 Setting AddCEF with value 500
-[1] 2026-12-14 01:05:00 Setting AddCountForRebuild with value 10000
-[1] 2026-12-14 01:05:00 Setting BKTKmeansK with value 32
-[1] 2026-12-14 01:05:00 Setting BKTLambdaFactor with value 100.000000
-[1] 2026-12-14 01:05:00 Setting BKTLeafSize with value 8
-[1] 2026-12-14 01:05:00 Setting BKTNumber with value 1
-[1] 2026-12-14 01:05:00 Setting CEF with value 1000
-[1] 2026-12-14 01:05:00 Setting DataBlockSize with value 1048576
-[1] 2026-12-14 01:05:00 Setting DataCapacity with value 2147483647
-[1] 2026-12-14 01:05:00 Setting DeletePercentageForRefine with value 0.400000
-[1] 2026-12-14 01:05:00 Setting DeleteVectorFilePath with value deletes.bin
-[1] 2026-12-14 01:05:00 Setting DistCalcMethod with value L2
-[1] 2026-12-14 01:05:00 Setting EnableBfs with value 0
-[1] 2026-12-14 01:05:00 Setting EnableRebuild with value 0
-[1] 2026-12-14 01:05:00 Setting GPUGraphType with value 2
-[1] 2026-12-14 01:05:00 Setting GPULeafSize with value 500
-[1] 2026-12-14 01:05:00 Setting GPURefineDepth with value 30
-[1] 2026-12-14 01:05:00 Setting GPURefineSteps with value 0
-[1] 2026-12-14 01:05:00 Setting GraphCEFScale with value 2.000000
-[1] 2026-12-14 01:05:00 Setting GraphFilePath with value graph.bin
-[1] 2026-12-14 01:05:00 Setting GraphNeighborhoodScale with value 2.000000
-[1] 2026-12-14 01:05:00 Setting HashTableExponent with value 4
-[1] 2026-12-14 01:05:00 Setting HeadNumGPUs with value 1
-[1] 2026-12-14 01:05:00 Setting isExecute with value true
-[1] 2026-12-14 01:05:00 Setting MaxCheck with value 8192
-[1] 2026-12-14 01:05:00 Setting MaxCheckForRefineGraph with value 8192
-[1] 2026-12-14 01:05:00 Setting MetaRecordSize with value 10
-[1] 2026-12-14 01:05:00 Setting NeighborhoodSize with value 32
-[1] 2026-12-14 01:05:00 Setting NumberOfInitialDynamicPivots with value 50
-[1] 2026-12-14 01:05:00 Setting NumberOfOtherDynamicPivots with value 4
-[1] 2026-12-14 01:05:00 Setting NumberOfThreads with value 80
-[1] 2026-12-14 01:05:00 Setting NumTopDimensionTpTreeSplit with value 5
-[1] 2026-12-14 01:05:00 Setting ParallelBKTBuild with value true
-[1] 2026-12-14 01:05:00 Setting ParallelTPTBuild with value true
-[1] 2026-12-14 01:05:00 Setting RefineIterations with value 2
-[1] 2026-12-14 01:05:00 Setting RNGFactor with value 1.000000
-[1] 2026-12-14 01:05:00 Setting Samples with value 1000
-[1] 2026-12-14 01:05:00 Setting ThresholdOfNumberOfContinuousNoBetterPropagation with value 3
-[1] 2026-12-14 01:05:00 Setting TPTBalanceFactor with value 2
-[1] 2026-12-14 01:05:00 Setting TPTLeafSize with value 2000
-[1] 2026-12-14 01:05:00 Setting TPTNumber with value 32
-[1] 2026-12-14 01:05:00 Setting TreeFilePath with value tree.bin
-[1] 2026-12-14 01:05:00 Setting VectorFilePath with value vectors.bin
-[1] 2026-12-14 01:05:00 Setting AllowZeroReplica with value false
-[1] 2026-12-14 01:05:00 Setting AppendThreadNum with value 48
-[1] 2026-12-14 01:05:00 Setting AsyncAppendQueueSize with value 0
-[1] 2026-12-14 01:05:00 Setting AsyncMergeInSearch with value false
-[1] 2026-12-14 01:05:00 Setting AsyncRpcMaxInflight with value 0
-[1] 2026-12-14 01:05:00 Setting Batch with value 1000
-[1] 2026-12-14 01:05:00 Setting Batches with value 1
-[1] 2026-12-14 01:05:00 Setting BufferLength with value 4
-[1] 2026-12-14 01:05:00 Setting BuildSsdIndex with value true
-[1] 2026-12-14 01:05:00 Setting CacheShards with value 1
-[1] 2026-12-14 01:05:00 Setting CacheSizeGB with value 0
-[1] 2026-12-14 01:05:00 Setting CalTruth with value true
-[1] 2026-12-14 01:05:00 Setting CenteringToZero with value false
-[1] 2026-12-14 01:05:00 Setting ChecksumCheck with value false
-[1] 2026-12-14 01:05:00 Setting ChecksumFile with value checksum
-[1] 2026-12-14 01:05:00 Setting ChecksumInRead with value false
-[1] 2026-12-14 01:05:00 Setting ConsistencyCheck with value false
-[1] 2026-12-14 01:05:00 Setting Days with value 0
-[1] 2026-12-14 01:05:00 Setting DebugBuildInternalResultNum with value 64
-[1] 2026-12-14 01:05:00 Setting DeletePercentageForRefine with value 0.400000
-[1] 2026-12-14 01:05:00 Setting DeleteQPS with value -1
-[1] 2026-12-14 01:05:00 Setting DictBufferCapacity with value 204800
-[1] 2026-12-14 01:05:00 Setting DisableCheckpoint with value false
-[1] 2026-12-14 01:05:00 Setting DisableReassign with value false
-[1] 2026-12-14 01:05:00 Setting DistributedVersionMap with value false
-[1] 2026-12-14 01:05:00 Setting EnableADC with value false
-[1] 2026-12-14 01:05:00 Setting EnableDataCompression with value false
-[1] 2026-12-14 01:05:00 Setting EnableDeltaEncoding with value false
-[1] 2026-12-14 01:05:00 Setting EnableDictTraining with value true
-[1] 2026-12-14 01:05:00 Setting EnablePostingListRearrange with value false
-[1] 2026-12-14 01:05:00 Setting EnableWAL with value false
-[1] 2026-12-14 01:05:00 Setting EndVectorNum with value -1
-[1] 2026-12-14 01:05:00 Setting ExcludeHead with value false
-[1] 2026-12-14 01:05:00 Setting FullDeletedIDFile with value fulldeleted
-[1] 2026-12-14 01:05:00 Setting FullVectorPath with value 
-[1] 2026-12-14 01:05:00 Setting GPUSSDLeafSize with value 200
-[1] 2026-12-14 01:05:00 Setting GPUSSDNumTrees with value 100
-[1] 2026-12-14 01:05:00 Setting GrowthFileSizeGB with value 10
-[1] 2026-12-14 01:05:00 Setting GrowthThreshold with value 0.050000
-[1] 2026-12-14 01:05:00 Setting HashTableExponent with value 4
-[1] 2026-12-14 01:05:00 Setting InPlace with value true
-[1] 2026-12-14 01:05:00 Setting InsertThreadNum with value 1
-[1] 2026-12-14 01:05:00 Setting InternalResultNum with value 64
-[1] 2026-12-14 01:05:00 Setting IOThreadsPerHandler with value 4
-[1] 2026-12-14 01:05:00 Setting IOTimeout with value 30
-[1] 2026-12-14 01:05:00 Setting isExecute with value true
-[1] 2026-12-14 01:05:00 Setting IterativeSearchHeadBatch with value 32
-[1] 2026-12-14 01:05:00 Setting KVFile with value rocksdb
-[1] 2026-12-14 01:05:00 Setting LatencyLimit with value 50.000000
-[1] 2026-12-14 01:05:00 Setting Layers with value 2
-[1] 2026-12-14 01:05:00 Setting LoadAllVectors with value false
-[1] 2026-12-14 01:05:00 Setting LogFile with value 
-[1] 2026-12-14 01:05:00 Setting MaxCheck with value 8192
-[1] 2026-12-14 01:05:00 Setting MaxDistRatio with value 10000.000000
-[1] 2026-12-14 01:05:00 Setting MaxFileSizeGB with value 300
-[1] 2026-12-14 01:05:00 Setting MaxID with value 1000000000
-[1] 2026-12-14 01:05:00 Setting MaxInternalResultNum with value -1
-[1] 2026-12-14 01:05:00 Setting MergeThreshold with value 10
-[1] 2026-12-14 01:05:00 Setting MinDictTrainingBufferSize with value 10240000
-[1] 2026-12-14 01:05:00 Setting MinInternalResultNum with value -1
-[1] 2026-12-14 01:05:00 Setting NumberOfThreads with value 80
-[1] 2026-12-14 01:05:00 Setting NumGPUs with value 1
-[1] 2026-12-14 01:05:00 Setting OneClusterCutMax with value true
-[1] 2026-12-14 01:05:00 Setting OnlySearchFinalBatch with value false
-[1] 2026-12-14 01:05:00 Setting OutOfPlace with value false
-[1] 2026-12-14 01:05:00 Setting OutputEmptyReplicaID with value false
-[1] 2026-12-14 01:05:00 Setting PersistentBufferPath with value 
-[1] 2026-12-14 01:05:00 Setting PostingCountCacheCapacity with value 100000
-[1] 2026-12-14 01:05:00 Setting PostingPageLimit with value 4
-[1] 2026-12-14 01:05:00 Setting PostingVectorLimit with value 118
-[1] 2026-12-14 01:05:00 Setting QpsLimit with value 0
-[1] 2026-12-14 01:05:00 Setting QueryCountLimit with value 2147483647
-[1] 2026-12-14 01:05:00 Setting ReassignK with value 64
-[1] 2026-12-14 01:05:00 Setting ReassignThreadNum with value 0
-[1] 2026-12-14 01:05:00 Setting RecallAnalysis with value false
-[1] 2026-12-14 01:05:00 Setting RecallTestSampleNumber with value 100
-[1] 2026-12-14 01:05:00 Setting Recovery with value false
-[1] 2026-12-14 01:05:00 Setting ReplicaCount with value 8
-[1] 2026-12-14 01:05:00 Setting Rerank with value 0
-[1] 2026-12-14 01:05:00 Setting ResultNum with value 10
-[1] 2026-12-14 01:05:00 Setting ResumeLayer with value -1
-[1] 2026-12-14 01:05:00 Setting RNGFactor with value 1.000000
-[1] 2026-12-14 01:05:00 Setting Sampling with value 4
-[1] 2026-12-14 01:05:00 Setting SearchCheckVersionMapOnlyLayer0 with value true
-[1] 2026-12-14 01:05:00 Setting SearchDuringUpdate with value true
-[1] 2026-12-14 01:05:00 Setting SearchInternalResultNum with value 64
-[1] 2026-12-14 01:05:00 Setting SearchPostingPageLimit with value 4
-[1] 2026-12-14 01:05:00 Setting SearchResult with value 
-[1] 2026-12-14 01:05:00 Setting SearchThreadNum with value 32
-[1] 2026-12-14 01:05:00 Setting SearchTimes with value 1
-[1] 2026-12-14 01:05:00 Setting ShareDB with value true
-[1] 2026-12-14 01:05:00 Setting ShowUpdateProgress with value true
-[1] 2026-12-14 01:05:00 Setting SpdkBatchSize with value 64
-[1] 2026-12-14 01:05:00 Setting SsdInfoFile with value ssdinfo
-[1] 2026-12-14 01:05:00 Setting SsdMappingFile with value ssdmapping
-[1] 2026-12-14 01:05:00 Setting StartFileSizeGB with value 1
-[1] 2026-12-14 01:05:00 Setting SteadyState with value true
-[1] 2026-12-14 01:05:00 Setting Step with value 0
-[1] 2026-12-14 01:05:00 Setting StepInternalResultNum with value -1
-[1] 2026-12-14 01:05:00 Setting Storage with value FILEIO
-[1] 2026-12-14 01:05:00 Setting StressTest with value false
-[1] 2026-12-14 01:05:00 Setting TiKVKeyPrefix with value spann
-[1] 2026-12-14 01:05:00 Setting TiKVPDAddresses with value 127.0.0.1:2379
-[1] 2026-12-14 01:05:00 Setting TmpDir with value tmpdir
-[1] 2026-12-14 01:05:00 Setting TruthFilePrefix with value 
-[1] 2026-12-14 01:05:00 Setting TruthResultNum with value -1
-[1] 2026-12-14 01:05:00 Setting Update with value true
-[1] 2026-12-14 01:05:00 Setting UpdateFilePrefix with value 
-[1] 2026-12-14 01:05:00 Setting UpdateMappingPrefix with value 
-[1] 2026-12-14 01:05:00 Setting UseDirectIO with value false
-[1] 2026-12-14 01:05:00 Setting UseMultiChunkPosting with value false
-[1] 2026-12-14 01:05:00 Setting VersionChunkSize with value 4096
-[1] 2026-12-14 01:05:00 Setting ZstdCompressLevel with value 0
-[1] 2026-12-14 01:05:00 Setting IndexDirectory with value /raid/qiazh/sift10m-ci/sift10m-runs/sift10m-fileio-layer2-base/index_9
-[1] 2026-12-14 01:05:00 Load Vector (400426,128) Finish!
-[1] 2026-12-14 01:05:00 Load BKT (1,399932) Finish!
-[1] 2026-12-14 01:05:00 Load RNG (400426,32) Finish!
-[1] 2026-12-14 01:05:00 Load DeleteID (400426,1) Finish!
-[1] 2026-12-14 01:05:00 Setting NumberOfThreads with value 80
-[1] 2026-12-14 01:05:00 Setting MaxCheck with value 8192
-[1] 2026-12-14 01:05:00 Setting HashTableExponent with value 4
-[1] 2026-12-14 01:05:00 Loading headID map
-[1] 2026-12-14 01:05:00 Load Data (400426,1) Finish!
-[1] 2026-12-14 01:05:00 SPANNIndex:UseFileIO
-[1] 2026-12-14 01:05:00 Load mapping From /raid/qiazh/sift10m-ci/sift10m-runs/sift10m-fileio-layer2-base/index_9/ssdmapping_0
-[1] 2026-12-14 01:05:01 Load block mapping (2372903,10) Finish!
-[1] 2026-12-14 01:05:01 Load block mapping successfully from /raid/qiazh/sift10m-ci/sift10m-runs/sift10m-fileio-layer2-base/index_9/ssdmapping_0!
-[1] 2026-12-14 01:05:01 FileIO::BlockController::Initialize(ssdmapping_0, 64)
-[1] 2026-12-14 01:05:01 AsyncFileIO::Open a file
-[1] 2026-12-14 01:05:01 AsyncFileIO::InitializeFileIo: file has been created with enough space.
-[1] 2026-12-14 01:05:01 AsyncFileIO::InitializeFileIo: file /raid/qiazh/sift10m-ci/sift10m-runs/sift10m-fileio-layer2-base/index_9/ssdmapping_0_postings opened, fd=10 threads=307 maxNumBlocks=64
-[1] 2026-12-14 01:05:01 FileIO::BlockController:Loading block pool from file:/raid/qiazh/sift10m-ci/sift10m-runs/sift10m-fileio-layer2-base/index_9/ssdmapping_0_postings
-[1] 2026-12-14 01:05:01 FileIO::BlockController::Load blockpool from /raid/qiazh/sift10m-ci/sift10m-runs/sift10m-fileio-layer2-base/index_9/ssdmapping_0_postings_blockpool
-[1] 2026-12-14 01:05:01 FileIO::BlockController::LoadBlockPool: reading 1341816 free blocks into pool (5.00 GB), total allocated: 5505024 blocks
-[1] 2026-12-14 01:05:01 FileIO::BlockController::LoadBlockPool: block pool initialized. Available: 1341816, Total allocated: 5505024
-[1] 2026-12-14 01:05:01 Setting index with posting page limit:4
-[1] 2026-12-14 01:05:01 Using local in-memory VersionMap (layer=1)
-[1] 2026-12-14 01:05:01 Posting size limit: 123, search limit: 50.000000, merge threshold: 10
-[1] 2026-12-14 01:05:01 [CONFIG] layer=1 DistributedVersionMap=false SearchCheckVersionMapOnlyLayer0=true UseMultiChunkPosting=false PostingPageLimit=4
-[1] 2026-12-14 01:05:01 Loading storage
-[1] 2026-12-14 01:05:01 DataBlockSize: 1048576, Capacity: 2147483647
-[1] 2026-12-14 01:05:01 Load mapping From /raid/qiazh/sift10m-ci/sift10m-runs/sift10m-fileio-layer2-base/index_9/DeletedIDs.bin_1
-[1] 2026-12-14 01:05:01 Load mapping (1972478, 1) Finish!
-[1] 2026-12-14 01:05:01 SPFresh: initialize thread pools, append: 48, reassign 0
-[1] 2026-12-14 01:05:01 SPFresh: finish initialization
-[1] 2026-12-14 01:05:01 Setting index with posting page limit:4
-[1] 2026-12-14 01:05:01 Using local in-memory VersionMap (layer=0)
-[1] 2026-12-14 01:05:01 Posting size limit: 123, search limit: 50.000000, merge threshold: 10
-[1] 2026-12-14 01:05:01 [CONFIG] layer=0 DistributedVersionMap=false SearchCheckVersionMapOnlyLayer0=true UseMultiChunkPosting=false PostingPageLimit=4
-[1] 2026-12-14 01:05:01 Loading storage
-[1] 2026-12-14 01:05:01 DataBlockSize: 1048576, Capacity: 2147483647
-[1] 2026-12-14 01:05:01 Load mapping From /raid/qiazh/sift10m-ci/sift10m-runs/sift10m-fileio-layer2-base/index_9/DeletedIDs.bin_0
-[1] 2026-12-14 01:05:03 Load mapping (10000000, 1) Finish!
-[1] 2026-12-14 01:05:03 SPFresh: initialize thread pools, append: 48, reassign 0
-[1] 2026-12-14 01:05:03 SPFresh: finish initialization
-[1] 2026-12-14 01:05:03 Load MetaIndex(10000000) Meta(68888890) Offset(0)
+[1] 2026-12-15 21:04:37 Using AVX2 InstructionSet!
+[1] 2026-12-15 21:04:37 Setting DataBlockSize with value 1048576
+[1] 2026-12-15 21:04:37 Setting DataCapacity with value 2147483647
+[1] 2026-12-15 21:04:37 Setting DeletedIDs with value DeletedIDs.bin
+[1] 2026-12-15 21:04:37 Setting DeleteHeadVectors with value false
+[1] 2026-12-15 21:04:37 Setting Dim with value 128
+[1] 2026-12-15 21:04:37 Setting DistCalcMethod with value L2
+[1] 2026-12-15 21:04:37 Setting GenerateTruth with value false
+[1] 2026-12-15 21:04:37 Setting GlobalIDPath with value 
+[1] 2026-12-15 21:04:37 Setting HeadIndexFolder with value HeadIndex
+[1] 2026-12-15 21:04:37 Setting HeadVectorIDs with value SPTAGHeadVectorIDs.bin
+[1] 2026-12-15 21:04:37 Setting HeadVectors with value SPTAGHeadVectors.bin
+[1] 2026-12-15 21:04:37 Setting IndexAlgoType with value BKT
+[1] 2026-12-15 21:04:37 Setting IndexDirectory with value /home/baotonglu/.copilot/session-state/bdc176fc-dad0-4047-b20e-44617f35d16f/files/pr-mt-ci/.ci-local-out/sift10m-scratch/sift10m-fileio-layer2-base/index_9
+[1] 2026-12-15 21:04:37 Setting QuantizerFilePath with value 
+[1] 2026-12-15 21:04:37 Setting QueryDelimiter with value |
+[1] 2026-12-15 21:04:37 Setting QueryPath with value 
+[1] 2026-12-15 21:04:37 Setting QuerySize with value -1
+[1] 2026-12-15 21:04:37 Setting QueryType with value Undefined
+[1] 2026-12-15 21:04:37 Setting SSDIndex with value SPTAGFullList.bin
+[1] 2026-12-15 21:04:37 Setting SSDIndexFileNum with value 1
+[1] 2026-12-15 21:04:37 Setting TruthPath with value 
+[1] 2026-12-15 21:04:37 Setting TruthType with value Undefined
+[1] 2026-12-15 21:04:37 Setting ValueType with value UInt8
+[1] 2026-12-15 21:04:37 Setting VectorDelimiter with value |
+[1] 2026-12-15 21:04:37 Setting VectorPath with value perftest_vector.bin.UInt8_9900000_128
+[1] 2026-12-15 21:04:37 Setting VectorSize with value 10000000
+[1] 2026-12-15 21:04:37 Setting VectorType with value DEFAULT
+[1] 2026-12-15 21:04:37 Setting WarmupDelimiter with value |
+[1] 2026-12-15 21:04:37 Setting WarmupPath with value 
+[1] 2026-12-15 21:04:37 Setting WarmupSize with value -1
+[1] 2026-12-15 21:04:37 Setting WarmupType with value Undefined
+[1] 2026-12-15 21:04:37 Setting AnalyzeOnly with value false
+[1] 2026-12-15 21:04:37 Setting BKTKmeansK with value 32
+[1] 2026-12-15 21:04:37 Setting BKTLambdaFactor with value -1.000000
+[1] 2026-12-15 21:04:37 Setting BKTLeafSize with value 8
+[1] 2026-12-15 21:04:37 Setting CalcStd with value false
+[1] 2026-12-15 21:04:37 Setting Count with value 0
+[1] 2026-12-15 21:04:37 Setting isExecute with value true
+[1] 2026-12-15 21:04:37 Setting NoOutput with value false
+[1] 2026-12-15 21:04:37 Setting NumberOfThreads with value 24
+[1] 2026-12-15 21:04:37 Setting ParallelBKTBuild with value true
+[1] 2026-12-15 21:04:37 Setting PrintSizeCount with value true
+[1] 2026-12-15 21:04:37 Setting Ratio with value 0.200000
+[1] 2026-12-15 21:04:37 Setting RecursiveCheckSmallCluster with value true
+[1] 2026-12-15 21:04:37 Setting SamplesNumber with value 1000
+[1] 2026-12-15 21:04:37 Setting SaveBKT with value false
+[1] 2026-12-15 21:04:37 Setting SelectDynamically with value true
+[1] 2026-12-15 21:04:37 Setting SelectHeadType with value BKT
+[1] 2026-12-15 21:04:37 Setting SelectThreshold with value 5
+[1] 2026-12-15 21:04:37 Setting SplitFactor with value 5
+[1] 2026-12-15 21:04:37 Setting SplitMaxTry with value 8
+[1] 2026-12-15 21:04:37 Setting SplitThreshold with value 10
+[1] 2026-12-15 21:04:37 Setting TreeNumber with value 1
+[1] 2026-12-15 21:04:37 Setting AddCEF with value 500
+[1] 2026-12-15 21:04:37 Setting AddCountForRebuild with value 10000
+[1] 2026-12-15 21:04:37 Setting BKTKmeansK with value 32
+[1] 2026-12-15 21:04:37 Setting BKTLambdaFactor with value 100.000000
+[1] 2026-12-15 21:04:37 Setting BKTLeafSize with value 8
+[1] 2026-12-15 21:04:37 Setting BKTNumber with value 1
+[1] 2026-12-15 21:04:37 Setting CEF with value 1000
+[1] 2026-12-15 21:04:37 Setting DataBlockSize with value 1048576
+[1] 2026-12-15 21:04:37 Setting DataCapacity with value 2147483647
+[1] 2026-12-15 21:04:37 Setting DeletePercentageForRefine with value 0.400000
+[1] 2026-12-15 21:04:37 Setting DeleteVectorFilePath with value deletes.bin
+[1] 2026-12-15 21:04:37 Setting DistCalcMethod with value L2
+[1] 2026-12-15 21:04:37 Setting EnableBfs with value 0
+[1] 2026-12-15 21:04:37 Setting EnableRebuild with value 0
+[1] 2026-12-15 21:04:37 Setting GPUGraphType with value 2
+[1] 2026-12-15 21:04:37 Setting GPULeafSize with value 500
+[1] 2026-12-15 21:04:37 Setting GPURefineDepth with value 30
+[1] 2026-12-15 21:04:37 Setting GPURefineSteps with value 0
+[1] 2026-12-15 21:04:37 Setting GraphCEFScale with value 2.000000
+[1] 2026-12-15 21:04:37 Setting GraphFilePath with value graph.bin
+[1] 2026-12-15 21:04:37 Setting GraphNeighborhoodScale with value 2.000000
+[1] 2026-12-15 21:04:37 Setting HashTableExponent with value 4
+[1] 2026-12-15 21:04:37 Setting HeadNumGPUs with value 1
+[1] 2026-12-15 21:04:37 Setting isExecute with value true
+[1] 2026-12-15 21:04:37 Setting MaxCheck with value 8192
+[1] 2026-12-15 21:04:37 Setting MaxCheckForRefineGraph with value 8192
+[1] 2026-12-15 21:04:37 Setting MetaRecordSize with value 10
+[1] 2026-12-15 21:04:37 Setting NeighborhoodSize with value 32
+[1] 2026-12-15 21:04:37 Setting NumberOfInitialDynamicPivots with value 50
+[1] 2026-12-15 21:04:37 Setting NumberOfOtherDynamicPivots with value 4
+[1] 2026-12-15 21:04:37 Setting NumberOfThreads with value 24
+[1] 2026-12-15 21:04:37 Setting NumTopDimensionTpTreeSplit with value 5
+[1] 2026-12-15 21:04:37 Setting ParallelBKTBuild with value true
+[1] 2026-12-15 21:04:37 Setting ParallelTPTBuild with value true
+[1] 2026-12-15 21:04:37 Setting RefineIterations with value 2
+[1] 2026-12-15 21:04:37 Setting RNGFactor with value 1.000000
+[1] 2026-12-15 21:04:37 Setting Samples with value 1000
+[1] 2026-12-15 21:04:37 Setting ThresholdOfNumberOfContinuousNoBetterPropagation with value 3
+[1] 2026-12-15 21:04:37 Setting TPTBalanceFactor with value 2
+[1] 2026-12-15 21:04:37 Setting TPTLeafSize with value 2000
+[1] 2026-12-15 21:04:37 Setting TPTNumber with value 32
+[1] 2026-12-15 21:04:37 Setting TreeFilePath with value tree.bin
+[1] 2026-12-15 21:04:37 Setting VectorFilePath with value vectors.bin
+[1] 2026-12-15 21:04:37 Setting AllowZeroReplica with value false
+[1] 2026-12-15 21:04:37 Setting AppendThreadNum with value 24
+[1] 2026-12-15 21:04:37 Setting AsyncAppendQueueSize with value 0
+[1] 2026-12-15 21:04:37 Setting AsyncMergeInSearch with value false
+[1] 2026-12-15 21:04:37 Setting AsyncRpcMaxInflight with value 0
+[1] 2026-12-15 21:04:37 Setting Batch with value 1000
+[1] 2026-12-15 21:04:37 Setting Batches with value 1
+[1] 2026-12-15 21:04:37 Setting BufferLength with value 4
+[1] 2026-12-15 21:04:37 Setting BuildSsdIndex with value true
+[1] 2026-12-15 21:04:37 Setting CacheShards with value 1
+[1] 2026-12-15 21:04:37 Setting CacheSizeGB with value 0
+[1] 2026-12-15 21:04:37 Setting CalTruth with value true
+[1] 2026-12-15 21:04:37 Setting CenteringToZero with value false
+[1] 2026-12-15 21:04:37 Setting ChecksumCheck with value false
+[1] 2026-12-15 21:04:37 Setting ChecksumFile with value checksum
+[1] 2026-12-15 21:04:37 Setting ChecksumInRead with value false
+[1] 2026-12-15 21:04:37 Setting ConsistencyCheck with value false
+[1] 2026-12-15 21:04:37 Setting Days with value 0
+[1] 2026-12-15 21:04:37 Setting DebugBuildInternalResultNum with value 64
+[1] 2026-12-15 21:04:37 Setting DeletePercentageForRefine with value 0.400000
+[1] 2026-12-15 21:04:37 Setting DeleteQPS with value -1
+[1] 2026-12-15 21:04:37 Setting DictBufferCapacity with value 204800
+[1] 2026-12-15 21:04:37 Setting DisableCheckpoint with value true
+[1] 2026-12-15 21:04:37 Setting DisableReassign with value false
+[1] 2026-12-15 21:04:37 Setting DistributedVersionMap with value false
+[1] 2026-12-15 21:04:37 Setting EnableADC with value false
+[1] 2026-12-15 21:04:37 Setting EnableDataCompression with value false
+[1] 2026-12-15 21:04:37 Setting EnableDeltaEncoding with value false
+[1] 2026-12-15 21:04:37 Setting EnableDictTraining with value true
+[1] 2026-12-15 21:04:37 Setting EnableDynamicLayers with value false
+[1] 2026-12-15 21:04:37 Setting EnableDynamicLayerShrink with value false
+[1] 2026-12-15 21:04:37 Setting EnablePostingListRearrange with value false
+[1] 2026-12-15 21:04:37 Setting EnableWAL with value false
+[1] 2026-12-15 21:04:37 Setting EndVectorNum with value -1
+[1] 2026-12-15 21:04:37 Setting ExcludeHead with value false
+[1] 2026-12-15 21:04:37 Setting FilterPostingLimit with value 0
+[1] 2026-12-15 21:04:37 Setting FullDeletedIDFile with value fulldeleted
+[1] 2026-12-15 21:04:37 Setting FullVectorPath with value 
+[1] 2026-12-15 21:04:37 Setting GPUSSDLeafSize with value 200
+[1] 2026-12-15 21:04:37 Setting GPUSSDNumTrees with value 100
+[1] 2026-12-15 21:04:37 Setting GrowthFileSizeGB with value 10
+[1] 2026-12-15 21:04:37 Setting GrowthThreshold with value 0.050000
+[1] 2026-12-15 21:04:37 Setting HashTableExponent with value 4
+[1] 2026-12-15 21:04:37 Setting HeadMemoryHighWatermark with value 0
+[1] 2026-12-15 21:04:37 Setting HeadMemoryLowWatermark with value 0
+[1] 2026-12-15 21:04:37 Setting HeadMemoryTarget with value 0
+[1] 2026-12-15 21:04:37 Setting InPlace with value true
+[1] 2026-12-15 21:04:37 Setting InsertThreadNum with value 1
+[1] 2026-12-15 21:04:37 Setting InternalResultNum with value 64
+[1] 2026-12-15 21:04:37 Setting IOThreadsPerHandler with value 4
+[1] 2026-12-15 21:04:37 Setting IOTimeout with value 30
+[1] 2026-12-15 21:04:37 Setting isExecute with value true
+[1] 2026-12-15 21:04:37 Setting IterativeSearchHeadBatch with value 32
+[1] 2026-12-15 21:04:37 Setting KVFile with value rocksdb
+[1] 2026-12-15 21:04:37 Setting LatencyLimit with value 50.000000
+[1] 2026-12-15 21:04:37 Setting LayerResizeCooldownSeconds with value 60
+[1] 2026-12-15 21:04:37 Setting LayerResizeTimeoutSeconds with value 300
+[1] 2026-12-15 21:04:37 Setting Layers with value 2
+[1] 2026-12-15 21:04:37 Setting LayerStoragePrefixes with value 
+[1] 2026-12-15 21:04:37 Setting LoadAllVectors with value false
+[1] 2026-12-15 21:04:37 Setting LogFile with value 
+[1] 2026-12-15 21:04:37 Setting MaxCheck with value 8192
+[1] 2026-12-15 21:04:37 Setting MaxDistRatio with value 10000.000000
+[1] 2026-12-15 21:04:37 Setting MaxFileSizeGB with value 300
+[1] 2026-12-15 21:04:37 Setting MaxID with value 1000000000
+[1] 2026-12-15 21:04:37 Setting MaxInternalResultNum with value -1
+[1] 2026-12-15 21:04:37 Setting MaxLayers with value 16
+[1] 2026-12-15 21:04:37 Setting MergeThreshold with value 10
+[1] 2026-12-15 21:04:37 Setting MinDictTrainingBufferSize with value 10240000
+[1] 2026-12-15 21:04:37 Setting MinInternalResultNum with value -1
+[1] 2026-12-15 21:04:37 Setting NumberOfThreads with value 24
+[1] 2026-12-15 21:04:37 Setting NumGPUs with value 1
+[1] 2026-12-15 21:04:37 Setting OneClusterCutMax with value true
+[1] 2026-12-15 21:04:37 Setting OnlySearchFinalBatch with value false
+[1] 2026-12-15 21:04:37 Setting OutOfPlace with value false
+[1] 2026-12-15 21:04:37 Setting OutputEmptyReplicaID with value false
+[1] 2026-12-15 21:04:37 Setting PersistentBufferPath with value 
+[1] 2026-12-15 21:04:37 Setting PostingCountCacheCapacity with value 100000
+[1] 2026-12-15 21:04:37 Setting PostingPageLimit with value 4
+[1] 2026-12-15 21:04:37 Setting PostingVectorLimit with value 118
+[1] 2026-12-15 21:04:37 Setting QpsLimit with value 0
+[1] 2026-12-15 21:04:37 Setting QueryCountLimit with value 2147483647
+[1] 2026-12-15 21:04:37 Setting ReassignK with value 64
+[1] 2026-12-15 21:04:37 Setting ReassignThreadNum with value 0
+[1] 2026-12-15 21:04:37 Setting RecallAnalysis with value false
+[1] 2026-12-15 21:04:37 Setting RecallTestSampleNumber with value 100
+[1] 2026-12-15 21:04:37 Setting Recovery with value false
+[1] 2026-12-15 21:04:37 Setting ReplicaCount with value 8
+[1] 2026-12-15 21:04:37 Setting Rerank with value 0
+[1] 2026-12-15 21:04:37 Setting ResultNum with value 10
+[1] 2026-12-15 21:04:37 Setting ResumeLayer with value -1
+[1] 2026-12-15 21:04:37 Setting RNGFactor with value 1.000000
+[1] 2026-12-15 21:04:37 Setting Sampling with value 4
+[1] 2026-12-15 21:04:37 Setting SearchCheckVersionMapOnlyLayer0 with value true
+[1] 2026-12-15 21:04:37 Setting SearchDuringUpdate with value true
+[1] 2026-12-15 21:04:37 Setting SearchInternalResultNum with value 64
+[1] 2026-12-15 21:04:37 Setting SearchPostingPageLimit with value 4
+[1] 2026-12-15 21:04:37 Setting SearchResult with value 
+[1] 2026-12-15 21:04:37 Setting SearchThreadNum with value 24
+[1] 2026-12-15 21:04:37 Setting SearchTimes with value 1
+[1] 2026-12-15 21:04:37 Setting ShareDB with value true
+[1] 2026-12-15 21:04:37 Setting ShowUpdateProgress with value true
+[1] 2026-12-15 21:04:37 Setting SpdkBatchSize with value 64
+[1] 2026-12-15 21:04:37 Setting SsdInfoFile with value ssdinfo
+[1] 2026-12-15 21:04:37 Setting SsdMappingFile with value ssdmapping
+[1] 2026-12-15 21:04:37 Setting StartFileSizeGB with value 1
+[1] 2026-12-15 21:04:37 Setting SteadyState with value true
+[1] 2026-12-15 21:04:37 Setting Step with value 0
+[1] 2026-12-15 21:04:37 Setting StepInternalResultNum with value -1
+[1] 2026-12-15 21:04:37 Setting Storage with value FILEIO
+[1] 2026-12-15 21:04:37 Setting StressTest with value false
+[1] 2026-12-15 21:04:37 Setting TiKVKeyPrefix with value spann
+[1] 2026-12-15 21:04:37 Setting TiKVPDAddresses with value 127.0.0.1:2379
+[1] 2026-12-15 21:04:37 Setting TmpDir with value tmpdir
+[1] 2026-12-15 21:04:37 Setting TruthFilePrefix with value 
+[1] 2026-12-15 21:04:37 Setting TruthResultNum with value -1
+[1] 2026-12-15 21:04:37 Setting Update with value true
+[1] 2026-12-15 21:04:37 Setting UpdateFilePrefix with value 
+[1] 2026-12-15 21:04:37 Setting UpdateMappingPrefix with value 
+[1] 2026-12-15 21:04:37 Setting UseDirectIO with value false
+[1] 2026-12-15 21:04:37 Setting UseMultiChunkPosting with value false
+[1] 2026-12-15 21:04:37 Setting VersionChunkSize with value 4096
+[1] 2026-12-15 21:04:37 Setting ZstdCompressLevel with value 0
+[1] 2026-12-15 21:04:37 Setting IndexDirectory with value /home/baotonglu/.copilot/session-state/bdc176fc-dad0-4047-b20e-44617f35d16f/files/pr-mt-ci/.ci-local-out/sift10m-scratch/sift10m-fileio-layer2-base/index_9
+[1] 2026-12-15 21:04:37 Load Vector (399913,128) Finish!
+[1] 2026-12-15 21:04:37 Load BKT (1,399295) Finish!
+[1] 2026-12-15 21:04:37 Load RNG (399913,32) Finish!
+[1] 2026-12-15 21:04:37 Load DeleteID (399913,1) Finish!
+[1] 2026-12-15 21:04:37 Setting NumberOfThreads with value 24
+[1] 2026-12-15 21:04:37 Setting MaxCheck with value 8192
+[1] 2026-12-15 21:04:37 Setting HashTableExponent with value 4
+[1] 2026-12-15 21:04:37 Loading headID map
+[1] 2026-12-15 21:04:37 Load Data (399913,1) Finish!
+[1] 2026-12-15 21:04:37 SPANNIndex:UseFileIO
+[1] 2026-12-15 21:04:37 Load mapping From /home/baotonglu/.copilot/session-state/bdc176fc-dad0-4047-b20e-44617f35d16f/files/pr-mt-ci/.ci-local-out/sift10m-scratch/sift10m-fileio-layer2-base/index_9/ssdmapping_0
+[1] 2026-12-15 21:04:38 Load block mapping (2371272,10) Finish!
+[1] 2026-12-15 21:04:38 Load block mapping successfully from /home/baotonglu/.copilot/session-state/bdc176fc-dad0-4047-b20e-44617f35d16f/files/pr-mt-ci/.ci-local-out/sift10m-scratch/sift10m-fileio-layer2-base/index_9/ssdmapping_0!
+[1] 2026-12-15 21:04:38 FileIO::BlockController::Initialize(ssdmapping_0, 64)
+[1] 2026-12-15 21:04:38 AsyncFileIO::Open a file
+[1] 2026-12-15 21:04:38 AsyncFileIO::InitializeFileIo: file has been created with enough space.
+[1] 2026-12-15 21:04:38 AsyncFileIO::InitializeFileIo: file /home/baotonglu/.copilot/session-state/bdc176fc-dad0-4047-b20e-44617f35d16f/files/pr-mt-ci/.ci-local-out/sift10m-scratch/sift10m-fileio-layer2-base/index_9/ssdmapping_0_postings opened, fd=10 threads=123 maxNumBlocks=64
+[1] 2026-12-15 21:04:38 FileIO::BlockController:Loading block pool from file:/home/baotonglu/.copilot/session-state/bdc176fc-dad0-4047-b20e-44617f35d16f/files/pr-mt-ci/.ci-local-out/sift10m-scratch/sift10m-fileio-layer2-base/index_9/ssdmapping_0_postings
+[1] 2026-12-15 21:04:38 FileIO::BlockController::Load blockpool from /home/baotonglu/.copilot/session-state/bdc176fc-dad0-4047-b20e-44617f35d16f/files/pr-mt-ci/.ci-local-out/sift10m-scratch/sift10m-fileio-layer2-base/index_9/ssdmapping_0_postings_blockpool
+[1] 2026-12-15 21:04:38 FileIO::BlockController::LoadBlockPool: reading 1342081 free blocks into pool (5.00 GB), total allocated: 5505024 blocks
+[1] 2026-12-15 21:04:38 FileIO::BlockController::LoadBlockPool: block pool initialized. Available: 1342081, Total allocated: 5505024
+[1] 2026-12-15 21:04:38 Setting index with posting page limit:4
+[1] 2026-12-15 21:04:38 Using local in-memory VersionMap (layer=1)
+[1] 2026-12-15 21:04:38 Posting size limit: 123, search limit: 50.000000, merge threshold: 10
+[1] 2026-12-15 21:04:38 [CONFIG] layer=1 DistributedVersionMap=false SearchCheckVersionMapOnlyLayer0=true UseMultiChunkPosting=false PostingPageLimit=4
+[1] 2026-12-15 21:04:38 Loading storage
+[1] 2026-12-15 21:04:38 DataBlockSize: 1048576, Capacity: 2147483647
+[1] 2026-12-15 21:04:38 Load mapping From /home/baotonglu/.copilot/session-state/bdc176fc-dad0-4047-b20e-44617f35d16f/files/pr-mt-ci/.ci-local-out/sift10m-scratch/sift10m-fileio-layer2-base/index_9/DeletedIDs.bin_1
+[1] 2026-12-15 21:04:38 Load mapping (1971360, 1) Finish!
+[1] 2026-12-15 21:04:38 SPFresh: initialize thread pools, append: 24, reassign 0
+[1] 2026-12-15 21:04:38 SPFresh: finish initialization
+[1] 2026-12-15 21:04:38 Setting index with posting page limit:4
+[1] 2026-12-15 21:04:38 Using local in-memory VersionMap (layer=0)
+[1] 2026-12-15 21:04:38 Posting size limit: 123, search limit: 50.000000, merge threshold: 10
+[1] 2026-12-15 21:04:38 [CONFIG] layer=0 DistributedVersionMap=false SearchCheckVersionMapOnlyLayer0=true UseMultiChunkPosting=false PostingPageLimit=4
+[1] 2026-12-15 21:04:38 Loading storage
+[1] 2026-12-15 21:04:38 DataBlockSize: 1048576, Capacity: 2147483647
+[1] 2026-12-15 21:04:38 Load mapping From /home/baotonglu/.copilot/session-state/bdc176fc-dad0-4047-b20e-44617f35d16f/files/pr-mt-ci/.ci-local-out/sift10m-scratch/sift10m-fileio-layer2-base/index_9/DeletedIDs.bin_0
+[1] 2026-12-15 21:04:39 Load mapping (10000000, 1) Finish!
+[1] 2026-12-15 21:04:39 SPFresh: initialize thread pools, append: 24, reassign 0
+[1] 2026-12-15 21:04:39 SPFresh: finish initialization
+[1] 2026-12-15 21:04:39 Load MetaIndex(10000000) Meta(68888890) Offset(0)
 VERIFIED: saved index reload reports 10000000 samples; contained IDs exactly [0,10000000); all 100000 inserted metadata entries map bijectively within their batches.
-[1] 2026-12-14 01:05:04 Save mapping To /raid/qiazh/sift10m-ci/sift10m-runs/sift10m-fileio-layer2-base/index_9/ssdmapping_0
-[1] 2026-12-14 01:05:05 Save block mapping (2372903, 10) Finish! Total: 2372903
-[1] 2026-12-14 01:05:06 FileIO:BlockController:ShutDown!
-[1] 2026-12-14 01:05:06 FileIO::BlockController::Checkpoint - Starting block pool save...
-[1] 2026-12-14 01:05:06 FileIO::BlockController::Checkpoint - Reload reserved blocks...
-[1] 2026-12-14 01:05:06 FileIO::BlockController::Checkpoint - Reloaded blocks: 0
-[1] 2026-12-14 01:05:06 FileIO::BlockController::Checkpoint - Total allocated blocks: 5505024
-[1] 2026-12-14 01:05:06 FileIO::BlockController::Checkpoint - Remaining free blocks: 1341816
-[1] 2026-12-14 01:05:06 FileIO::BlockController::Checkpoint - Saving to file: /raid/qiazh/sift10m-ci/sift10m-runs/sift10m-fileio-layer2-base/index_9/ssdmapping_0_postings_blockpool
-[1] 2026-12-14 01:05:06 FileIO::BlockController::Checkpoint - Save Finish!
-[1] 2026-12-14 01:05:06 FileIO::BlockController::Close file handler
-[1] 2026-12-14 01:05:24 AsyncFileReader: ShutDown!
-[1] 2026-12-14 01:05:24 AsyncFileReader: Destroying fd=10!
+[1] 2026-12-15 21:04:40 Save mapping To /home/baotonglu/.copilot/session-state/bdc176fc-dad0-4047-b20e-44617f35d16f/files/pr-mt-ci/.ci-local-out/sift10m-scratch/sift10m-fileio-layer2-base/index_9/ssdmapping_0
+[1] 2026-12-15 21:04:41 Save block mapping (2371272, 10) Finish! Total: 2371272
+[1] 2026-12-15 21:04:41 FileIO:BlockController:ShutDown!
+[1] 2026-12-15 21:04:41 FileIO::BlockController::Checkpoint - Starting block pool save...
+[1] 2026-12-15 21:04:41 FileIO::BlockController::Checkpoint - Reload reserved blocks...
+[1] 2026-12-15 21:04:41 FileIO::BlockController::Checkpoint - Reloaded blocks: 0
+[1] 2026-12-15 21:04:41 FileIO::BlockController::Checkpoint - Total allocated blocks: 5505024
+[1] 2026-12-15 21:04:41 FileIO::BlockController::Checkpoint - Remaining free blocks: 1342081
+[1] 2026-12-15 21:04:41 FileIO::BlockController::Checkpoint - Saving to file: /home/baotonglu/.copilot/session-state/bdc176fc-dad0-4047-b20e-44617f35d16f/files/pr-mt-ci/.ci-local-out/sift10m-scratch/sift10m-fileio-layer2-base/index_9/ssdmapping_0_postings_blockpool
+[1] 2026-12-15 21:04:41 FileIO::BlockController::Checkpoint - Save Finish!
+[1] 2026-12-15 21:04:41 FileIO::BlockController::Close file handler
+[1] 2026-12-15 21:04:43 AsyncFileReader: ShutDown!
+[1] 2026-12-15 21:04:43 AsyncFileReader: Destroying fd=10!

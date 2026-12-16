@@ -65,6 +65,8 @@ namespace SPTAG
             virtual float* GetL2DistanceTables() = 0;
 
             virtual bool Trained() const { return true; }
+
+            virtual bool SupportsResidentMemory() const { return false; }
             
             template<typename T>
             T* GetCodebooks();
