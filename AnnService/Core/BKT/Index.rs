@@ -357,7 +357,15 @@ impl<T: VectorElement> BktInner<T> {
         let mut new_trees = trees.read().clone_config();
 
         let handle = std::thread::spawn(move || {
-            new_trees.build_trees(&samples, dist_method, rebuild_threads, None, None, true, None);
+            new_trees.build_trees(
+                &samples,
+                dist_method,
+                rebuild_threads,
+                None,
+                None,
+                rebuild_threads > 1,
+                None,
+            );
             {
                 let nb_last = graph.neighborhood_size() - 1;
                 for (&k, _) in trees.load().sample_map() {

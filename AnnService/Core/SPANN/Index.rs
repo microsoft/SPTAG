@@ -212,15 +212,7 @@ impl<T: VectorElement> SpannIndex<T> {
             &opts_snap.ssd_number_of_threads.to_string(),
             None,
         );
-        let online_rebuild_threads = opts_snap
-            .append_thread_num
-            .max(opts_snap.reassign_thread_num)
-            .max(1);
-        let _ = top_idx.set_parameter(
-            "RebuildThreads",
-            &online_rebuild_threads.to_string(),
-            None,
-        );
+        let _ = top_idx.set_parameter("RebuildThreads", "1", None);
         let _ = top_idx.set_parameter("MaxCheck", &opts_snap.max_check.to_string(), None);
         let _ =
             top_idx.set_parameter("HashTableExponent", &opts_snap.hash_exp.to_string(), None);
@@ -892,7 +884,7 @@ impl<T: VectorElement> SpannIndex<T> {
             let build_rebuild_threads = if opts.build_ssd_index {
                 opts.ssd_number_of_threads.max(1)
             } else {
-                opts.append_thread_num.max(opts.reassign_thread_num).max(1)
+                1
             };
             let _ = top_idx.set_parameter(
                 "RebuildThreads",
@@ -1044,15 +1036,7 @@ impl<T: VectorElement> SpannIndex<T> {
                 .read()
                 .clone()
                 .unwrap_or(top_idx);
-            let online_rebuild_threads = opts
-                .append_thread_num
-                .max(opts.reassign_thread_num)
-                .max(1);
-            let _ = top_idx.set_parameter(
-                "RebuildThreads",
-                &online_rebuild_threads.to_string(),
-                None,
-            );
+            let _ = top_idx.set_parameter("RebuildThreads", "1", None);
 
             // Refresh `head_vs` & `mapped_global_head_ids` for any upper layer (`layers > 1`):
             // compact ONLY live (`gid >= 0` && `top_idx.contain_sample(loc_i)`) head entries so Layer `L + 1`
@@ -2202,17 +2186,6 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
         if param.eq_ignore_ascii_case("MaxCheck") {
             if let Some(top) = self.state.top_index.read().as_ref() {
                 let _ = top.set_parameter("MaxCheck", value, None);
-            }
-        }
-        if param.eq_ignore_ascii_case("AppendThreadNum")
-            || param.eq_ignore_ascii_case("ReassignThreadNum")
-        {
-            let rt = {
-                let g = self.state.options.read();
-                g.append_thread_num.max(g.reassign_thread_num).max(1)
-            };
-            if let Some(top) = self.state.top_index.read().as_ref() {
-                let _ = top.set_parameter("RebuildThreads", &rt.to_string(), None);
             }
         }
         if param.eq_ignore_ascii_case("EnableADC") {

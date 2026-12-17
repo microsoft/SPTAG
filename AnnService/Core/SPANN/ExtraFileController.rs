@@ -909,21 +909,36 @@ impl BlockController {
         let aio_pool = if direct_io {
             let bs = opt.spdk_batch_size.max(1);
             let desired_ctx = opt.aio_context_count.max(1);
-            let max_ev = bs.max(1024);
-            linux_direct_aio::AioContextPool::new(desired_ctx, max_ev, bs)
+            let read_proc_usize = |p: &str| -> Option<usize> {
+                std::fs::read_to_string(p).ok()?.trim().parse::<usize>().ok()
+            };
+            let aio_avail = match (
+                read_proc_usize("/proc/sys/fs/aio-max-nr"),
+                read_proc_usize("/proc/sys/fs/aio-nr"),
+            ) {
+                (Some(mx), Some(cur)) => mx.saturating_sub(cur),
+                _ => 65_536,
+            };
+            // Linux io_setup(N) reserves N slots out of fs.aio-max-nr (65536 default).
+            // Use up to 75% of remaining slots so >=128 independent contexts fit without contention.
+            let (target_ctx, max_ev) = if aio_avail >= desired_ctx.saturating_mul(1024) {
+                (desired_ctx, bs.max(1024))
+            } else if aio_avail >= desired_ctx.saturating_mul(512) {
+                (desired_ctx, bs.max(512))
+            } else {
+                let budget = (aio_avail * 3 / 4).max(16_384);
+                let ev = bs.max(256);
+                let ctx_cap = (budget / ev).max(32);
+                (desired_ctx.min(ctx_cap).max(16), ev)
+            };
+            linux_direct_aio::AioContextPool::new(target_ctx, max_ev, bs)
                 .or_else(|| {
-                    let fallback = desired_ctx.min(24).max(1);
-                    (fallback < desired_ctx)
-                        .then(|| linux_direct_aio::AioContextPool::new(fallback, max_ev, bs))
+                    let fallback = target_ctx.min(32).max(1);
+                    (fallback < target_ctx)
+                        .then(|| linux_direct_aio::AioContextPool::new(fallback, bs.max(256), bs))
                         .flatten()
                 })
-                .or_else(|| {
-                    let fallback = desired_ctx.min(16).max(1);
-                    (fallback < desired_ctx)
-                        .then(|| linux_direct_aio::AioContextPool::new(fallback, max_ev, bs))
-                        .flatten()
-                })
-                .or_else(|| linux_direct_aio::AioContextPool::new(8.min(desired_ctx), bs.max(512), bs))
+                .or_else(|| linux_direct_aio::AioContextPool::new(8.min(target_ctx), bs.max(128), bs))
         } else {
             None
         };
@@ -2064,7 +2079,7 @@ impl KeyValueIO for FileIO {
     ) -> SptagResult<f64> {
         self.check_available()?;
         #[cfg(target_os = "linux")]
-        if !self.enable_compression && self.cache.is_none() {
+        if !self.enable_compression && self.cache.is_none() && keys.len() > 64 {
             struct StreamPosting {
                 key_idx: usize,
                 stored_size: usize,
