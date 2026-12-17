@@ -241,13 +241,14 @@ pub fn select_head_internal<InternalT: VectorElement>(
     if opts.select_type.trim().eq_ignore_ascii_case("Random")
         && quantizer.is_none()
         && (opts.dist_calc_method != DistCalcMethod::Cosine || reader.is_normalized())
-        && opts.vector_type == crate::Core::VectorFileType::DEFAULT
-        && !opts.vector_path.is_empty()
-        && opts.vector_path != ":memory:"
-        && Path::new(&opts.vector_path).is_file()
     {
-        if let Some(res) = try_select_head_random_streaming_default::<InternalT>(opts) {
-            return res;
+        if let Some(rpath) = reader.default_file_path() {
+            if rpath.is_file() {
+                if let Some(res) = try_select_head_random_streaming_default::<InternalT>(opts, rpath)
+                {
+                    return res;
+                }
+            }
         }
     }
 
@@ -358,6 +359,7 @@ pub fn select_head_internal<InternalT: VectorElement>(
 
 fn try_select_head_random_streaming_default<InternalT: VectorElement>(
     opts: &mut Options,
+    src_path: &Path,
 ) -> Option<SptagResult<Vec<SizeType>>> {
     use std::io::{BufReader, Read};
 
@@ -366,7 +368,7 @@ fn try_select_head_random_streaming_default<InternalT: VectorElement>(
         return None;
     }
 
-    let mut src_file = File::open(&opts.vector_path).ok()?;
+    let mut src_file = File::open(src_path).ok()?;
     let file_len = src_file.metadata().ok()?.len();
     let header_len = std::mem::size_of::<SizeType>() + std::mem::size_of::<DimensionType>();
     if file_len < header_len as u64 {

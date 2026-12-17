@@ -71,6 +71,12 @@ pub trait VectorSetReader: Send + Sync {
     fn get_metadata_set(&self) -> SptagResult<Option<Arc<dyn MetadataSet>>>;
 
     fn is_normalized(&self) -> bool;
+
+    /// Returns the backing `DEFAULT`-format file path when this reader directly streams an entire
+    /// single disk file (and `None` for in-memory or non-DEFAULT readers).
+    fn default_file_path(&self) -> Option<&Path> {
+        None
+    }
 }
 
 /// Factory matching `VectorSetReader::CreateInstance`.
@@ -146,6 +152,10 @@ impl VectorSetReader for DefaultVectorReader {
 
     fn is_normalized(&self) -> bool {
         self.options.normalized
+    }
+
+    fn default_file_path(&self) -> Option<&Path> {
+        self.vector_path.as_deref()
     }
 }
 

@@ -3414,23 +3414,23 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             && head_index.get_quantizer().is_none();
         let all_vectors: BuildVectorSource = {
             #[cfg(target_os = "linux")]
-            let mmap_opt = if !need_inplace_norm
-                && self.inner.layer == 0
-                && opts.vector_type == crate::Core::VectorFileType::DEFAULT
-                && !opts.vector_path.is_empty()
-            {
-                let (exp_vt, exp_dim) = if let Some(q) = self
-                    .inner
-                    .parent
-                    .quantizer_ref()
-                    .cloned()
-                    .or_else(|| head_index.get_quantizer())
-                {
-                    (VectorValueType::UInt8, q.num_subvectors())
+            let mmap_opt = if !need_inplace_norm && self.inner.layer == 0 {
+                if let Some(rpath) = reader.default_file_path() {
+                    let (exp_vt, exp_dim) = if let Some(q) = self
+                        .inner
+                        .parent
+                        .quantizer_ref()
+                        .cloned()
+                        .or_else(|| head_index.get_quantizer())
+                    {
+                        (VectorValueType::UInt8, q.num_subvectors())
+                    } else {
+                        (T::VALUE_TYPE, opts.dim)
+                    };
+                    BuildVectorSource::try_mmap_default(rpath, exp_vt, exp_dim)
                 } else {
-                    (T::VALUE_TYPE, opts.dim)
-                };
-                BuildVectorSource::try_mmap_default(Path::new(&opts.vector_path), exp_vt, exp_dim)
+                    None
+                }
             } else {
                 None
             };

@@ -308,10 +308,12 @@ fn generate_phase_truth<T: VectorElement>(
         .map_err(|e| format!("Failed to build truth BasicVectorSet: {e:?}"))
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C, align(4096))]
 #[derive(Clone, Copy)]
 struct Aligned4KPage([u8; 4096]);
 
+#[cfg(target_os = "linux")]
 struct DirectForwardReranker {
     fd: std::os::unix::io::RawFd,
     dim: usize,
@@ -322,6 +324,10 @@ struct DirectForwardReranker {
     use_l2: bool,
 }
 
+#[cfg(not(target_os = "linux"))]
+struct DirectForwardReranker;
+
+#[cfg(target_os = "linux")]
 impl Drop for DirectForwardReranker {
     fn drop(&mut self) {
         if self.fd >= 0 {
@@ -372,6 +378,7 @@ impl Drop for ThreadAioRerankScratch {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl DirectForwardReranker {
     fn open(
         forward_path: &str,
@@ -705,6 +712,20 @@ impl DirectForwardReranker {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+impl DirectForwardReranker {
+    fn open(
+        _forward_path: &str,
+        _raw_query_path: &str,
+        _expected_dim: usize,
+        _max_q: usize,
+        _val_type: VectorValueType,
+        _use_l2: bool,
+    ) -> Result<Self, String> {
+        Err("ForwardVectorPath O_DIRECT+libaio reranker is only supported on Linux".to_string())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn benchmark_query_performance<T: VectorElement>(
     index: &SpannIndex<T>,
@@ -764,6 +785,8 @@ fn benchmark_query_performance<T: VectorElement>(
                         reranker.rerank_query_into_top_k(q_base + lq, qr, search_k, top_k, scr);
                         *rr_lat = tr.elapsed().as_secs_f64() * 1000.0;
                     }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = (q_base, lq, rr_lat, reranker_opt);
                     *lat = t1.elapsed().as_secs_f64() * 1000.0;
                 }
             });
