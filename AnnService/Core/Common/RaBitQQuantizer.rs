@@ -1696,4 +1696,13 @@ impl IQuantizer for RaBitQQuantizer {
     fn trained(&self) -> bool {
         self.trained
     }
+
+    #[inline]
+    fn rabitq_global_ip_adc_params(&self) -> Option<(usize, u8)> {
+        if self.has_ip_factor() && self.local_centroid_count() == 0 && self.get_enable_adc() {
+            Some((self.padded_dimension as usize, self.bits))
+        } else {
+            None
+        }
+    }
 }

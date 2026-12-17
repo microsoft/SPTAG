@@ -1380,6 +1380,38 @@ pub fn approximate_rng(
     num_threads: usize,
     rng_factor: f32,
 ) {
+    let backfill_env = std::env::var("SPTAG_RNG_BACKFILL")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    approximate_rng_with_options(
+        head_index,
+        full_vectors,
+        vector_count,
+        vector_stride_bytes,
+        except_ids,
+        candidate_num,
+        selections,
+        replica_count,
+        num_threads,
+        rng_factor,
+        backfill_env,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn approximate_rng_with_options(
+    head_index: &dyn VectorIndex,
+    full_vectors: &[u8],
+    vector_count: SizeType,
+    vector_stride_bytes: usize,
+    except_ids: &HashSet<SizeType>,
+    candidate_num: usize,
+    selections: &mut [Edge],
+    replica_count: usize,
+    num_threads: usize,
+    rng_factor: f32,
+    backfill_enabled: bool,
+) {
     let total = vector_count.max(0) as usize;
     if total == 0 || replica_count == 0 || selections.len() < total * replica_count {
         return;
@@ -1416,7 +1448,8 @@ pub fn approximate_rng(
                     continue;
                 }
 
-                let mut accepted: Vec<(SizeType, f32, Vec<u8>)> = Vec::with_capacity(replica_count);
+                let mut accepted: Vec<(SizeType, f32, Vec<u8>, bool)> =
+                    Vec::with_capacity(replica_count);
                 for cand in result_set.results.iter().take(candidate_num) {
                     if accepted.len() >= replica_count || cand.vid == -1 {
                         break;
@@ -1424,8 +1457,9 @@ pub fn approximate_rng(
                     let Some(cand_stored) = head_index.get_sample_bytes(cand.vid) else {
                         continue;
                     };
+                    let is_self = cand_stored.as_slice() == raw_slice;
                     let mut ok = true;
-                    if !accepted.is_empty() {
+                    if !accepted.is_empty() && !is_self {
                         let cand_prep = if accepted.len() >= 2 {
                             q_ref
                                 .as_ref()
@@ -1433,7 +1467,10 @@ pub fn approximate_rng(
                         } else {
                             None
                         };
-                        for (_, _, prev_stored) in &accepted {
+                        for (_, _, prev_stored, prev_is_self) in &accepted {
+                            if *prev_is_self {
+                                continue;
+                            }
                             let nn_dist = match (&q_ref, &cand_prep) {
                                 (Some(q), Some(prep)) => match dist_method {
                                     crate::Core::DistCalcMethod::L2 => {
@@ -1453,13 +1490,24 @@ pub fn approximate_rng(
                         }
                     }
                     if ok {
-                        accepted.push((cand.vid, cand.dist, cand_stored));
+                        accepted.push((cand.vid, cand.dist, cand_stored, is_self));
+                    }
+                }
+
+                if backfill_enabled && accepted.len() < replica_count {
+                    for cand in result_set.results.iter().take(candidate_num) {
+                        if accepted.len() >= replica_count || cand.vid == -1 {
+                            break;
+                        }
+                        if accepted.iter().all(|&(v, _, _, _)| v != cand.vid) {
+                            accepted.push((cand.vid, cand.dist, Vec::new(), false));
+                        }
                     }
                 }
 
                 unsafe {
                     let base = (sel_ptr_usize as *mut Edge).add(full_id * replica_count);
-                    for (r_idx, (vid, dist, _)) in accepted.into_iter().enumerate() {
+                    for (r_idx, (vid, dist, _, _)) in accepted.into_iter().enumerate() {
                         (*base.add(r_idx)).node = vid;
                         (*base.add(r_idx)).distance = dist;
                     }

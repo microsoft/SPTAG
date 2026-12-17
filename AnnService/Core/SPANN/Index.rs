@@ -20,7 +20,7 @@ use crate::Core::{
 };
 use crate::Core::Graph::{
     create_instance, load_index_from_folder as load_mem_index_from_folder,
-    prepare_query_quantized_target, query_add_point, query_sort_result, ResultIterator,
+    query_add_point, query_sort_result, ResultIterator,
 };
 use crate::Quantizer::load_quantizer_from_file;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -201,9 +201,11 @@ impl<T: VectorElement> SpannIndex<T> {
         };
 
         let top_idx = load_mem_index_from_folder(&head_folder)?;
-        if let Some(q) = self.state.quantizer.read().clone() {
-            top_idx.set_quantizer(Some(q));
-            top_idx.set_quantizer_adc(opts_snap.enable_adc);
+        if top_idx.get_vector_value_type() == VectorValueType::UInt8 {
+            if let Some(q) = self.state.quantizer.read().clone() {
+                top_idx.set_quantizer(Some(q));
+                top_idx.set_quantizer_adc(opts_snap.enable_adc);
+            }
         }
         let _ = top_idx.set_parameter(
             "NumberOfThreads",
@@ -643,7 +645,9 @@ impl<T: VectorElement> SpannIndex<T> {
             q.set_enable_adc(desired_adc);
         }
         if let Some(top) = self.state.top_index.read().as_ref() {
-            top.set_quantizer_adc(desired_adc);
+            if top.get_vector_value_type() == VectorValueType::UInt8 {
+                top.set_quantizer_adc(desired_adc);
+            }
         }
 
         self.state.options.update(|og| {
@@ -833,7 +837,9 @@ impl<T: VectorElement> SpannIndex<T> {
                 top_idx.save_index_to_folder(&head_folder)?;
                 drop(top_idx);
                 let reloaded = load_mem_index_from_folder(&head_folder)?;
-                reloaded.set_quantizer(quantizer.clone());
+                if reloaded.get_vector_value_type() == VectorValueType::UInt8 {
+                    reloaded.set_quantizer(quantizer.clone());
+                }
                 self.state.top_index.store(Some(reloaded));
             } else {
                 self.state.top_index.store(Some(top_idx));
@@ -871,7 +877,9 @@ impl<T: VectorElement> SpannIndex<T> {
                 .read()
                 .clone()
                 .ok_or(ErrorCode::EmptyIndex)?;
-            top_idx.set_quantizer(quantizer.clone());
+            if top_idx.get_vector_value_type() == VectorValueType::UInt8 {
+                top_idx.set_quantizer(quantizer.clone());
+            }
             if top_idx.get_vector_value_type() != T::VALUE_TYPE && quantizer.is_none() {
                 return Err(ErrorCode::Fail);
             }
@@ -1127,15 +1135,21 @@ impl<T: VectorElement> SpannIndex<T> {
             .load()
             .as_ref()
             .ok_or(ErrorCode::EmptyIndex)?;
-        let internal_num = self.state.options.load().search_internal_result_num.max(1) as usize;
+        let opts_load = self.state.options.load();
+        let internal_num = opts_load.search_internal_result_num.max(1) as usize;
+        let head_beam = internal_num.max(opts_load.head_search_beam.max(0) as usize);
+        let mixed_scale = opts_load.mixed_query_scale;
         let quantizer = self.state.quantizer.load();
 
         let search_start = Instant::now();
         if query.result_num >= internal_num {
-            if let Some(ref q) = quantizer {
-                prepare_query_quantized_target(query, q);
-            }
-            top.search_index(query, false)?;
+            crate::Core::SPANN::shared_index_state::search_top_index_mixed(
+                top.as_ref(),
+                query,
+                &quantizer,
+                head_beam,
+                mixed_scale,
+            )?;
             let head_end = Instant::now();
             if let Some(st) = stats.as_deref_mut() {
                 st.total_latency = head_end.duration_since(search_start).as_secs_f64() * 1000.0;
@@ -1165,10 +1179,13 @@ impl<T: VectorElement> SpannIndex<T> {
         } else {
             let mut internal_qr = QueryResult::new(&query.target, internal_num, query.with_meta);
             internal_qr.quantized_target = query.quantized_target.clone();
-            if let Some(ref q) = quantizer {
-                prepare_query_quantized_target(&mut internal_qr, q);
-            }
-            top.search_index(&mut internal_qr, false)?;
+            crate::Core::SPANN::shared_index_state::search_top_index_mixed(
+                top.as_ref(),
+                &mut internal_qr,
+                &quantizer,
+                head_beam,
+                mixed_scale,
+            )?;
             let head_end = Instant::now();
             if let Some(st) = stats.as_deref_mut() {
                 st.total_latency = head_end.duration_since(search_start).as_secs_f64() * 1000.0;
@@ -1420,6 +1437,35 @@ impl<T: VectorElement> SpannIndex<T> {
                     sub_dim,
                     vector_num,
                 )?
+            } else if data.len() == n * (dimension as usize)
+                && (dimension as usize) != sub_u
+                && (dimension as usize) != rec_sz
+            {
+                // Raw Int8 vectors passed into a mixed-precision / quantized Float SPANN index:
+                // convert each Int8 vector to Float32 and quantize into RaBitQ / PQ codes.
+                let dim_u = dimension as usize;
+                let mut codes = vec![0u8; n * sub_u];
+                let mut f_row = vec![0.0_f32; dim_u];
+                for i in 0..n {
+                    let src = &data[i * dim_u..(i + 1) * dim_u];
+                    for d in 0..dim_u {
+                        f_row[d] = ((src[d] as i8) as f32) / 127.0;
+                    }
+                    if method == DistCalcMethod::Cosine && !normalized {
+                        let norm = f_row.iter().map(|&v| v * v).sum::<f32>().sqrt();
+                        if norm > 0.0 {
+                            for v in &mut f_row {
+                                *v /= norm;
+                            }
+                        }
+                    }
+                    q.quantize_vector(
+                        bytemuck::cast_slice(&f_row),
+                        &mut codes[i * sub_u..(i + 1) * sub_u],
+                        false,
+                    );
+                }
+                BasicVectorSet::from_bytes(codes, VectorValueType::UInt8, sub_dim, vector_num)?
             } else {
                 if data.len() < n * rec_sz {
                     return Err(ErrorCode::LackOfInputs);
@@ -2188,7 +2234,9 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
         }
         self.state.quantizer.store(quantizer.clone());
         if let Some(top) = self.state.top_index.read().as_ref() {
-            top.set_quantizer(quantizer);
+            if top.get_vector_value_type() == VectorValueType::UInt8 {
+                top.set_quantizer(quantizer);
+            }
         }
     }
 

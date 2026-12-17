@@ -476,3 +476,28 @@ Several runtime constants are currently compiled into the engine rather than exp
 1. **Linux `O_DIRECT` & `AioContextPool` Sizing (`ExtraFileController.rs`)**: Aligned 1:1 with C++ `ExtraFileController.cpp`: `FILEIO` opens `_postings` with `O_DIRECT` on Linux (`UseDirectIO` applies to `ROCKSDBIO`), sets per-context depth to `SpdkBatchSize`, and sizes context count as `max(IOThreadsPerHandler, 2 * max(SearchThreadNum, NumberOfThreads) + (Layers + 1) * (InsertThreadNum + ReassignThreadNum + AppendThreadNum))` (with automatic fallback if OS `fs.aio-max-nr` is tighter). On multi-shard hosts, raise `sudo sysctl -w fs.aio-max-nr=1048576` for full concurrency.
 2. **Background BKT Tree Rebuild Threads (`RebuildThreads` in `BKT/Index.rs`)**: Standalone `BKT` defaults to `1` matching C++; in `SPANN`, offline `BuildSSDIndex` sets `RebuildThreads = NumberOfThreads`, while online serving / dynamic SPFresh splits align `RebuildThreads` to `max(AppendThreadNum, ReassignThreadNum)` (and always cap at `available_parallelism()` so smaller serving VMs never oversubscribe). Explicit `[BuildHead] RebuildThreads=<N>` is also supported.
 3. **Deterministic Random Seeds (`SelectHead.rs`, `QuantizerCli.rs`)**: `SelectHeadType=Random` uses fixed seed `5489` (`ChaCha8Rng`), and `quantizer` uses `--seed 42` by default for reproducible rotation matrices.
+
+---
+
+## 7. Mixed-Precision `Int8` Head + `RaBitQ 2-bit` SSD, `AVX-512 FastScan` & Streaming `libaio`
+
+For high-dimensional two-tower inner-product workloads (`256D Int8` `FBV9 A`), keeping the `20%` in-memory `HeadIndex` in unquantized **`Int8`** while quantizing SSD postings to **`RaBitQ 2-bit`** (`--bits 2 --dist InnerProduct`) with online `O_DIRECT + libaio` forward-store reranking (`SearchK = 140 -> Top-10`) eliminates top-layer routing quantization loss and halves SSD posting I/O bandwidth:
+
+* **Build & Dynamic SPFresh Support**:
+  * Build `HeadIndex` directly on the centered `Int8` corpus (`[Base] ValueType=Int8`), then build SSD postings with `[Base] ValueType=Float`, `QuantizerFilePath=rabitq_b2_model.bin`, and `[BuildSSDIndex] AssignVectorPath=/path/to/centered_base.i8bin` (`RNGBackfill=true` optional; if `AssignVectorPath` is omitted, `BuildSSDIndex` automatically reconstructs vectors from the stored `RaBitQ` codes).
+  * Online dynamic `add_index` (accepting either pre-encoded `UInt8` codes, `Float32`, or centered `Int8` vectors), `delete_index`, posting `split` (`add_head_index` automatically reconstructs split medoids into the `Int8` `HeadIndex`), and `reassign` work natively in-place.
+* **15-bit Two-Plane `AVX-512 FastScan` + Streaming `libaio`**:
+  * `256D` `2-bit` and `4-bit` global inner-product ADC scans automatically engage the `VPMADDUBSW` `FastIpQuery256` kernel (`~6.5x–8x` faster posting compute) overlapped with `FileIO::multi_get_streaming` (`64`-page `io_getevents` micro-batches).
+  * In `SPTAGTest` (`BenchmarkFromConfig`), configure `ForwardVectorPath`, `RawQueryPath`, optional `ForwardValueType` (`Int8` / `UInt8` / `Float`), and optional `RerankDistMethod` (`InnerProduct` or `L2`) to include online `O_DIRECT + libaio` forward-store exact reranking inside end-to-end latency and QPS measurements.
+
+### 7.1 Measured `213.2M` Five-Query-Set Summary (`Int8` Head + `RaBitQ 2-bit` SSD, `SearchK = 140` Online `O_DIRECT` Rerank Included)
+
+* **Disk Size (`213.2M`)**: **`414 GiB`** (`HeadIndex = 21 GiB` + `Postings = 374.8 GiB` + `Meta = 18 GiB`), **`-22.8%`** smaller than `RaBitQ 4-bit` (`536 GiB`) and **`-47.8%`** smaller than unquantized `Int8` (`793 GiB`).
+
+| Operating Point (`32` Search Threads, `SearchK = 140`) | **`BC`** | **`GLAPI`** | **`SBC5K`** | **`DQA`** | **`AAO`** | **Weighted `Recall@10`** | **Weighted `Mean` (ms)** | **Mean `QPS` (`32T`)** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`MC = 8,192, SIR = 128`** | `80.29%` | `80.13%` | `91.88%` | `96.06%` | `91.32%` | **`88.18%`** *(vs. `4-bit` `87.20%`)* | **`11.04 ms`** *(incl. `1.4 ms` rerank)* | **`1,987`** |
+| **`MC = 16,384, SIR = 256`** | `85.87%` | `85.09%` | `94.82%` | `97.17%` | `94.24%` | **`91.67%`** | **`18.78 ms`** | **`1,502`** |
+| **`MC = 32,768, SIR = 256`** | `87.72%` | `86.50%` | `95.95%` | `98.02%` | `95.56%` | **`92.95%`** *(vs. `4-bit` `93.07%`)* | **`21.99 ms`** *(vs. `4-bit` `49.57 ms`)* | **`1,263`** *(vs. `610`)* |
+| **`MC = 32,768, SIR = 384`** | **`89.54%`** | **`88.83%`** | **`96.45%`** | **`98.26%`** | **`96.18%`** | **`94.02%`** | **`30.83 ms`** | **`936`** |
+

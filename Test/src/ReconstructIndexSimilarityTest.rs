@@ -46,8 +46,6 @@ impl ScopedDir {
         let id = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
             .join("target")
             .join("wave3_e2e_runs")
             .join(format!("{name}_{pid}_{id}"));

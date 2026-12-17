@@ -81,6 +81,7 @@ mod linux_direct_aio {
     pub struct AioContextPool {
         contexts: Vec<parking_lot::Mutex<AioContext>>,
         rr: AtomicUsize,
+        ring_cap: usize,
         batch_size: usize,
     }
 
@@ -90,6 +91,7 @@ mod linux_direct_aio {
             max_events_per_ctx: usize,
             batch_size: usize,
         ) -> Option<Self> {
+            let ring_cap = max_events_per_ctx.max(64);
             let mut contexts: Vec<parking_lot::Mutex<AioContext>> =
                 Vec::with_capacity(num_contexts);
             for _ in 0..num_contexts {
@@ -97,18 +99,12 @@ mod linux_direct_aio {
                 let ret = unsafe {
                     libc::syscall(
                         libc::SYS_io_setup,
-                        max_events_per_ctx as libc::c_uint,
+                        ring_cap as libc::c_uint,
                         &mut ctx as *mut AioContext,
                     )
                 };
                 if ret < 0 {
-                    for c_mtx in contexts {
-                        let c = *c_mtx.lock();
-                        unsafe {
-                            let _ = libc::syscall(libc::SYS_io_destroy, c);
-                        }
-                    }
-                    return None;
+                    break;
                 }
                 contexts.push(parking_lot::Mutex::new(ctx));
             }
@@ -118,20 +114,36 @@ mod linux_direct_aio {
                 Some(Self {
                     contexts,
                     rr: AtomicUsize::new(0),
-                    batch_size: batch_size.max(1),
+                    ring_cap,
+                    batch_size: batch_size.max(1).min(ring_cap),
                 })
             }
+        }
+
+        #[inline]
+        fn lock_context(&self) -> parking_lot::MutexGuard<'_, AioContext> {
+            let n = self.contexts.len();
+            let start = self.rr.fetch_add(1, Ordering::Relaxed) % n;
+            for step in 0..n {
+                if let Some(g) = self.contexts[(start + step) % n].try_lock() {
+                    return g;
+                }
+            }
+            self.contexts[start].lock()
         }
 
         pub fn submit_batch(&self, cbs: &mut [IoCb], is_write: bool) -> std::io::Result<()> {
             if cbs.is_empty() {
                 return Ok(());
             }
-            let idx = self.rr.fetch_add(1, Ordering::Relaxed) % self.contexts.len();
-            let ctx_guard = self.contexts[idx].lock();
+            let ctx_guard = self.lock_context();
             let ctx = *ctx_guard;
 
-            let chunk_cap = self.batch_size.max(1);
+            let chunk_cap = if is_write {
+                self.batch_size.max(1)
+            } else {
+                self.ring_cap.max(1)
+            };
             for chunk_cbs in cbs.chunks_mut(chunk_cap) {
                 let total = chunk_cbs.len();
                 let mut ptrs: Vec<*mut IoCb> =
@@ -204,6 +216,134 @@ mod linux_direct_aio {
                 }
             }
             Ok(())
+        }
+
+        /// Submits all `cbs` (sliding window up to `ring_cap` in-flight simultaneously — 1 single `io_submit`
+        /// when `cbs.len() <= ring_cap`) and harvests completions in streaming sub-batches (`min_nr = 64`),
+        /// invoking `on_events` immediately as pages complete while returning pure kernel I/O wait microseconds.
+        pub fn submit_streaming(
+            &self,
+            cbs: &mut [IoCb],
+            mut on_events: impl FnMut(&[IoEvent]),
+        ) -> std::io::Result<f64> {
+            let total = cbs.len();
+            if total == 0 {
+                return Ok(0.0);
+            }
+            let t_lock = std::time::Instant::now();
+            let ctx_guard = self.lock_context();
+            let ctx = *ctx_guard;
+            let mut io_wait_us = t_lock.elapsed().as_secs_f64() * 1_000_000.0;
+
+            let mut ptrs: Vec<*mut IoCb> = cbs.iter_mut().map(|cb| cb as *mut IoCb).collect();
+            let mut events = [IoEvent {
+                data: 0,
+                obj: 0,
+                res: 0,
+                res2: 0,
+            }; 256];
+
+            let mut submitted = 0usize;
+            let mut completed = 0usize;
+            let cap = self.ring_cap.max(64);
+            let mut first_err: Option<std::io::Error> = None;
+
+            while (first_err.is_none() && completed < total) || completed < submitted {
+                let in_flight = submitted - completed;
+                let can_submit = if first_err.is_none() {
+                    (total - submitted).min(cap.saturating_sub(in_flight))
+                } else {
+                    0
+                };
+                if can_submit > 0 {
+                    let t_sub = std::time::Instant::now();
+                    let mut pushed = 0usize;
+                    while pushed < can_submit {
+                        let s = unsafe {
+                            libc::syscall(
+                                libc::SYS_io_submit,
+                                ctx,
+                                (can_submit - pushed) as libc::c_long,
+                                ptrs.as_mut_ptr().add(submitted + pushed),
+                            )
+                        };
+                        if s > 0 {
+                            pushed += s as usize;
+                        } else {
+                            let err = std::io::Error::last_os_error();
+                            if err.kind() == std::io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            first_err = Some(err);
+                            break;
+                        }
+                    }
+                    submitted += pushed;
+                    io_wait_us += t_sub.elapsed().as_secs_f64() * 1_000_000.0;
+                }
+
+                let cur_in_flight = submitted - completed;
+                if cur_in_flight == 0 {
+                    break;
+                }
+                let min_wait = if first_err.is_some() {
+                    cur_in_flight.min(events.len()) as libc::c_long
+                } else {
+                    cur_in_flight.min(64) as libc::c_long
+                };
+                let max_wait = cur_in_flight.min(events.len()) as libc::c_long;
+                let got_res = loop {
+                    let t_get = std::time::Instant::now();
+                    let d = unsafe {
+                        libc::syscall(
+                            libc::SYS_io_getevents,
+                            ctx,
+                            min_wait,
+                            max_wait,
+                            events.as_mut_ptr(),
+                            std::ptr::null::<libc::timespec>(),
+                        )
+                    };
+                    io_wait_us += t_get.elapsed().as_secs_f64() * 1_000_000.0;
+                    if d >= 0 {
+                        break Ok(d as usize);
+                    }
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break Err(err);
+                };
+
+                let got = match got_res {
+                    Ok(g) => g,
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        break;
+                    }
+                };
+                if got == 0 {
+                    break;
+                }
+
+                for ev in &events[..got] {
+                    if ev.res < 0 && first_err.is_none() {
+                        first_err = Some(std::io::Error::from_raw_os_error((-ev.res) as i32));
+                    }
+                }
+                completed += got;
+                if first_err.is_none() {
+                    on_events(&events[..got]);
+                }
+            }
+
+            if let Some(err) = first_err {
+                Err(err)
+            } else {
+                Ok(io_wait_us)
+            }
         }
     }
 
@@ -769,14 +909,21 @@ impl BlockController {
         let aio_pool = if direct_io {
             let bs = opt.spdk_batch_size.max(1);
             let desired_ctx = opt.aio_context_count.max(1);
-            linux_direct_aio::AioContextPool::new(desired_ctx, bs, bs)
+            let max_ev = bs.max(1024);
+            linux_direct_aio::AioContextPool::new(desired_ctx, max_ev, bs)
                 .or_else(|| {
-                    let fallback = desired_ctx.min(32).max(1);
+                    let fallback = desired_ctx.min(24).max(1);
                     (fallback < desired_ctx)
-                        .then(|| linux_direct_aio::AioContextPool::new(fallback, bs, bs))
+                        .then(|| linux_direct_aio::AioContextPool::new(fallback, max_ev, bs))
                         .flatten()
                 })
-                .or_else(|| linux_direct_aio::AioContextPool::new(8.min(desired_ctx), bs, bs))
+                .or_else(|| {
+                    let fallback = desired_ctx.min(16).max(1);
+                    (fallback < desired_ctx)
+                        .then(|| linux_direct_aio::AioContextPool::new(fallback, max_ev, bs))
+                        .flatten()
+                })
+                .or_else(|| linux_direct_aio::AioContextPool::new(8.min(desired_ctx), bs.max(512), bs))
         } else {
             None
         };
@@ -1905,6 +2052,202 @@ impl KeyValueIO for FileIO {
         }
 
         Ok(())
+    }
+
+    fn multi_get_streaming(
+        &self,
+        keys: &[SizeType],
+        buffers: &mut [Vec<u8>],
+        lengths: &mut Vec<Option<usize>>,
+        timeout: Duration,
+        on_posting: &mut dyn FnMut(usize, &[u8]),
+    ) -> SptagResult<f64> {
+        self.check_available()?;
+        #[cfg(target_os = "linux")]
+        if !self.enable_compression && self.cache.is_none() {
+            struct StreamPosting {
+                key_idx: usize,
+                stored_size: usize,
+                checksum: u32,
+                first_page: usize,
+                num_pages: usize,
+            }
+
+            let t_prep = std::time::Instant::now();
+            let mut pending: Vec<StreamPosting> = Vec::with_capacity(keys.len());
+            let mut all_blocks: Vec<AddressType> =
+                Vec::with_capacity(keys.len().saturating_mul(2));
+            let mut page_to_posting: Vec<u32> =
+                Vec::with_capacity(keys.len().saturating_mul(2));
+            let mut rem_pages: Vec<u16> = Vec::with_capacity(keys.len());
+
+            for (i, &key) in keys.iter().enumerate() {
+                let entry_opt = {
+                    let _rg = self.key_locks.read(key);
+                    self.mapping.get(&key).map(|e| e.value().clone())
+                };
+                let Some(entry) = entry_opt else {
+                    continue;
+                };
+                if entry.stored_size == 0 {
+                    on_posting(i, &[]);
+                    continue;
+                };
+                let expected_blocks = entry.stored_size.div_ceil(PAGE_SIZE);
+                if entry.blocks.len() < expected_blocks {
+                    return Err(ErrorCode::BlockIDError);
+                }
+                let p_idx = pending.len() as u32;
+                let first_page = all_blocks.len();
+                all_blocks.extend_from_slice(&entry.blocks[..expected_blocks]);
+                page_to_posting.resize(all_blocks.len(), p_idx);
+                rem_pages.push(expected_blocks as u16);
+                pending.push(StreamPosting {
+                    key_idx: i,
+                    stored_size: entry.stored_size,
+                    checksum: entry.checksum,
+                    first_page,
+                    num_pages: expected_blocks,
+                });
+            }
+
+            if pending.is_empty() {
+                return Ok(0.0);
+            }
+
+            let total_pages = all_blocks.len();
+            let mut aligned = self.block_controller.rent_aligned_pages(total_pages);
+            let mut contig_scratch: Vec<u8> = Vec::new();
+            let mut checksum_err = false;
+
+            let io_wait_us = if let Some(ref pool) = self.block_controller.aio_pool {
+                use std::os::unix::io::AsRawFd;
+                let fd = self.block_controller.file.as_raw_fd() as u32;
+                let mut cbs = Vec::with_capacity(total_pages);
+                for (pi, &blk) in all_blocks.iter().enumerate() {
+                    if blk < 0 {
+                        self.block_controller.return_aligned_pages(aligned);
+                        return Err(ErrorCode::BlockIDError);
+                    }
+                    cbs.push(linux_direct_aio::IoCb {
+                        aio_data: pi as u64,
+                        aio_key: 0,
+                        aio_rw_flags: 0,
+                        aio_lio_opcode: linux_direct_aio::IOCB_CMD_PREAD,
+                        aio_reqprio: 0,
+                        aio_fildes: fd,
+                        aio_buf: aligned[pi].0.as_mut_ptr() as u64,
+                        aio_nbytes: PAGE_SIZE as u64,
+                        aio_offset: blk * (PAGE_SIZE as i64),
+                        aio_reserved2: 0,
+                        aio_flags: 0,
+                        aio_resfd: 0,
+                    });
+                }
+                let prep_us = t_prep.elapsed().as_secs_f64() * 1_000_000.0;
+                let aligned_ref: &[AlignedPage] = &aligned;
+                let wait_res = pool.submit_streaming(&mut cbs, |evs| {
+                    for ev in evs {
+                        let pi = ev.data as usize;
+                        let p_idx = page_to_posting[pi] as usize;
+                        rem_pages[p_idx] -= 1;
+                        if rem_pages[p_idx] == 0 && !checksum_err {
+                            let p = &pending[p_idx];
+                            let slice: &[u8] = if p.num_pages == 1 {
+                                &aligned_ref[p.first_page].0[..p.stored_size]
+                            } else {
+                                if contig_scratch.len() < p.stored_size {
+                                    contig_scratch.resize(p.stored_size, 0);
+                                }
+                                let mut off = 0usize;
+                                for page_i in 0..p.num_pages {
+                                    let clen = (p.stored_size - off).min(PAGE_SIZE);
+                                    contig_scratch[off..off + clen].copy_from_slice(
+                                        &aligned_ref[p.first_page + page_i].0[..clen],
+                                    );
+                                    off += clen;
+                                }
+                                &contig_scratch[..p.stored_size]
+                            };
+                            if self.checksum_in_multiget
+                                && !self.validate_checksum(slice, p.checksum)
+                            {
+                                checksum_err = true;
+                                continue;
+                            }
+                            on_posting(p.key_idx, slice);
+                        }
+                    }
+                });
+                match wait_res {
+                    Ok(w_us) => prep_us + w_us,
+                    Err(e) => {
+                        self.block_controller.return_aligned_pages(aligned);
+                        return Err(ErrorCode::from(e));
+                    }
+                }
+            } else {
+                let t_io = std::time::Instant::now();
+                for (pi, &blk) in all_blocks.iter().enumerate() {
+                    if blk < 0 {
+                        self.block_controller.return_aligned_pages(aligned);
+                        return Err(ErrorCode::BlockIDError);
+                    }
+                    let disk_offset = (blk as u64) * (PAGE_SIZE as u64);
+                    if let Err(e) =
+                        read_exact_at(&self.block_controller.file, &mut aligned[pi].0, disk_offset)
+                    {
+                        self.block_controller.return_aligned_pages(aligned);
+                        return Err(ErrorCode::from(e));
+                    }
+                }
+                let w_us = t_io.elapsed().as_secs_f64() * 1_000_000.0;
+                for p in &pending {
+                    let slice: &[u8] = if p.num_pages == 1 {
+                        &aligned[p.first_page].0[..p.stored_size]
+                    } else {
+                        if contig_scratch.len() < p.stored_size {
+                            contig_scratch.resize(p.stored_size, 0);
+                        }
+                        let mut off = 0usize;
+                        for page_i in 0..p.num_pages {
+                            let clen = (p.stored_size - off).min(PAGE_SIZE);
+                            contig_scratch[off..off + clen]
+                                .copy_from_slice(&aligned[p.first_page + page_i].0[..clen]);
+                            off += clen;
+                        }
+                        &contig_scratch[..p.stored_size]
+                    };
+                    if self.checksum_in_multiget && !self.validate_checksum(slice, p.checksum) {
+                        self.block_controller.return_aligned_pages(aligned);
+                        return Err(ErrorCode::PostingChecksumError);
+                    }
+                    on_posting(p.key_idx, slice);
+                }
+                w_us
+            };
+
+            self.block_controller
+                .read_blocks_submitted
+                .fetch_add(total_pages as u64, Ordering::Relaxed);
+            self.block_controller.return_aligned_pages(aligned);
+            if checksum_err {
+                return Err(ErrorCode::PostingChecksumError);
+            }
+            return Ok(io_wait_us);
+        }
+
+        let t0 = std::time::Instant::now();
+        self.multi_get_into(keys, buffers, lengths, timeout)?;
+        let io_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        for (i, len_opt) in lengths.iter().copied().enumerate() {
+            if let Some(n) = len_opt {
+                if i < buffers.len() {
+                    on_posting(i, &buffers[i][..n]);
+                }
+            }
+        }
+        Ok(io_us)
     }
 
     fn put_str(&self, key: &str, value: &[u8], timeout: Duration) -> SptagResult<()> {

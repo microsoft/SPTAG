@@ -267,6 +267,12 @@ pub struct Options {
     pub resume_layer: i32,
     pub max_id: SizeType,
     pub share_db: bool,
+
+    // Mixed-precision Head + Quantized SSD options
+    pub assign_vector_path: String,
+    pub rng_backfill: bool,
+    pub head_search_beam: i32,
+    pub mixed_query_scale: f32,
 }
 
 impl Default for Options {
@@ -452,6 +458,11 @@ impl Default for Options {
             resume_layer: -1,
             max_id: 1_000_000_000 as SizeType,
             share_db: true,
+
+            assign_vector_path: String::new(),
+            rng_backfill: false,
+            head_search_beam: 0,
+            mixed_query_scale: 0.0,
         }
     }
 }
@@ -1183,6 +1194,22 @@ impl Options {
                         self.share_db = v;
                     }
                 }
+                "assignvectorpath" => self.assign_vector_path = val.to_string(),
+                "rngbackfill" => {
+                    if let Some(v) = parse_bool_ci(val) {
+                        self.rng_backfill = v;
+                    }
+                }
+                "headsearchbeam" => {
+                    if let Ok(v) = val.parse() {
+                        self.head_search_beam = v;
+                    }
+                }
+                "mixedqueryscale" => {
+                    if let Ok(v) = val.parse() {
+                        self.mixed_query_scale = v;
+                    }
+                }
                 _ => {}
             },
             _ => {}
@@ -1336,6 +1363,10 @@ impl Options {
                 "resumelayer" => self.resume_layer.to_string(),
                 "maxid" => self.max_id.to_string(),
                 "sharedb" => self.share_db.to_string(),
+                "assignvectorpath" => self.assign_vector_path.clone(),
+                "rngbackfill" => self.rng_backfill.to_string(),
+                "headsearchbeam" => self.head_search_beam.to_string(),
+                "mixedqueryscale" => self.mixed_query_scale.to_string(),
                 _ => String::new(),
             },
             _ => String::new(),
@@ -1498,6 +1529,22 @@ impl Options {
         writeln!(out, "Layers={}", self.layers).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "MaxID={}", self.max_id).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "ShareDB={}", self.share_db).map_err(|_| ErrorCode::DiskIOFail)?;
+        if !self.assign_vector_path.is_empty() {
+            writeln!(out, "AssignVectorPath={}", self.assign_vector_path)
+                .map_err(|_| ErrorCode::DiskIOFail)?;
+        }
+        if self.rng_backfill {
+            writeln!(out, "RNGBackfill={}", self.rng_backfill)
+                .map_err(|_| ErrorCode::DiskIOFail)?;
+        }
+        if self.head_search_beam > 0 {
+            writeln!(out, "HeadSearchBeam={}", self.head_search_beam)
+                .map_err(|_| ErrorCode::DiskIOFail)?;
+        }
+        if self.mixed_query_scale > 0.0 {
+            writeln!(out, "MixedQueryScale={}", self.mixed_query_scale)
+                .map_err(|_| ErrorCode::DiskIOFail)?;
+        }
         Ok(())
     }
 }
