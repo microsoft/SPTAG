@@ -31,8 +31,6 @@ impl LocalScratchDir {
     fn new(name: &str) -> Self {
         let id = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
             .join("target")
             .join("w1_quant_test_scratch")
             .join(format!("{}_{}_{}", name, std::process::id(), id));

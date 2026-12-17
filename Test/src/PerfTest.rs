@@ -29,9 +29,6 @@ impl ScopedTestDir {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let target_base = manifest_dir
-            .parent()
-            .and_then(|p| p.parent())
-            .unwrap_or(&manifest_dir)
             .join("target")
             .join("sptag_cli_test_runs");
         let path = target_base.join(format!("{}_{}_{}", name, std::process::id(), id));

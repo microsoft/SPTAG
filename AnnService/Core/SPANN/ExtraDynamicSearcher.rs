@@ -19,7 +19,7 @@ use crate::Core::{
 };
 use crate::Core::Common::workspace::results_add_point;
 use crate::Core::Graph::{
-    approximate_rng, kmeans_clustering, make_query_from_stored_code, query_add_point,
+    kmeans_clustering, make_query_from_stored_code, query_add_point,
     query_sort_result, sort_selections, Edge, KmeansArgs,
 };
 use crate::Core::SPANN::{FileIO, FileIOOptions, LocalVersionMap, MemoryKV, PersistentBuffer};
@@ -67,6 +67,160 @@ fn posting_contains_head(posting: &[u8], head_id: SizeType, vec_info_size: usize
         }
     }
     false
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn scan_posting_fast_ip_avx512(
+    posting_slice: &[u8],
+    vector_num: usize,
+    vec_info_size: usize,
+    vec_data_size: usize,
+    fast_q: &crate::Core::Common::FastIpQuery256,
+    local_vm_opt: Option<&LocalVersionMap>,
+    version_map: &dyn IVersionMap,
+    version_read_policy: VersionReadPolicy,
+    need_stale_count: bool,
+    deduper: &mut crate::Core::OptHashPosVector,
+    results: &mut [BasicResult],
+    result_num: usize,
+    real_num: &mut i32,
+    list_elements: &mut i32,
+) {
+    use std::arch::x86_64::*;
+
+    let zhi0 = _mm512_loadu_si512(fast_q.hi_planes[0].as_ptr() as *const __m512i);
+    let zhi1 = _mm512_loadu_si512(fast_q.hi_planes[1].as_ptr() as *const __m512i);
+    let zhi2 = _mm512_loadu_si512(fast_q.hi_planes[2].as_ptr() as *const __m512i);
+    let zhi3 = _mm512_loadu_si512(fast_q.hi_planes[3].as_ptr() as *const __m512i);
+    let zlo0 = _mm512_loadu_si512(fast_q.lo_planes[0].as_ptr() as *const __m512i);
+    let zlo1 = _mm512_loadu_si512(fast_q.lo_planes[1].as_ptr() as *const __m512i);
+    let zlo2 = _mm512_loadu_si512(fast_q.lo_planes[2].as_ptr() as *const __m512i);
+    let zlo3 = _mm512_loadu_si512(fast_q.lo_planes[3].as_ptr() as *const __m512i);
+    let ones16 = _mm512_set1_epi16(1);
+    let m03 = _mm512_set1_epi8(0x03);
+    let m0f = _mm512_set1_epi8(0x0F);
+
+    let inv_scale = fast_q.inv_scale;
+    let k1_scaled = fast_q.k1_scaled;
+    let neg_c_dot = fast_q.neg_centroid_dot;
+    let pb = fast_q.packed_bytes;
+    let is_2bit = fast_q.bits == 2;
+    let base_ptr = posting_slice.as_ptr();
+
+    let heap_len = result_num.min(results.len());
+    if heap_len == 0 {
+        return;
+    }
+
+    for ci in 0..vector_num {
+        if ci + 2 < vector_num {
+            let pf = base_ptr.add((ci + 2) * vec_info_size) as *const i8;
+            _mm_prefetch(pf, _MM_HINT_T0);
+            if vec_info_size > 64 {
+                _mm_prefetch(pf.add(64), _MM_HINT_T0);
+            }
+        }
+
+        let chunk = &posting_slice[ci * vec_info_size..(ci + 1) * vec_info_size];
+        let (vid, entry_ver, vec_bytes) = parse_entry(chunk, vec_data_size);
+        if vid < 0 {
+            *real_num -= 1;
+            *list_elements -= 1;
+            continue;
+        }
+
+        if need_stale_count {
+            let cur_ver = match local_vm_opt {
+                Some(lvm) => lvm.fast_get_version(vid),
+                None => version_map.get_version_with_policy(vid, version_read_policy),
+            };
+            if cur_ver == VERSION_DELETED {
+                *real_num -= 1;
+                *list_elements -= 1;
+                continue;
+            }
+            if cur_ver != entry_ver {
+                *real_num -= 1;
+            }
+            if deduper.check_and_set(vid) {
+                *list_elements -= 1;
+                continue;
+            }
+        }
+
+        let c_ptr = vec_bytes.as_ptr();
+        let (c0, c1, c2, c3) = if is_2bit {
+            let zc = _mm512_loadu_si512(c_ptr as *const __m512i);
+            (
+                _mm512_and_si512(zc, m03),
+                _mm512_and_si512(_mm512_srli_epi16(zc, 2), m03),
+                _mm512_and_si512(_mm512_srli_epi16(zc, 4), m03),
+                _mm512_and_si512(_mm512_srli_epi16(zc, 6), m03),
+            )
+        } else {
+            let zc0 = _mm512_loadu_si512(c_ptr as *const __m512i);
+            let zc1 = _mm512_loadu_si512(c_ptr.add(64) as *const __m512i);
+            (
+                _mm512_and_si512(zc0, m0f),
+                _mm512_and_si512(_mm512_srli_epi16(zc0, 4), m0f),
+                _mm512_and_si512(zc1, m0f),
+                _mm512_and_si512(_mm512_srli_epi16(zc1, 4), m0f),
+            )
+        };
+
+        let hi16 = _mm512_add_epi16(
+            _mm512_add_epi16(
+                _mm512_maddubs_epi16(c0, zhi0),
+                _mm512_maddubs_epi16(c1, zhi1),
+            ),
+            _mm512_add_epi16(
+                _mm512_maddubs_epi16(c2, zhi2),
+                _mm512_maddubs_epi16(c3, zhi3),
+            ),
+        );
+        let lo16 = _mm512_add_epi16(
+            _mm512_add_epi16(
+                _mm512_maddubs_epi16(c0, zlo0),
+                _mm512_maddubs_epi16(c1, zlo1),
+            ),
+            _mm512_add_epi16(
+                _mm512_maddubs_epi16(c2, zlo2),
+                _mm512_maddubs_epi16(c3, zlo3),
+            ),
+        );
+        let hi32 = _mm512_madd_epi16(hi16, ones16);
+        let lo32 = _mm512_madd_epi16(lo16, ones16);
+        let tot32 = _mm512_add_epi32(_mm512_slli_epi32(hi32, 7), lo32);
+        let ip = (_mm512_reduce_add_epi32(tot32) as f32) * inv_scale;
+
+        let f_rescale = f32::from_bits((c_ptr.add(pb + 4) as *const u32).read_unaligned().to_le());
+        let ip_add = f32::from_bits((c_ptr.add(pb + 20) as *const u32).read_unaligned().to_le());
+        let dist = ip_add + neg_c_dot + (0.5_f32 * f_rescale) * (ip + k1_scaled);
+
+        if !need_stale_count {
+            let worst = results[0].dist;
+            if dist > worst || (dist == worst && vid >= results[0].vid) {
+                continue;
+            }
+            let cur_ver = match local_vm_opt {
+                Some(lvm) => lvm.fast_get_version(vid),
+                None => version_map.get_version_with_policy(vid, version_read_policy),
+            };
+            if cur_ver == VERSION_DELETED {
+                *real_num -= 1;
+                *list_elements -= 1;
+                continue;
+            }
+            if deduper.check_and_set(vid) {
+                *list_elements -= 1;
+                continue;
+            }
+        }
+
+        let _ = results_add_point(results, heap_len, vid, dist);
+    }
 }
 
 struct DynamicSearcherInner<T: VectorElement> {
@@ -602,25 +756,68 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         if let Some(cached) = self.head_vectors.get(&head_vid) {
             return Some(cached.value().clone());
         }
-        if let Some(top_vec) = self.parent.get_top_sample_bytes(head_vid, true) {
-            self.head_vectors.insert(head_vid, top_vec.clone());
-            return Some(top_vec);
+        let vec_data_size = self.vec_data_size();
+        let top_vec_opt = self.parent.get_top_sample_bytes(head_vid, true);
+        let top_same_repr = self.parent.quantizer_ref().is_none()
+            || self
+                .parent
+                .top_index()
+                .is_some_and(|top| top.get_quantizer().is_some());
+        if top_same_repr {
+            if let Some(ref top_vec) = top_vec_opt {
+                if top_vec.len() == vec_data_size {
+                    self.head_vectors.insert(head_vid, top_vec.clone());
+                    return Some(top_vec.clone());
+                }
+            }
         }
-        let posting = self
+        if let Some(posting) = self
             .db
             .get(self.db_key(head_vid), self.io_timeout())
-            .ok()??;
-        let vec_data_size = self.vec_data_size();
-        let vec_info_size = self.vec_info_size();
-        for chunk in posting.chunks_exact(vec_info_size) {
-            let (vid, _, vec_slice) = parse_entry(chunk, vec_data_size);
-            if vid == head_vid {
-                let owned = vec_slice.to_vec();
-                self.head_vectors.insert(head_vid, owned.clone());
-                return Some(owned);
+            .ok()
+            .flatten()
+        {
+            let vec_info_size = self.vec_info_size();
+            for chunk in posting.chunks_exact(vec_info_size) {
+                let (vid, _, vec_slice) = parse_entry(chunk, vec_data_size);
+                if vid == head_vid {
+                    let owned = vec_slice.to_vec();
+                    self.head_vectors.insert(head_vid, owned.clone());
+                    return Some(owned);
+                }
+            }
+        }
+        if let (Some(top_vec), Some(q)) = (top_vec_opt, self.parent.quantizer_ref()) {
+            let feat_dim = self.parent.feature_dim().max(1) as usize;
+            let rec_f32: Option<Vec<f32>> = if top_vec.len() == feat_dim {
+                Some(top_vec.iter().map(|&b| ((b as i8) as f32) / 127.0).collect())
+            } else if top_vec.len() == feat_dim * std::mem::size_of::<f32>() {
+                Some(bytemuck::cast_slice(&top_vec).to_vec())
+            } else {
+                None
+            };
+            if let Some(f_vec) = rec_f32 {
+                let mut code = vec![0u8; vec_data_size];
+                q.quantize_vector(bytemuck::cast_slice(&f_vec), &mut code, false);
+                self.head_vectors.insert(head_vid, code.clone());
+                return Some(code);
             }
         }
         None
+    }
+
+    fn make_upper_layer_query(&self, stored_vec: &[u8], count: usize) -> QueryResult {
+        let opts = self.parent.options_ref();
+        let unquantized_top = self
+            .parent
+            .top_index()
+            .is_some_and(|top| top.get_quantizer().is_none());
+        let needs_raw = opts.index_algo_type == crate::Core::IndexAlgoType::KDT || unquantized_top;
+        if let Some(q) = self.parent.quantizer_ref() {
+            make_query_from_stored_code(stored_vec, count, false, q, needs_raw)
+        } else {
+            QueryResult::new(stored_vec, count, false)
+        }
     }
 
     fn delete_posting_ignore_missing(&self, head_id: SizeType) -> SptagResult<()> {
@@ -675,15 +872,9 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         let max_replicas = opts.replica_count.max(1) as usize;
         let rng_factor = opts.rng_factor;
 
-        let needs_raw = opts.index_algo_type == crate::Core::IndexAlgoType::KDT;
         let dist_method = opts.dist_calc_method;
         let q_opt = self.parent.quantizer_ref();
-
-        let mut qr = if let Some(ref q) = q_opt {
-            make_query_from_stored_code(stored_query_vec, cand_num, false, q, needs_raw)
-        } else {
-            QueryResult::new(stored_query_vec, cand_num, false)
-        };
+        let mut qr = self.make_upper_layer_query(stored_query_vec, cand_num);
 
         self.parent
             .search_head_index(&mut qr, self.layer + 1, Some(ws))?;
@@ -1319,12 +1510,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
 
         if opts.reassign_k > 0 {
             let rk = opts.reassign_k as usize;
-            let needs_raw = opts.index_algo_type == crate::Core::IndexAlgoType::KDT;
-            let mut nearby_qr = if let Some(q) = self.parent.quantizer() {
-                make_query_from_stored_code(head_vector, rk, false, &q, needs_raw)
-            } else {
-                QueryResult::new(head_vector, rk, false)
-            };
+            let mut nearby_qr = self.make_upper_layer_query(head_vector, rk);
 
             self.parent
                 .search_head_index(&mut nearby_qr, self.layer + 1, Some(ws))?;
@@ -2166,12 +2352,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         drop(head_guard);
 
         let head_vec_slice = &head_entry[META_BYTES..META_BYTES + vec_data_size];
-        let needs_raw = opts.index_algo_type == crate::Core::IndexAlgoType::KDT;
-        let mut qr = if let Some(q) = self.parent.quantizer_ref() {
-            make_query_from_stored_code(head_vec_slice, cand_num, false, &q, needs_raw)
-        } else {
-            QueryResult::new(head_vec_slice, cand_num, false)
-        };
+        let mut qr = self.make_upper_layer_query(head_vec_slice, cand_num);
         self.parent
             .search_head_index(&mut qr, self.layer + 1, Some(ws))?;
 
@@ -2605,18 +2786,8 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             ws.page_buffers.resize_with(posting_list_count, Vec::new);
         }
 
-        let read_start = Instant::now();
         let db_ks = self.inner.db_keys(&ws.posting_ids);
-        self.inner
-            .db
-            .multi_get_into(
-                &db_ks,
-                &mut ws.page_buffers,
-                &mut ws.posting_lengths,
-                self.inner.io_timeout(),
-            )
-            .map_err(|_| ErrorCode::DiskIOFail)?;
-        let read_us = read_start.elapsed().as_secs_f64() * 1_000_000.0;
+        let io_timeout = self.inner.io_timeout();
 
         let QueryResult {
             ref target,
@@ -2634,6 +2805,21 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         let local_vm_opt = self.inner.local_version_map.as_deref();
         let need_stale_count = opts.async_merge_in_search && !opts.in_place;
 
+        let fast_ip_opt: Option<crate::Core::Common::FastIpQuery256> =
+            if dist_method != crate::Core::DistCalcMethod::L2 {
+                q_opt
+                    .and_then(|q| q.rabitq_global_ip_adc_params())
+                    .and_then(|(pdim, bits)| {
+                        crate::Core::Common::FastIpQuery256::from_adc_buffer(
+                            eval_target,
+                            pdim,
+                            bits,
+                        )
+                    })
+            } else {
+                None
+            };
+
         let mut disk_read: i32 = 0;
         let mut disk_io: i32 = 0;
         let mut list_elements: i32 = 0;
@@ -2647,8 +2833,8 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         // coexist with zero per-query heap allocations!
         let ExtraWorkSpace {
             ref posting_ids,
-            ref page_buffers,
-            ref posting_lengths,
+            ref mut page_buffers,
+            ref mut posting_lengths,
             ref mut deduper,
             active_iterator_layer,
             ref mut iterator_layer_states,
@@ -2660,106 +2846,181 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             .and_then(|idx| iterator_layer_states.get_mut(idx))
             .map(|st| &mut st.deduper);
 
-        for pi in 0..posting_list_count {
-            let cur_posting_id = posting_ids[pi];
-            let Some(Some(posting_len)) = posting_lengths.get(pi).copied() else {
-                continue;
-            };
-            let posting_slice: &[u8] = &page_buffers[pi][..posting_len];
-            let vector_num = posting_slice.len() / vec_info_size;
+        let read_us = self
+            .inner
+            .db
+            .multi_get_streaming(
+                &db_ks,
+                page_buffers,
+                posting_lengths,
+                io_timeout,
+                &mut |pi, posting_slice| {
+                    let cur_posting_id = posting_ids[pi];
+                    let vector_num = posting_slice.len() / vec_info_size;
 
-            disk_io += posting_slice.len().div_ceil(PAGE_SIZE) as i32;
-            disk_read += posting_slice.len() as i32;
+                    disk_io += posting_slice.len().div_ceil(PAGE_SIZE) as i32;
+                    disk_read += posting_slice.len() as i32;
 
-            let mut real_num = vector_num as i32;
-            list_elements += vector_num as i32;
+                    let mut real_num = vector_num as i32;
+                    list_elements += vector_num as i32;
 
-            let comp_start = Instant::now();
-            let num_chunks = vector_num;
-            for ci in 0..num_chunks {
-                // Prefetch next posting entry into L1 while computing current SIMD distance!
-                #[cfg(target_arch = "x86_64")]
-                if ci + 2 < num_chunks {
-                    unsafe {
-                        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-                        let pf = posting_slice.as_ptr().add((ci + 2) * vec_info_size) as *const i8;
-                        _mm_prefetch(pf, _MM_HINT_T0);
-                        if vec_info_size > 64 {
-                            _mm_prefetch(pf.add(64), _MM_HINT_T0);
+                    let comp_start = Instant::now();
+                    let dedup_ref: &mut crate::Core::OptHashPosVector =
+                        match active_deduper_opt.as_deref_mut() {
+                            Some(d) => d,
+                            None => deduper,
+                        };
+
+                    #[cfg(target_arch = "x86_64")]
+                    if let (Some(ref fast_q), false) = (&fast_ip_opt, is_tikv) {
+                        unsafe {
+                            scan_posting_fast_ip_avx512(
+                                posting_slice,
+                                vector_num,
+                                vec_info_size,
+                                vec_data_size,
+                                fast_q,
+                                local_vm_opt,
+                                &*self.inner.version_map,
+                                version_read_policy,
+                                need_stale_count,
+                                dedup_ref,
+                                results,
+                                result_num,
+                                &mut real_num,
+                                &mut list_elements,
+                            );
+                        }
+                    } else {
+                        for ci in 0..vector_num {
+                            #[cfg(target_arch = "x86_64")]
+                            if ci + 2 < vector_num {
+                                unsafe {
+                                    use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+                                    let pf = posting_slice.as_ptr().add((ci + 2) * vec_info_size)
+                                        as *const i8;
+                                    _mm_prefetch(pf, _MM_HINT_T0);
+                                    if vec_info_size > 64 {
+                                        _mm_prefetch(pf.add(64), _MM_HINT_T0);
+                                    }
+                                }
+                            }
+
+                            let chunk = &posting_slice[ci * vec_info_size..(ci + 1) * vec_info_size];
+                            let (vid, entry_ver, vec_bytes) = parse_entry(chunk, vec_data_size);
+                            if vid < 0 {
+                                real_num -= 1;
+                                list_elements -= 1;
+                                continue;
+                            }
+
+                            if !is_tikv {
+                                let cur_ver = match local_vm_opt {
+                                    Some(lvm) => lvm.fast_get_version(vid),
+                                    None => self
+                                        .inner
+                                        .version_map
+                                        .get_version_with_policy(vid, version_read_policy),
+                                };
+                                if cur_ver == VERSION_DELETED {
+                                    real_num -= 1;
+                                    list_elements -= 1;
+                                    continue;
+                                }
+                                if need_stale_count && cur_ver != entry_ver {
+                                    real_num -= 1;
+                                }
+                            }
+
+                            if dedup_ref.check_and_set(vid) {
+                                list_elements -= 1;
+                                continue;
+                            }
+
+                            let dist = if let Some(ref q) = q_opt {
+                                match dist_method {
+                                    crate::Core::DistCalcMethod::L2 => {
+                                        q.l2_distance(eval_target, vec_bytes)
+                                    }
+                                    _ => q.cosine_distance(eval_target, vec_bytes),
+                                }
+                            } else {
+                                unsafe { raw_dist_fn(eval_target_ptr, vec_bytes.as_ptr(), feat_dim) }
+                            };
+                            if is_tikv && check_vm {
+                                let _ = results_add_point(results, result_num, vid, dist);
+                                tikv_overflow_candidates.push((vid, dist));
+                            } else {
+                                results_add_point(results, result_num, vid, dist);
+                            }
                         }
                     }
-                }
 
-                let chunk = &posting_slice[ci * vec_info_size..(ci + 1) * vec_info_size];
-                let (vid, entry_ver, vec_bytes) = parse_entry(chunk, vec_data_size);
-                if vid < 0 {
-                    real_num -= 1;
-                    list_elements -= 1;
-                    continue;
-                }
-
-                // Preserve exact delete-first visibility semantics (`DedupCandidateTest`):
-                // a deleted entry must NOT mark `deduper` so a later re-added live entry remains visible!
-                if !is_tikv {
-                    let cur_ver = match local_vm_opt {
-                        Some(lvm) => lvm.fast_get_version(vid),
-                        None => self
-                            .inner
-                            .version_map
-                            .get_version_with_policy(vid, version_read_policy),
-                    };
-                    if cur_ver == VERSION_DELETED {
-                        real_num -= 1;
-                        list_elements -= 1;
-                        continue;
+                    #[cfg(not(target_arch = "x86_64"))]
+                    for ci in 0..vector_num {
+                        let chunk = &posting_slice[ci * vec_info_size..(ci + 1) * vec_info_size];
+                        let (vid, entry_ver, vec_bytes) = parse_entry(chunk, vec_data_size);
+                        if vid < 0 {
+                            real_num -= 1;
+                            list_elements -= 1;
+                            continue;
+                        }
+                        if !is_tikv {
+                            let cur_ver = match local_vm_opt {
+                                Some(lvm) => lvm.fast_get_version(vid),
+                                None => self
+                                    .inner
+                                    .version_map
+                                    .get_version_with_policy(vid, version_read_policy),
+                            };
+                            if cur_ver == VERSION_DELETED {
+                                real_num -= 1;
+                                list_elements -= 1;
+                                continue;
+                            }
+                            if need_stale_count && cur_ver != entry_ver {
+                                real_num -= 1;
+                            }
+                        }
+                        if dedup_ref.check_and_set(vid) {
+                            list_elements -= 1;
+                            continue;
+                        }
+                        let dist = if let Some(ref q) = q_opt {
+                            match dist_method {
+                                crate::Core::DistCalcMethod::L2 => {
+                                    q.l2_distance(eval_target, vec_bytes)
+                                }
+                                _ => q.cosine_distance(eval_target, vec_bytes),
+                            }
+                        } else {
+                            unsafe { raw_dist_fn(eval_target_ptr, vec_bytes.as_ptr(), feat_dim) }
+                        };
+                        if is_tikv && check_vm {
+                            let _ = results_add_point(results, result_num, vid, dist);
+                            tikv_overflow_candidates.push((vid, dist));
+                        } else {
+                            results_add_point(results, result_num, vid, dist);
+                        }
                     }
-                    if need_stale_count && cur_ver != entry_ver {
-                        real_num -= 1;
-                    }
-                }
 
-                let is_dup = match active_deduper_opt.as_deref_mut() {
-                    Some(d) => d.check_and_set(vid),
-                    None => deduper.check_and_set(vid),
-                };
-                if is_dup {
-                    list_elements -= 1;
-                    continue;
-                }
+                    comp_us += comp_start.elapsed().as_secs_f64() * 1_000_000.0;
 
-                let dist = if let Some(ref q) = q_opt {
-                    match dist_method {
-                        crate::Core::DistCalcMethod::L2 => q.l2_distance(eval_target, vec_bytes),
-                        _ => q.cosine_distance(eval_target, vec_bytes),
+                    if need_stale_count && real_num <= merge_thresh {
+                        self.inner.merge_async(cur_posting_id);
                     }
-                } else {
-                    unsafe { raw_dist_fn(eval_target_ptr, vec_bytes.as_ptr(), feat_dim) }
-                };
-                if is_tikv && check_vm {
-                    if !results_add_point(results, result_num, vid, dist) {
-                        tikv_overflow_candidates.push((vid, dist));
-                    } else {
-                        tikv_overflow_candidates.push((vid, dist));
-                    }
-                } else {
-                    results_add_point(results, result_num, vid, dist);
-                }
-            }
-            comp_us += comp_start.elapsed().as_secs_f64() * 1_000_000.0;
 
-            if need_stale_count && real_num <= merge_thresh {
-                self.inner.merge_async(cur_posting_id);
-            }
-
-            if let (Some(truth_set), Some(found_map)) = (truth, found.as_deref_mut()) {
-                for chunk in posting_slice.chunks_exact(vec_info_size) {
-                    let (vid, _, _) = parse_entry(chunk, vec_data_size);
-                    if truth_set.contains(&vid) {
-                        found_map.entry(cur_posting_id).or_default().insert(vid);
+                    if let (Some(truth_set), Some(found_map)) = (truth, found.as_deref_mut()) {
+                        for chunk in posting_slice.chunks_exact(vec_info_size) {
+                            let (vid, _, _) = parse_entry(chunk, vec_data_size);
+                            if truth_set.contains(&vid) {
+                                found_map.entry(cur_posting_id).or_default().insert(vid);
+                            }
+                        }
                     }
-                }
-            }
-        }
+                },
+            )
+            .map_err(|_| ErrorCode::DiskIOFail)?;
 
         // TiKV post-heap batch version validation
         if is_tikv && check_vm {
@@ -3158,7 +3419,13 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                 && opts.vector_type == crate::Core::VectorFileType::DEFAULT
                 && !opts.vector_path.is_empty()
             {
-                let (exp_vt, exp_dim) = if let Some(q) = head_index.get_quantizer() {
+                let (exp_vt, exp_dim) = if let Some(q) = self
+                    .inner
+                    .parent
+                    .quantizer_ref()
+                    .cloned()
+                    .or_else(|| head_index.get_quantizer())
+                {
                     (VectorValueType::UInt8, q.num_subvectors())
                 } else {
                     (T::VALUE_TYPE, opts.dim)
@@ -3216,6 +3483,69 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         let mut replica_counts = vec![0i32; full_count as usize];
         let mut posting_list_sizes = vec![0usize; head_count];
 
+        let mixed_unquantized_head = head_index.get_quantizer().is_none()
+            && head_index.get_vector_value_type() != all_vectors.value_type();
+        let assign_override_src: Option<BuildVectorSource> = if mixed_unquantized_head {
+            let assign_path_opt = if !opts.assign_vector_path.is_empty() {
+                Some(opts.assign_vector_path.clone())
+            } else {
+                std::env::var("SPTAG_ASSIGN_VECTOR_PATH").ok()
+            };
+            if let Some(p) = assign_path_opt {
+                let path = Path::new(&p);
+                let h_vt = head_index.get_vector_value_type();
+                let h_dim = head_index.get_feature_dim();
+                let loaded_opt = {
+                    #[cfg(target_os = "linux")]
+                    {
+                        BuildVectorSource::try_mmap_default(path, h_vt, h_dim).or_else(|| {
+                            BasicVectorSet::load(path, h_vt)
+                                .ok()
+                                .map(BuildVectorSource::Owned)
+                        })
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        BasicVectorSet::load(path, h_vt)
+                            .ok()
+                            .map(BuildVectorSource::Owned)
+                    }
+                };
+                let Some(src) = loaded_opt else {
+                    return false;
+                };
+                if src.dimension() != h_dim {
+                    return false;
+                }
+                if local_to_global.is_empty() {
+                    if src.count() < full_count {
+                        return false;
+                    }
+                } else if local_to_global
+                    .iter()
+                    .take(full_count as usize)
+                    .any(|&gid| gid < 0 || gid >= src.count())
+                {
+                    return false;
+                }
+                Some(src)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if mixed_unquantized_head
+            && assign_override_src.is_none()
+            && self.inner.parent.quantizer_ref().is_none()
+        {
+            return false;
+        }
+        let use_rng_backfill = opts.rng_backfill
+            || std::env::var("SPTAG_RNG_BACKFILL")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+
         for b in 0..batches {
             let start = b * batch_size;
             let end = (start + batch_size).min(full_count);
@@ -3223,22 +3553,92 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                 break;
             }
             let b_count = end - start;
-            let byte_start = (start as usize) * per_vec_bytes;
-            let byte_end = (end as usize) * per_vec_bytes;
             let edge_start = (start as usize) * replica_cap;
             let edge_end = (end as usize) * replica_cap;
 
-            approximate_rng(
+            let mut batch_buf: Vec<u8> = Vec::new();
+            let (batch_bytes, batch_stride): (&[u8], usize) =
+                if let Some(ref src) = assign_override_src {
+                    let stride = src.per_vector_data_size();
+                    if local_to_global.is_empty() {
+                        (
+                            &src.data()[(start as usize) * stride..(end as usize) * stride],
+                            stride,
+                        )
+                    } else {
+                        batch_buf.reserve((b_count as usize) * stride);
+                        for local_j in start..end {
+                            let gid = local_to_global[local_j as usize];
+                            let Some(row) = src.get_vector(gid) else {
+                                return false;
+                            };
+                            batch_buf.extend_from_slice(row);
+                        }
+                        (&batch_buf, stride)
+                    }
+                } else if mixed_unquantized_head {
+                    let Some(q) = self.inner.parent.quantizer_ref() else {
+                        return false;
+                    };
+                    let feat_dim = head_index.get_feature_dim().max(1) as usize;
+                    let h_vt = head_index.get_vector_value_type();
+                    let stride = match h_vt {
+                        VectorValueType::Int8 | VectorValueType::UInt8 => feat_dim,
+                        VectorValueType::Int16 => feat_dim * 2,
+                        _ => feat_dim * 4,
+                    };
+                    batch_buf.reserve((b_count as usize) * stride);
+                    let mut rec_f32 = vec![0.0_f32; feat_dim];
+                    for local_j in start..end {
+                        let Some(code_slice) = all_vectors.get_vector(local_j) else {
+                            return false;
+                        };
+                        q.reconstruct_vector(code_slice, bytemuck::cast_slice_mut(&mut rec_f32));
+                        match h_vt {
+                            VectorValueType::Int8 => {
+                                for &v in &rec_f32 {
+                                    batch_buf.push(
+                                        ((v * 127.0).round().clamp(-128.0, 127.0) as i8) as u8,
+                                    );
+                                }
+                            }
+                            VectorValueType::UInt8 => {
+                                for &v in &rec_f32 {
+                                    batch_buf.push((v * 255.0).round().clamp(0.0, 255.0) as u8);
+                                }
+                            }
+                            VectorValueType::Int16 => {
+                                for &v in &rec_f32 {
+                                    let iv = (v * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+                                    batch_buf.extend_from_slice(&iv.to_le_bytes());
+                                }
+                            }
+                            _ => {
+                                batch_buf.extend_from_slice(bytemuck::cast_slice(&rec_f32));
+                            }
+                        }
+                    }
+                    (&batch_buf, stride)
+                } else {
+                    let stride = all_vectors.per_vector_data_size();
+                    (
+                        &all_vectors.data()[(start as usize) * stride..(end as usize) * stride],
+                        stride,
+                    )
+                };
+
+            crate::Core::Common::neighborhood_graph::approximate_rng_with_options(
                 head_index.as_ref(),
-                &all_vectors.data()[byte_start..byte_end],
+                batch_bytes,
                 b_count,
-                per_vec_bytes,
+                batch_stride,
                 &empty_except,
                 candidate_num,
                 &mut selections[edge_start..edge_end],
                 replica_cap,
                 num_threads,
                 opts.rng_factor,
+                use_rng_backfill,
             );
 
             for local_j in start..end {
@@ -3420,6 +3820,10 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                         for index in base_idx..end_idx {
                             let head_node = index as SizeType;
                             let posting_id = h2g_ref[index];
+                            if posting_id < 0 {
+                                self.inner.posting_sizes.update_size(head_node, 0);
+                                continue;
+                            }
                             let count = p_sizes_ref[index];
                             let select_idx = selections_ref.partition_point(|e| e.node < head_node);
 
@@ -3466,14 +3870,33 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                                 );
                             }
 
-                            let Some(head_sample) = head_idx_ref.get_sample_bytes(head_node) else {
+                            let head_local_row = head_local_to_global
+                                .get(index)
+                                .copied()
+                                .unwrap_or(-1);
+                            let head_stored_vec: Vec<u8> = if head_local_row >= 0 {
+                                if let Some(s) = all_vecs_ref.get_vector(head_local_row) {
+                                    s.to_vec()
+                                } else if let Some(hs) = head_idx_ref.get_sample_bytes(head_node) {
+                                    hs
+                                } else {
+                                    failed_ref.store(true, Ordering::Release);
+                                    return;
+                                }
+                            } else if let Some(hs) = head_idx_ref.get_sample_bytes(head_node) {
+                                hs
+                            } else {
                                 failed_ref.store(true, Ordering::Release);
                                 return;
                             };
+                            if head_stored_vec.len() != per_vec_bytes {
+                                failed_ref.store(true, Ordering::Release);
+                                return;
+                            }
                             if head_count <= 2_000_000 {
                                 self.inner
                                     .head_vectors
-                                    .insert(posting_id, head_sample.clone());
+                                    .insert(posting_id, head_stored_vec.clone());
                             }
 
                             let mut final_count = count;
@@ -3490,7 +3913,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                                             ..(final_count + 1) * vec_info_size],
                                         posting_id,
                                         head_ver,
-                                        &head_sample,
+                                        &head_stored_vec,
                                     );
                                     final_count += 1;
                                 } else if final_count > 0 {
@@ -3502,7 +3925,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                                             ..final_count * vec_info_size],
                                         posting_id,
                                         head_ver,
-                                        &head_sample,
+                                        &head_stored_vec,
                                     );
                                 }
                             }
@@ -3672,8 +4095,10 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                 if !head_old_to_new.is_empty() {
                     if let Ok(reloaded_head) = crate::Core::load_mem_index_from_folder(&head_folder)
                     {
-                        if let Some(q) = self.inner.parent.quantizer() {
-                            reloaded_head.set_quantizer(Some(q));
+                        if reloaded_head.get_vector_value_type() == VectorValueType::UInt8 {
+                            if let Some(q) = self.inner.parent.quantizer() {
+                                reloaded_head.set_quantizer(Some(q));
+                            }
                         }
                         let _ = reloaded_head.set_parameter(
                             "NumberOfThreads",

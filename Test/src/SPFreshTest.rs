@@ -60,8 +60,6 @@ impl ScopedTestDir {
         let id = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
             .join("target")
             .join("spann_dynamic_test_artifacts")
             .join(format!("{prefix}_{pid}_{id}"));
@@ -2002,5 +2000,314 @@ fn test_zero_replica_refill_head_splits_preserve_local_to_global_mapping_across_
         );
     }
 }
+
+#[test]
+fn test_mixed_precision_int8_head_rabitq_dynamic_10_batches_split_delete_and_multilayer() {
+    use sptag::Core::BasicVectorSet;
+    use sptag::Quantizer::train_rabitq;
+
+    let work_dir = ScopedTestDir::new("mixed_rabitq_10batch");
+    let dim = 256usize;
+    let initial_n = 300usize;
+    let batches = 10usize;
+    let per_batch = 30usize;
+    let total_n = initial_n + batches * per_batch;
+    let q_cnt = 24usize;
+    let k = 10usize;
+
+    let (mut vecs_i8, mut queries_i8) =
+        generate_clustered_data::<i8>(total_n, q_cnt, dim, DistCalcMethod::InnerProduct, 9091);
+    for row in vecs_i8.chunks_exact_mut(dim) {
+        normalize_slice_exact(row, i8::base_value());
+    }
+    for row in queries_i8.chunks_exact_mut(dim) {
+        normalize_slice_exact(row, i8::base_value());
+    }
+    let vecs_f32: Vec<f32> = vecs_i8.iter().map(|&v| (v as f32) / 127.0).collect();
+    let unit_queries_f32: Vec<f32> = queries_i8.iter().map(|&v| (v as f32) / 127.0).collect();
+
+    let quantizer = Arc::new(
+        train_rabitq(
+            &vecs_f32[..initial_n * dim],
+            initial_n,
+            dim as DimensionType,
+            2,
+            false,
+            None,
+        )
+        .expect("train_rabitq 256D 2-bit failed"),
+    );
+    quantizer.set_enable_adc(true);
+    let code_dim = quantizer.num_subvectors() as usize;
+    let mut all_codes = vec![0u8; total_n * code_dim];
+    for i in 0..total_n {
+        quantizer.quantize_vector(
+            bytemuck::cast_slice(&vecs_f32[i * dim..(i + 1) * dim]),
+            &mut all_codes[i * code_dim..(i + 1) * code_dim],
+            false,
+        );
+    }
+
+    // 1. Build Int8 HeadIndex for initial_n vectors, then build mixed-precision RaBitQ 2-bit SSD postings
+    let idx_dir = work_dir.path().join("mixed_idx");
+    fs::create_dir_all(&idx_dir).unwrap();
+    let assign_path = work_dir.path().join("assign_base.i8bin");
+    {
+        let vs_i8 = BasicVectorSet::from_bytes(
+            bytemuck::cast_slice(&vecs_i8[..initial_n * dim]).to_vec(),
+            VectorValueType::Int8,
+            dim as DimensionType,
+            initial_n as SizeType,
+        )
+        .unwrap();
+        vs_i8.save(&assign_path).unwrap();
+    }
+    let q_path = idx_dir.join("rabitq_b2.bin");
+    {
+        let mut q_bytes = Vec::new();
+        quantizer.save_quantizer(&mut q_bytes).unwrap();
+        fs::write(&q_path, &q_bytes).unwrap();
+    }
+
+    {
+        let mut head_opts =
+            default_dynamic_options(&idx_dir, dim as DimensionType, DistCalcMethod::InnerProduct);
+        head_opts.value_type = VectorValueType::Int8;
+        head_opts.enable_ssd = false;
+        head_opts.build_ssd_index = false;
+        head_opts.ratio = 0.2;
+        let head_builder = SpannIndex::<i8>::from_options(head_opts);
+        head_builder
+            .build_index(
+                bytemuck::cast_slice(&vecs_i8[..initial_n * dim]),
+                initial_n as SizeType,
+                dim as DimensionType,
+                false,
+            )
+            .expect("Int8 HeadIndex build failed");
+    }
+
+    let mut ssd_opts =
+        default_dynamic_options(&idx_dir, dim as DimensionType, DistCalcMethod::InnerProduct);
+        default_dynamic_options(&idx_dir, dim as DimensionType, DistCalcMethod::InnerProduct);
+    ssd_opts.value_type = VectorValueType::Float;
+    ssd_opts.select_head = false;
+    ssd_opts.build_head = false;
+    ssd_opts.enable_ssd = true;
+    ssd_opts.build_ssd_index = true;
+    ssd_opts.quantizer_file_path = "rabitq_b2.bin".to_string();
+    ssd_opts.enable_adc = true;
+    ssd_opts.assign_vector_path = assign_path.to_string_lossy().to_string();
+    ssd_opts.posting_page_limit = 1;
+    ssd_opts.search_posting_page_limit = 2;
+    ssd_opts.buffer_length = 1;
+    ssd_opts.posting_vector_limit = 18;
+    ssd_opts.replica_count = 4;
+    ssd_opts.reassign_k = 8;
+    ssd_opts.search_internal_result_num = 64;
+    ssd_opts.result_num = 100;
+
+    let index = SpannIndex::<f32>::from_options(ssd_opts);
+    index.set_quantizer(Some(quantizer.clone() as Arc<dyn IQuantizer>));
+    index
+        .build_index(
+            &all_codes[..initial_n * code_dim],
+            initial_n as SizeType,
+            dim as DimensionType,
+            false,
+        )
+        .expect("Mixed-precision SSD build failed");
+
+    // Verify top_index remained unquantized Int8 while SSD is quantized RaBitQ!
+    let top_before = index.memory_index().unwrap();
+    assert_eq!(top_before.get_vector_value_type(), VectorValueType::Int8);
+    assert!(top_before.get_quantizer().is_none());
+
+    let eval_recall = |idx_ref: &SpannIndex<f32>, cur_n: usize, del: &HashSet<SizeType>| -> f64 {
+        let mut h = 0usize;
+        for qi in 0..q_cnt {
+            let q_i8 = &queries_i8[qi * dim..(qi + 1) * dim];
+            let mut exact: Vec<(i32, SizeType)> = (0..cur_n as SizeType)
+                .filter(|v| !del.contains(v))
+                .map(|v| {
+                    let x = &vecs_i8[(v as usize) * dim..(v as usize + 1) * dim];
+                    let dot: i32 = q_i8.iter().zip(x.iter()).map(|(&a, &b)| (a as i32) * (b as i32)).sum();
+                    (dot, v)
+                })
+                .collect();
+            exact.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let gt_set: HashSet<SizeType> = exact.iter().take(k).map(|x| x.1).collect();
+
+            let q_f = &unit_queries_f32[qi * dim..(qi + 1) * dim];
+            let mut qr = QueryResult::new(bytemuck::cast_slice(q_f), 100, false);
+            idx_ref.search_index(&mut qr, false).unwrap();
+            let mut reranked: Vec<(i32, SizeType)> = qr
+                .results
+                .iter()
+                .filter(|r| r.vid >= 0 && !del.contains(&r.vid))
+                .map(|r| {
+                    let x = &vecs_i8[(r.vid as usize) * dim..(r.vid as usize + 1) * dim];
+                    let dot: i32 = q_i8.iter().zip(x.iter()).map(|(&a, &b)| (a as i32) * (b as i32)).sum();
+                    (dot, r.vid)
+                })
+                .collect();
+            reranked.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            for &(_, vid) in reranked.iter().take(k) {
+                if gt_set.contains(&vid) {
+                    h += 1;
+                }
+            }
+        }
+        (h as f64) / ((q_cnt * k) as f64)
+    };
+    let r_init = eval_recall(&index, initial_n, &HashSet::new());
+    assert!(r_init >= 0.88, "Initial mixed-precision Recall@10 too low: {r_init:.4}");
+
+    // Dynamically insert 10 batches (first 5 as pre-encoded codes, next 5 as raw Int8 vectors!)
+    for b in 0..batches {
+        let s = initial_n + b * per_batch;
+        let e = s + per_batch;
+        if b < 5 {
+            index
+                .add_index_with_vids(
+                    &all_codes[s * code_dim..e * code_dim],
+                    per_batch as SizeType,
+                    dim as DimensionType,
+                    None,
+                    false,
+                    false,
+                )
+                .expect("Mixed-precision pre-encoded batch insert failed");
+        } else {
+            index
+                .add_index_with_vids(
+                    bytemuck::cast_slice(&vecs_i8[s * dim..e * dim]),
+                    per_batch as SizeType,
+                    dim as DimensionType,
+                    None,
+                    false,
+                    false,
+                )
+                .expect("Mixed-precision raw Int8 batch insert failed");
+        }
+    }
+    while !index.all_finished() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let dyn0 = index.dynamic_searcher(0).unwrap();
+    assert!(
+        dyn0.stats().split_num.load(Ordering::Relaxed) > 0,
+        "expected 10 dynamic batches to trigger live mixed-precision bucket splits into Int8 HeadIndex"
+    );
+
+    let r_after_add = eval_recall(&index, total_n, &HashSet::new());
+    assert!(
+        r_after_add >= 0.82,
+        "Mixed-precision 10-batch Recall@10 before delete too low: {r_after_add:.4}"
+    );
+    // Delete 20 vectors and verify check() + save + reload + recall with exact rerank
+    let mut deleted = HashSet::new();
+    for vid in 15..35 {
+        index.delete_index_by_id(vid).unwrap();
+        deleted.insert(vid);
+    }
+    let r_after_del = eval_recall(&index, total_n, &deleted);
+    index.check().expect("Mixed-precision check() failed before save");
+    index.save_index_to_folder(&idx_dir).unwrap();
+    drop(index);
+
+    let reloaded = SpannIndex::<f32>::load_index_from_folder(&idx_dir)
+        .expect("Mixed-precision reload failed");
+    reloaded.check().expect("Mixed-precision check() failed after reload");
+    assert_eq!(
+        reloaded.memory_index().unwrap().get_vector_value_type(),
+        VectorValueType::Int8
+    );
+
+    let recall = eval_recall(&reloaded, total_n, &deleted);
+    assert!(
+        (recall - r_after_del).abs() < 1e-6 && recall >= 0.80,
+        "Mixed-precision 10-batch split+delete+reload Recall@10 mismatch: pre_save={r_after_del:.4}, reloaded={recall:.4}"
+    );
+
+    // 2. Also verify 2-Layer (Layers=2) quantized RaBitQ SPANN build + dynamic add + delete + FastScan search!
+    let l2_dir = work_dir.path().join("rabitq_layers2");
+    let mut l2_opts =
+        default_dynamic_options(&l2_dir, dim as DimensionType, DistCalcMethod::InnerProduct);
+    l2_opts.value_type = VectorValueType::Float;
+    l2_opts.layers = 2;
+    l2_opts.ratio = 0.35;
+    l2_opts.enable_adc = true;
+    l2_opts.posting_page_limit = 2;
+    l2_opts.search_posting_page_limit = 2;
+    l2_opts.search_internal_result_num = 24;
+    let l2_idx = SpannIndex::<f32>::from_options(l2_opts);
+    l2_idx.set_quantizer(Some(quantizer as Arc<dyn IQuantizer>));
+    l2_idx
+        .build_index(
+            bytemuck::cast_slice(&vecs_f32[..initial_n * dim]),
+            initial_n as SizeType,
+            dim as DimensionType,
+            false,
+        )
+        .expect("2-Layer RaBitQ SPANN build failed");
+    l2_idx
+        .add_index_with_vids(
+            bytemuck::cast_slice(&vecs_f32[initial_n * dim..(initial_n + 60) * dim]),
+            60,
+            dim as DimensionType,
+            None,
+            false,
+            false,
+        )
+        .expect("2-Layer RaBitQ dynamic add failed");
+    while !l2_idx.all_finished() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    l2_idx.delete_index_by_id(5).unwrap();
+    l2_idx.check().expect("2-Layer RaBitQ check() failed");
+    let mut qr2 = QueryResult::new(bytemuck::cast_slice(&vecs_f32[..dim]), 10, false);
+    l2_idx.search_index(&mut qr2, false).unwrap();
+    assert!(qr2.results.iter().all(|r| r.vid != 5));
+    assert!(qr2.results.iter().any(|r| r.vid == 0));
+
+    // Swap top_index of the 2-layer index to an unquantized Int8 BKT graph to exercise
+    // Layers=2 mixed-precision dynamic add/reassign/search (`make_upper_layer_query` at layer 0 < L-1)!
+    use sptag::Core::SPANN::SpannParentOps;
+    let head_gids = l2_idx.shared_state().get_head_index_mapping(2).unwrap();
+    let mut top_i8_bytes = Vec::with_capacity(head_gids.len() * dim);
+    for &gid in &head_gids {
+        let s = (gid as usize) * dim;
+        top_i8_bytes.extend_from_slice(bytemuck::cast_slice(&vecs_i8[s..s + dim]));
+    }
+    let mixed_top =
+        sptag::Core::create_mem_instance(IndexAlgoType::BKT, VectorValueType::Int8).unwrap();
+    let _ = mixed_top.set_parameter("DistCalcMethod", "InnerProduct", None);
+    mixed_top
+        .build_index(&top_i8_bytes, head_gids.len() as SizeType, dim as DimensionType, false)
+        .unwrap();
+    l2_idx.shared_state().top_index.store(Some(mixed_top));
+    l2_idx.shared_state().replace_top_local_to_global_slots(&head_gids);
+
+    l2_idx
+        .add_index_with_vids(
+            bytemuck::cast_slice(&vecs_i8[(initial_n + 60) * dim..(initial_n + 100) * dim]),
+            40,
+            dim as DimensionType,
+            None,
+            false,
+            false,
+        )
+        .expect("2-Layer mixed-precision dynamic add failed");
+    while !l2_idx.all_finished() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    l2_idx.check().expect("2-Layer mixed-precision check() failed");
+    let mut qr2_mixed = QueryResult::new(bytemuck::cast_slice(&unit_queries_f32[..dim]), 20, false);
+    l2_idx.search_index(&mut qr2_mixed, false).unwrap();
+    assert!(qr2_mixed.results.iter().any(|r| r.vid >= 0));
+}
+
 
 

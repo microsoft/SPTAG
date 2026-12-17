@@ -78,7 +78,7 @@ pub use rabitq_simd::{
     new_transpose_bin, new_transpose_bin_512, pack_binary_u64, packing_rabitqplus_code,
     popcount_bin, rabitq_compact_code_bytes, rabitq_padded_dim, rotate_vec, rotate_vec_transpose,
     select_excode_ip_fn, unpack_binary_u64, unpacking_rabitqplus_code, warmup_ip_x0_q_512,
-    ExcodeIpFn,
+    ExcodeIpFn, FastIpQuery256,
 };
 pub use simd_utils::{
     batch_normalize, batch_normalize_bytes, compute_mean, compute_mean_typed, compute_sum,

@@ -37,8 +37,6 @@ impl ScopedWorkDir {
         let id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
             .join("target")
             .join("test_tmp")
             .join(format!("w2_spann_static_{}_{}_{}", tag, pid, id));

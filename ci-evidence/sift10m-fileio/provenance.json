@@ -1,11 +1,11 @@
 {
   "schema_version": 2,
   "comparison_mode": "same-host-base-vs-pr",
-  "recorded_at_utc": "2026-12-08T01:31:32Z",
-  "base_commit": "2045db6a48ee90df6327f0e1a20915354fc49ac6",
-  "base_source_tree_sha256": "7bb7ba04d2a6500620c13cd6b7fe9a9a868bb853d26b1bc300f2d2a91446eb4a",
-  "base_binary_sha256": "b1a3a99c379d592c80cc91b38c6fd0f1d6daccb5dee34d1bfac54f9220c45d8c",
-  "source_tree_sha256": "ba9e39882580bdc807c06858ce0cd013008d85577a6fcd340cccae740d3da8d6",
+  "recorded_at_utc": "2026-12-17T07:54:50Z",
+  "base_commit": "c53ee1e462aef2683ec7aa91e9722bed7803f448",
+  "base_source_tree_sha256": "0c86c83d85f2f280b9b001b013006711a7fba0cfeefeb27d6f4b89034b25e65c",
+  "base_binary_sha256": "c280b0a1c6e5153f56a8643125ae1a611bd6350ca60b4eaf6e80f16384bc6a65",
+  "source_tree_sha256": "01cf62adbd635266087851bc5d5539c1887a9177a68d6157e35c87f99241211b",
   "engine_paths": [
     "AnnService",
     "Cargo.toml",
@@ -15,19 +15,19 @@
     "GPUSupport",
     "Wrappers"
   ],
-  "engine_file_count": 101,
+  "engine_file_count": 105,
   "profiles": [
     "sift10m-fileio-layer1-matched",
     "sift10m-fileio-layer2"
   ],
   "host": {
-    "os": "Linux-7.0.0-42-generic-x86_64-with-glibc2.39",
-    "cpu_model": "INTEL(R) XEON(R) GOLD 6530",
-    "logical_cpus": 128,
-    "ram_gib": 125.5
+    "os": "Linux-5.15.0-1058-nvidia-x86_64-with-glibc2.35",
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8168 CPU @ 2.70GHz",
+    "logical_cpus": 96,
+    "ram_gib": 1510.5
   },
-  "binary_sha256": "d27adc9e8a24602cc133008ff63f7d1f0616e3240c445527e5cc85bf72ec1bc7",
-  "count_checker_sha256": "a68fcefa3f3e5c2e14d3ba70f01aadd7e432c6657be4b34b027449e9e81d46f1",
+  "binary_sha256": "5c882ca7e2bd1e156232267cbcf24734b44289c67ed4d2259d31e55bfbc891b6",
+  "count_checker_sha256": "62b0f0eb624b4512773a9ae5ab11974aecf0aecf8f95e37cb4f0384fb2cd0444",
   "input_checksums": {
     "native_base_sha256": "3f92342f582ebe3aa50751be105791e11894c4caac5b9d3321999457c56b054d",
     "native_queries_sha256": "eca755831fc9a8004e14886df48b81109a8ed3bfc6b632509c93c0460a30d552",

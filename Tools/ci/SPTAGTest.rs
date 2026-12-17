@@ -308,11 +308,409 @@ fn generate_phase_truth<T: VectorElement>(
         .map_err(|e| format!("Failed to build truth BasicVectorSet: {e:?}"))
 }
 
+#[repr(C, align(4096))]
+#[derive(Clone, Copy)]
+struct Aligned4KPage([u8; 4096]);
+
+struct DirectForwardReranker {
+    fd: std::os::unix::io::RawFd,
+    dim: usize,
+    elem_bytes: usize,
+    val_type: VectorValueType,
+    raw_queries: Vec<u8>,
+    num_queries: usize,
+    use_l2: bool,
+}
+
+impl Drop for DirectForwardReranker {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe {
+                let _ = libc::close(self.fd);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct ThreadAioRerankScratch {
+    ctx: libc::c_ulong,
+    pages: Vec<Aligned4KPage>,
+    vec_buf: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+impl ThreadAioRerankScratch {
+    fn new(max_pages: usize) -> Self {
+        let mut ctx: libc::c_ulong = 0;
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_io_setup,
+                max_pages as libc::c_uint,
+                &mut ctx as *mut libc::c_ulong,
+            )
+        };
+        if ret < 0 {
+            ctx = 0;
+        }
+        Self {
+            ctx,
+            pages: vec![Aligned4KPage([0u8; 4096]); max_pages],
+            vec_buf: Vec::new(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ThreadAioRerankScratch {
+    fn drop(&mut self) {
+        if self.ctx != 0 {
+            unsafe {
+                let _ = libc::syscall(libc::SYS_io_destroy, self.ctx);
+            }
+        }
+    }
+}
+
+impl DirectForwardReranker {
+    fn open(
+        forward_path: &str,
+        raw_query_path: &str,
+        expected_dim: usize,
+        max_q: usize,
+        val_type: VectorValueType,
+        use_l2: bool,
+    ) -> Result<Self, String> {
+        use std::ffi::CString;
+        let elem_bytes = match val_type {
+            VectorValueType::Int8 | VectorValueType::UInt8 => 1usize,
+            VectorValueType::Int16 => 2usize,
+            VectorValueType::Float => 4usize,
+            VectorValueType::Undefined => {
+                return Err("Invalid ForwardValueType Undefined".to_string());
+            }
+        };
+        let c_path = CString::new(forward_path).map_err(|e| e.to_string())?;
+        let mut fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_DIRECT) };
+        let used_odirect = fd >= 0;
+        if fd < 0 {
+            fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY) };
+        }
+        if fd < 0 {
+            return Err(format!("Failed to open ForwardVectorPath {forward_path}"));
+        }
+
+        let q_vs = BasicVectorSet::load_range(
+            Path::new(raw_query_path),
+            val_type,
+            0,
+            max_q as SizeType,
+        )
+        .map_err(|e| format!("Failed to load RawQueryPath {raw_query_path}: {e:?}"))?;
+        let q_dim = q_vs.dimension() as usize;
+        if q_dim != expected_dim {
+            unsafe {
+                let _ = libc::close(fd);
+            }
+            return Err(format!("RawQueryPath dim mismatch: {q_dim} != {expected_dim}"));
+        }
+        let q_cnt = q_vs.count().max(0) as usize;
+        let row_bytes = expected_dim * elem_bytes;
+        println!(
+            "[ForwardReranker] Opened {forward_path} (O_DIRECT={used_odirect}, queries={q_cnt}, dim={expected_dim}, type={val_type:?}, use_l2={use_l2})"
+        );
+        Ok(Self {
+            fd,
+            dim: expected_dim,
+            elem_bytes,
+            val_type,
+            raw_queries: q_vs.data()[..q_cnt * row_bytes].to_vec(),
+            num_queries: q_cnt,
+            use_l2,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn rerank_query_into_top_k(
+        &self,
+        q_idx: usize,
+        qr: &mut QueryResult,
+        search_k: usize,
+        top_k: usize,
+        scratch: &mut ThreadAioRerankScratch,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct IoEvent {
+            data: u64,
+            obj: u64,
+            res: i64,
+            res2: i64,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct IoCb {
+            aio_data: u64,
+            aio_key: u32,
+            aio_rw_flags: i32,
+            aio_lio_opcode: u16,
+            aio_reqprio: i16,
+            aio_fildes: u32,
+            aio_buf: u64,
+            aio_nbytes: u64,
+            aio_offset: i64,
+            aio_reserved2: u64,
+            aio_flags: u32,
+            aio_resfd: u32,
+        }
+
+        if q_idx >= self.num_queries {
+            return;
+        }
+        let vec_bytes = self.dim * self.elem_bytes;
+        if vec_bytes == 0 {
+            return;
+        }
+        let q_bytes = &self.raw_queries[q_idx * vec_bytes..(q_idx + 1) * vec_bytes];
+        let take_n = search_k.min(qr.results.len());
+        let mut cands: Vec<i32> = Vec::with_capacity(take_n);
+        for r in &qr.results[..take_n] {
+            if r.vid >= 0 {
+                cands.push(r.vid);
+            }
+        }
+        if cands.is_empty() {
+            return;
+        }
+
+        let pages_per_vec = (vec_bytes / 4096) + 2;
+        let mut page_offsets: Vec<u64> = Vec::with_capacity(cands.len() * pages_per_vec);
+        for &vid in &cands {
+            let start_off = 8u64 + (vid as u64) * (vec_bytes as u64);
+            let end_off = start_off + (vec_bytes as u64);
+            let p0 = start_off & !4095u64;
+            let p1 = (end_off - 1) & !4095u64;
+            let mut p = p0;
+            while p <= p1 {
+                page_offsets.push(p);
+                p += 4096;
+            }
+        }
+        page_offsets.sort_unstable();
+        page_offsets.dedup();
+        if page_offsets.len() > scratch.pages.len() {
+            scratch.pages.resize(page_offsets.len(), Aligned4KPage([0u8; 4096]));
+        }
+
+        let n_pages = page_offsets.len();
+        let mut aio_ok = false;
+        if scratch.ctx != 0 && n_pages <= scratch.pages.len() {
+            let mut cbs: Vec<IoCb> = Vec::with_capacity(n_pages);
+            for (pi, &poff) in page_offsets.iter().enumerate() {
+                cbs.push(IoCb {
+                    aio_data: pi as u64,
+                    aio_key: 0,
+                    aio_rw_flags: 0,
+                    aio_lio_opcode: 0, // IOCB_CMD_PREAD
+                    aio_reqprio: 0,
+                    aio_fildes: self.fd as u32,
+                    aio_buf: scratch.pages[pi].0.as_mut_ptr() as u64,
+                    aio_nbytes: 4096,
+                    aio_offset: poff as i64,
+                    aio_reserved2: 0,
+                    aio_flags: 0,
+                    aio_resfd: 0,
+                });
+            }
+            let mut ptrs: Vec<*mut IoCb> = cbs.iter_mut().map(|c| c as *mut IoCb).collect();
+            let mut submitted = 0usize;
+            while submitted < n_pages {
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_io_submit,
+                        scratch.ctx,
+                        (n_pages - submitted) as libc::c_long,
+                        ptrs[submitted..].as_mut_ptr(),
+                    )
+                };
+                if rc > 0 {
+                    submitted += rc as usize;
+                } else if rc < 0 && unsafe { *libc::__errno_location() } == libc::EINTR {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            let mut events = vec![
+                IoEvent {
+                    data: 0,
+                    obj: 0,
+                    res: 0,
+                    res2: 0
+                };
+                submitted
+            ];
+            let mut done = 0usize;
+            while done < submitted {
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_io_getevents,
+                        scratch.ctx,
+                        (submitted - done) as libc::c_long,
+                        (submitted - done) as libc::c_long,
+                        events[done..].as_mut_ptr(),
+                        std::ptr::null::<libc::timespec>(),
+                    )
+                };
+                if rc >= 0 {
+                    if rc == 0 {
+                        break;
+                    }
+                    done += rc as usize;
+                } else if unsafe { *libc::__errno_location() } == libc::EINTR {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            aio_ok = submitted == n_pages
+                && done == n_pages
+                && events.iter().all(|e| e.res > 0);
+        }
+
+        if !aio_ok {
+            for (pi, &poff) in page_offsets.iter().enumerate() {
+                unsafe {
+                    let _ = libc::pread(
+                        self.fd,
+                        scratch.pages[pi].0.as_mut_ptr() as *mut libc::c_void,
+                        4096,
+                        poff as i64,
+                    );
+                }
+            }
+        }
+
+        let mut scored: Vec<(f32, i32)> = Vec::with_capacity(cands.len());
+        if scratch.vec_buf.len() < vec_bytes {
+            scratch.vec_buf.resize(vec_bytes, 0);
+        }
+        for &vid in &cands {
+            let start_off = 8u64 + (vid as u64) * (vec_bytes as u64);
+            let p0 = start_off & !4095u64;
+            let in_page = (start_off & 4095u64) as usize;
+            let idx0 = page_offsets.binary_search(&p0).unwrap();
+            let v_bytes: &[u8] = if in_page + vec_bytes <= 4096 {
+                &scratch.pages[idx0].0[in_page..in_page + vec_bytes]
+            } else {
+                let mut copied = 0usize;
+                let mut cur_pi = idx0;
+                let mut cur_in = in_page;
+                while copied < vec_bytes {
+                    let take = (4096 - cur_in).min(vec_bytes - copied);
+                    scratch.vec_buf[copied..copied + take]
+                        .copy_from_slice(&scratch.pages[cur_pi].0[cur_in..cur_in + take]);
+                    copied += take;
+                    cur_pi += 1;
+                    cur_in = 0;
+                }
+                &scratch.vec_buf[..vec_bytes]
+            };
+
+            let dist: f32 = match self.val_type {
+                VectorValueType::Int8 => {
+                    let q_s: &[i8] = bytemuck::cast_slice(q_bytes);
+                    let v_s: &[i8] = bytemuck::cast_slice(v_bytes);
+                    if self.use_l2 {
+                        let mut acc: i64 = 0;
+                        for d in 0..self.dim {
+                            let diff = (q_s[d] as i64) - (v_s[d] as i64);
+                            acc += diff * diff;
+                        }
+                        acc as f32
+                    } else {
+                        let mut dot: i64 = 0;
+                        for d in 0..self.dim {
+                            dot += (q_s[d] as i64) * (v_s[d] as i64);
+                        }
+                        16129.0_f32 - (dot as f32)
+                    }
+                }
+                VectorValueType::UInt8 => {
+                    if self.use_l2 {
+                        let mut acc: i64 = 0;
+                        for d in 0..self.dim {
+                            let diff = (q_bytes[d] as i64) - (v_bytes[d] as i64);
+                            acc += diff * diff;
+                        }
+                        acc as f32
+                    } else {
+                        let mut dot: i64 = 0;
+                        for d in 0..self.dim {
+                            dot += (q_bytes[d] as i64) * (v_bytes[d] as i64);
+                        }
+                        65025.0_f32 - (dot as f32)
+                    }
+                }
+                VectorValueType::Int16 => {
+                    let q_s: &[i16] = bytemuck::cast_slice(q_bytes);
+                    let v_s: &[i16] = bytemuck::cast_slice(v_bytes);
+                    if self.use_l2 {
+                        let mut acc: f64 = 0.0;
+                        for d in 0..self.dim {
+                            let diff = (q_s[d] as f64) - (v_s[d] as f64);
+                            acc += diff * diff;
+                        }
+                        acc as f32
+                    } else {
+                        let mut dot: f64 = 0.0;
+                        for d in 0..self.dim {
+                            dot += (q_s[d] as f64) * (v_s[d] as f64);
+                        }
+                        (32767.0_f64 * 32767.0_f64 - dot) as f32
+                    }
+                }
+                _ => {
+                    let q_s: &[f32] = bytemuck::cast_slice(q_bytes);
+                    let v_s: &[f32] = bytemuck::cast_slice(v_bytes);
+                    if self.use_l2 {
+                        let mut acc = 0.0_f32;
+                        for d in 0..self.dim {
+                            let diff = q_s[d] - v_s[d];
+                            acc += diff * diff;
+                        }
+                        acc
+                    } else {
+                        let mut dot = 0.0_f32;
+                        for d in 0..self.dim {
+                            dot += q_s[d] * v_s[d];
+                        }
+                        1.0_f32 - dot
+                    }
+                }
+            };
+            scored.push((dist, vid));
+        }
+
+        scored.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let keep = top_k.min(scored.len()).min(qr.results.len());
+        for i in 0..keep {
+            qr.results[i].vid = scored[i].1;
+            qr.results[i].dist = scored[i].0;
+        }
+        for i in keep..qr.results.len() {
+            qr.results[i].vid = -1;
+            qr.results[i].dist = f32::MAX;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn benchmark_query_performance<T: VectorElement>(
     index: &SpannIndex<T>,
     queryset: &BasicVectorSet,
     truth_opt: Option<&BasicVectorSet>,
+    reranker_opt: Option<&DirectForwardReranker>,
     top_k: usize,
     search_k: usize,
     num_threads: usize,
@@ -328,25 +726,44 @@ fn benchmark_query_performance<T: VectorElement>(
         .collect();
     let mut search_stats: Vec<SearchStats> = vec![SearchStats::default(); q_count];
     let mut latencies = vec![0.0_f64; q_count];
+    let mut rerank_latencies = vec![0.0_f64; q_count];
 
     let worker_count = num_threads.max(1).min(q_count.max(1));
     let chunk_sz = q_count.div_ceil(worker_count).max(1);
 
     let batch_start = Instant::now();
     std::thread::scope(|s| {
-        for ((res_chunk, stat_chunk), lat_chunk) in results
+        for (c_idx, (((res_chunk, stat_chunk), lat_chunk), rr_chunk)) in results
             .chunks_mut(chunk_sz)
             .zip(search_stats.chunks_mut(chunk_sz))
             .zip(latencies.chunks_mut(chunk_sz))
+            .zip(rerank_latencies.chunks_mut(chunk_sz))
+            .enumerate()
         {
+            let q_base = c_idx * chunk_sz;
             s.spawn(move || {
-                for ((qr, st), lat) in res_chunk
+                #[cfg(target_os = "linux")]
+                let mut aio_scratch = if reranker_opt.is_some() {
+                    Some(ThreadAioRerankScratch::new((search_k * 2).max(64)))
+                } else {
+                    None
+                };
+                for (lq, (((qr, st), lat), rr_lat)) in res_chunk
                     .iter_mut()
                     .zip(stat_chunk.iter_mut())
                     .zip(lat_chunk.iter_mut())
+                    .zip(rr_chunk.iter_mut())
+                    .enumerate()
                 {
                     let t1 = Instant::now();
                     let _ = index.search_with_stats(qr, Some(st), false);
+                    #[cfg(target_os = "linux")]
+                    if let (Some(reranker), Some(ref mut scr)) = (reranker_opt, aio_scratch.as_mut())
+                    {
+                        let tr = Instant::now();
+                        reranker.rerank_query_into_top_k(q_base + lq, qr, search_k, top_k, scr);
+                        *rr_lat = tr.elapsed().as_secs_f64() * 1000.0;
+                    }
                     *lat = t1.elapsed().as_secs_f64() * 1000.0;
                 }
             });
@@ -462,11 +879,16 @@ fn benchmark_query_performance<T: VectorElement>(
         match truth_opt {
             Some(truth) => {
                 let id_only = index.get_quantizer().is_some();
+                let eval_l = if reranker_opt.is_some() {
+                    top_k
+                } else {
+                    search_k
+                };
                 let r = evaluate_batch_recall(
                     &results,
                     truth,
                     top_k,
-                    search_k,
+                    eval_l,
                     batch_idx,
                     total_batches,
                     id_only,
@@ -475,12 +897,14 @@ fn benchmark_query_performance<T: VectorElement>(
                     "recallAtK": r,
                     "k": top_k,
                     "searchK": search_k,
+                    "reranked": reranker_opt.is_some(),
                     "numQueries": q_count,
                 })
             }
             None => Value::Null,
         }
     };
+    let rerank_summary = summarize_values(&rerank_latencies);
 
     json!({
         "numQueries": q_count,
@@ -497,6 +921,7 @@ fn benchmark_query_performance<T: VectorElement>(
             "versionMapMs": stat_summary_json(version_map_summary),
             "compMs": stat_summary_json(comp_summary),
             "setupMs": stat_summary_json(setup_summary),
+            "rerankMs": stat_summary_json(rerank_summary),
             "layers": Value::Object(layers_obj),
         },
         "recall": recall_val,
@@ -746,6 +1171,31 @@ fn run_benchmark_typed<T: VectorElement>(
         !rebuild_full && ini.get_parameter::<bool>("Benchmark", "RebuildSSDOnly", false);
     let rebuild = rebuild_full || rebuild_ssd_only;
     let resume = ini.get_parameter::<i32>("Benchmark", "Resume", -1);
+    let forward_vector_path =
+        ini.get_parameter::<String>("Benchmark", "ForwardVectorPath", String::new());
+    let raw_query_path =
+        ini.get_parameter::<String>("Benchmark", "RawQueryPath", String::new());
+    let forward_vt_str =
+        ini.get_parameter::<String>("Benchmark", "ForwardValueType", "Int8".to_string());
+    let forward_val_type =
+        VectorValueType::from_str(&forward_vt_str).unwrap_or(VectorValueType::Int8);
+    let rerank_dist_str =
+        ini.get_parameter::<String>("Benchmark", "RerankDistMethod", dist_str.clone());
+    let rerank_use_l2 =
+        DistCalcMethod::from_str(&rerank_dist_str).unwrap_or(dist_method) == DistCalcMethod::L2;
+    let reranker_holder: Option<DirectForwardReranker> =
+        if !forward_vector_path.is_empty() && !raw_query_path.is_empty() {
+            Some(DirectForwardReranker::open(
+                &forward_vector_path,
+                &raw_query_path,
+                dimension as usize,
+                num_queries,
+                forward_val_type,
+                rerank_use_l2,
+            )?)
+        } else {
+            None
+        };
 
     let insert_batch_size = insert_vector_count / batches;
     let total_vecs = base_vector_count + insert_vector_count;
@@ -1175,6 +1625,7 @@ fn run_benchmark_typed<T: VectorElement>(
             &index,
             &queryset,
             None,
+            reranker_holder.as_ref(),
             top_k,
             search_k,
             num_search_threads,
@@ -1188,6 +1639,7 @@ fn run_benchmark_typed<T: VectorElement>(
             &index,
             &queryset,
             truth_opt.as_ref(),
+            reranker_holder.as_ref(),
             top_k,
             search_k,
             num_search_threads,
@@ -1201,6 +1653,7 @@ fn run_benchmark_typed<T: VectorElement>(
             &index,
             &queryset,
             None,
+            reranker_holder.as_ref(),
             top_k,
             search_k,
             num_search_threads,
@@ -1214,6 +1667,7 @@ fn run_benchmark_typed<T: VectorElement>(
             &index,
             &queryset,
             truth_opt.as_ref(),
+            reranker_holder.as_ref(),
             top_k,
             search_k,
             num_search_threads,
@@ -1408,6 +1862,7 @@ fn run_benchmark_typed<T: VectorElement>(
                 &clone_index,
                 &queryset,
                 None,
+                reranker_holder.as_ref(),
                 top_k,
                 search_k,
                 num_search_threads,
@@ -1421,6 +1876,7 @@ fn run_benchmark_typed<T: VectorElement>(
                 &clone_index,
                 &queryset,
                 truth_opt.as_ref(),
+                reranker_holder.as_ref(),
                 top_k,
                 search_k,
                 num_search_threads,
@@ -1434,6 +1890,7 @@ fn run_benchmark_typed<T: VectorElement>(
                 &clone_index,
                 &queryset,
                 None,
+                reranker_holder.as_ref(),
                 top_k,
                 search_k,
                 num_search_threads,
@@ -1447,6 +1904,7 @@ fn run_benchmark_typed<T: VectorElement>(
                 &clone_index,
                 &queryset,
                 truth_opt.as_ref(),
+                reranker_holder.as_ref(),
                 top_k,
                 search_k,
                 num_search_threads,
