@@ -287,7 +287,7 @@ run_record_sift10m() {
   rm -rf "$base_wt" "$base_bdir"
   git worktree prune
   GIT_LFS_SKIP_SMUDGE=1 git worktree add --detach "$base_wt" "$resolved_base_sha"
-  trap 'git worktree remove --force "$base_wt" >/dev/null 2>&1 || true' EXIT
+  trap 'git worktree remove --force "${base_wt:-}" >/dev/null 2>&1 || true' EXIT
   local base_bin
   base_bin="$(build_tree_sptagtest "$base_wt" "$base_bdir")"
 
