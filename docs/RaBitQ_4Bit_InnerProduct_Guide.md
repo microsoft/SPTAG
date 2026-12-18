@@ -1,6 +1,15 @@
-# RaBitQ 4-Bit Inner-Product Indexing and Rerank Guide (`256D Int8`)
+# RaBitQ 2-Bit & 4-Bit Inner-Product Indexing and Rerank Guide (`256D Int8`)
 
-This guide specifies the end-to-end workflow, mathematical invariants, binary layouts, and configuration parameters for building and serving **RaBitQ 4-bit** SPANN / SPFresh indexes on `256D Int8` semantic embeddings under `DistCalcMethod=InnerProduct` with **4× oversampling and full-precision rerank (`Recall10@40`)**.
+This guide specifies the end-to-end workflow, mathematical invariants, binary layouts, and optimal configuration parameters for building and serving **Mixed-Precision `Int8` Head + `RaBitQ 2-bit` SSD** (recommended `200M+` flagship) and **Homogeneous `RaBitQ 4-bit`** SPANN / SPFresh indexes on `256D Int8` semantic embeddings under `DistCalcMethod=InnerProduct` with full-precision forward-store reranking.
+
+> ### Recommended `213.2M` Optimal Configuration Summary
+> For `200M+` `256D Int8` inner-product serving, **Mixed-Precision `Int8` Head + `RaBitQ 2-bit` SSD + `O_DIRECT` Forward Rerank** ([Section 7](#7-recommended-2132m-optimal-pipeline-mixed-precision-int8-head--rabitq-2-bit-ssd)) is the primary recommended architecture:
+>
+> | Architecture (`213.2M`, `Ratio = 0.2`) | Total Index Disk | `HeadIndex` RAM | `ALL Recall@10` (`MC=32k, SIR=256`) | `32T` Mean Latency / QPS | When to Choose |
+> | :--- | :---: | :---: | :---: | :---: | :--- |
+> | **`Int8` Head + `RaBitQ 2-bit` SSD (`SK=140`)** *(Recommended Optimal)* | **`414 GiB`** *(`~375 GiB` w/ `AZR=true, Backfill=false`)* | `21 GiB` *(`14.5 GiB` @ `nb=32`)* | **`92.95%`** *(`94.02%` @ `SIR=384`)* | **`21.99 ms` / `1,263 QPS`** | **Best overall disk (`-48%`), latency, QPS, and zero head-quantization loss** (forward store on NVMe RAID0 / dedicated SSD / KV) |
+> | **Homogeneous `RaBitQ 4-bit` (`SK=40`)** *(Low-Rerank-IOPS Alternative)* | `536 GiB` *(`471 GiB` w/ `AZR=true`)* | `18 GiB` *(`12.0 GiB` @ `nb=32`)* | `93.07%` | `49.57 ms` / `610 QPS` *(pre-FastScan)* | When postings and forward store share a **single IOPS-bound drive** and forward lookups per query must stay `<= 40` |
+> | **Unquantized `Int8` (`SK=10`)** *(Reference Baseline)* | `793 GiB` | `22 GiB` | `91.8%–93.0%` | `141.6 ms` / `221 QPS` *(SATA RAID0)* | Baseline accuracy reference without external forward store |
 
 ---
 
@@ -443,22 +452,23 @@ Because `SPTAG` inherits separate default tables across `BKT` (`NeighborhoodGrap
 | **`MaxCheck` *(Query-time)*** | `[BuildHead]` & `[BuildSSDIndex]` | `16384` – `32768` | Hot-tunable without rebuilding. Caps `HeadIndex` routing checks; raising `8192 -> 32768` at `200M+` recovers `+5%` to `+9%` recall. |
 | **`SearchInternalResultNum` (`SIR`)** | `[BuildSSDIndex]` | `128` – `256` | Hot-tunable without rebuilding. Controls how many SSD postings are read per query (`128` for `<25 ms` high QPS; `256` for `93%+` weighted recall). |
 | **`SpdkBatchSize`** | `[BuildSSDIndex]` | Match `SIR` (`128` / `256`) | Hot-tunable. Controls Linux `libaio` `io_submit` page batch size; matching `SIR` minimizes syscall overhead. |
-| **`SearchK` / `ResultNum`** | `[Benchmark]` / `[BuildSSDIndex]` | `40` (`4× TopK`) | Candidate count returned for full-precision `Int8` rerank (`20` to reduce forward-store reads; `40–80` for maximum recall). |
-| **`ReplicaCount` / `PostingPageLimit` / `BufferLength`** | `[BuildSSDIndex]` | `16 / 16 / 16` *(or `12 / 12 / 12`)* | Build-time storage vs. recall knob. Keep all three equal (`16` = high-recall flagship `~536 GiB` @ 213M; `12` = disk-saving `~465 GiB` @ 213M). |
+| **`SearchK` / `ResultNum`** | `[Benchmark]` / `[BuildSSDIndex]` | **`140`** (`2-bit`) / **`40`** (`4-bit`) | Candidate count returned for full-precision `Int8` rerank (`140` on `2-bit` with NVMe RAID0 / separated forward store, or `80–100` when sharing a single IOPS-bound NVMe; `40` on `4-bit`). |
+| **`Ratio`** *(Head Ratio)* | `[SelectHead]` | `0.20` *(default)* or **`0.30`** *(IOPS-saving)* | Raising `Ratio` from `0.20` to `0.30` cuts scanned SSD pages per query by **`-27.7%`** (`777 -> 562` pages @ `SIR=256`); requires setting `SelectThreshold=12, SplitFactor=2, SplitThreshold=60` in `[SelectHead]` (see Section 6.5). |
+| **`ReplicaCount` / `PostingPageLimit` / `BufferLength`** | `[BuildSSDIndex]` | `16 / 16 / 16` *(or `12 / 12 / 12`)* | Build-time storage vs. recall knob. Keep all three equal (`16` = high-recall flagship `414 GiB` @ 213M `2-bit` / `536 GiB` @ 213M `4-bit`). |
 | **`NumberOfThreads` / `AppendThreadNum`** | `[SelectHead]` / `[BuildHead]` / `[BuildSSDIndex]` | `80%–95%` of CPU cores / `32–48` | Scale build threads to physical host logical cores; size `AppendThreadNum` for dynamic SPFresh split workers. |
-| **`StartFileSizeGB` / `MaxSizeGB`** | `[BuildSSDIndex]` | `~2.5 GiB` per `1M` vecs (`16p`) | Pre-allocates the `_postings` file to avoid online file-growth stalls during bulk build and streaming inserts. |
+| **`StartFileSizeGB` / `MaxSizeGB`** | `[BuildSSDIndex]` | `~2.0 GiB/1M` (`2-bit`) / `~2.5 GiB/1M` (`4-bit`) | Pre-allocates the `_postings` file to avoid online file-growth stalls during bulk build and streaming inserts (`400 / 520` for `213.2M` `2-bit`). |
 
 ### 6.2 Guardrail Parameters (Must Pin Explicitly in `.ini` — Do Not Omit)
 
 | Parameter | Pin Value | Why Omitting It Hurts |
 | :--- | :---: | :--- |
 | **`SelectHeadType` & `ParallelBKTBuild`** | `BKT` & `true` | Uniform `BKT` clustering (`~1 min` @ 10M) prevents dense clusters from overflowing `PostingPageLimit` during `BuildSSDIndex`, eliminating **`2.9×` slower** `zero_replica_set` online split storms caused by `Random` sampling. |
-| **`NeighborhoodSize` & `TPTNumber` & `RefineIterations`** | `64`, `8`, `2` *(or `32, 8, 1` fast)* | At `200M+` (`43.7M` heads), `RefineIterations=2` builds two-hop global highway edges needed for `93%+` recall (`~2.8 h` `BuildHead`); `32, 8, 1` cuts `BuildHead` to `1.30 h` and `HeadIndex` to `12 GiB` (`91.33%` recall). Never set `RefineIterations=0` (`~5%` loss). |
+| **`NeighborhoodSize` & `TPTNumber` & `RefineIterations`** | `64`, `8`, `2` *(or `32, 8, 1` fast)* | At `200M+` (`43.7M` heads), `RefineIterations=2` builds two-hop global highway edges needed for `93%+` recall (`~2.8 h` `BuildHead`); `32, 8, 1` cuts `BuildHead` to `1.30 h` and `HeadIndex` to `12–14.5 GiB` (`91.5%` recall). Keep `RefineIterations >= 1`. |
 | **`GraphNeighborhoodScale` & `GraphCEFScale`** | `1` & `1` | If omitted in custom `.ini`, `BKT` falls back to single-index defaults (`2.0` & `2.0`, expanding `CEF` to `2000` and neighbors to `128`), making `BuildHead` **`3.6×` slower** and adding **`+30 GiB` RAM**. |
 | **`CEF` & `MaxCheckForRefineGraph`** | `500` & `4096` | Paired with `RefineIterations=2` and `TPTNumber=8`, preserves full-scale routing recall while keeping `200M+` `BuildHead` under `~2.8 h`. |
 | **`[BuildSSDIndex] MaxCheck` & `InternalResultNum` *(Build-time)*** | `4096` & `128` | Exact lossless knee point: `8192` slows `BuildSSDIndex` by `2.5×` with `0%` gain, while dropping to `(2048, 64)` loses `-0.8%` recall on `BC/GLAPI` and saves `<7%` time. |
 | **`ExcludeHead`** | `false` | `SPANN::Options` defaults to `true` (`SPTAGTest` overrides to `false`); pinning `false` ensures the `20%` head vectors are also written into SSD postings for uniform ADC scoring. |
-| **`AllowZeroReplica`** | `false` | Keeps 100% vector completeness by splitting and refilling overflowed dense clusters during `BuildSSDIndex` for maximum recall. |
+| **`AllowZeroReplica`** | **`true`** *(200M+ Recommended)* / `false` | With `SelectHeadType=BKT`, setting `AllowZeroReplica=true` skips tail split/reassign storms on dense duplicate clusters, cutting `213.2M` `BuildSSDIndex` by **`-43.5%`** (`8.55 h -> 4.83 h`), saving **`53.5 GiB`** disk, reducing `1T` latency by **`-26.8%`**, and achieving **`91.46%` vs `91.33%`** weighted recall (Section 6.5). Use `false` only on synthetic benchmarks requiring strict `100%` posting coverage without forward fallback. |
 | **`PostingVectorLimit`** | `1` | `SPANN::Options` defaults to `118`, which silently forces `PostingPageLimit >= ceil(118 * entry_bytes / 4096)` even when a smaller page limit is requested. |
 | **`MaxID`** *(when corpus + inserts > `1B`)* | `2147483647` | `SPANN::Options` defaults to `1,000,000,000` (`1B`); any `VID >= MaxID` is **silently skipped** during posting scan without error. |
 
@@ -466,31 +476,258 @@ Because `SPTAG` inherits separate default tables across `BKT` (`NeighborhoodGrap
 
 * **Origin-shift flags (`--norm`, `--norm_center` in `center_vectors.py`)**: Keep disabled. Only pure translation $x - c$ preserves exact `InnerProduct` ordering; L2 normalization alters vector norms and invalidates unshifted `InnerProduct` Ground Truth.
 * **`SelectHeadType=Random` on skewed web corpora**: Dense duplicate/template clusters exceed `PostingPageLimit` under uniform random sampling, triggering hours of online `zero_replica_set` `Split + Reassign` refills during `BuildSSDIndex`. Always prefer `SelectHeadType=BKT` (`ParallelBKTBuild=true`).
-* **`EnableDataCompression` (zstd) & `EnableDeltaEncoding` on RaBitQ codes**: Keep `false`. Orthogonally rotated 4-bit RaBitQ codewords have near-maximal bit entropy, yielding minimal compression savings while adding per-query CPU decompression latency.
+* **`EnableDataCompression` (zstd) & `EnableDeltaEncoding` on RaBitQ codes**: Keep `false`. Orthogonally rotated RaBitQ codewords have near-maximal bit entropy, yielding minimal compression savings while adding per-query CPU decompression latency.
 * **Standalone `SearchPostingPageLimit` tuning in `FILEIO` mode**: Currently `ExtraDynamicSearcher` enforces `search_posting_page_limit = posting_page_limit` internally, so setting a smaller `SearchPostingPageLimit` alone has no runtime effect.
 
 ### 6.4 Hardcoded Engine Constants Relevant to Production Operations
 
 Several runtime constants are currently compiled into the engine rather than exposed in `.ini` (candidates for externalization if deploying multi-shard or all-in-RAM nodes):
 
-1. **Linux `O_DIRECT` & `AioContextPool` Sizing (`ExtraFileController.rs`)**: Aligned 1:1 with C++ `ExtraFileController.cpp`: `FILEIO` opens `_postings` with `O_DIRECT` on Linux (`UseDirectIO` applies to `ROCKSDBIO`), sets per-context depth to `SpdkBatchSize`, and sizes context count as `max(IOThreadsPerHandler, 2 * max(SearchThreadNum, NumberOfThreads) + (Layers + 1) * (InsertThreadNum + ReassignThreadNum + AppendThreadNum))` (with automatic fallback if OS `fs.aio-max-nr` is tighter). On multi-shard hosts, raise `sudo sysctl -w fs.aio-max-nr=1048576` for full concurrency.
-2. **Background BKT Tree Rebuild Threads (`RebuildThreads` in `BKT/Index.rs`)**: Standalone `BKT` defaults to `1` matching C++; in `SPANN`, offline `BuildSSDIndex` sets `RebuildThreads = NumberOfThreads`, while online serving / dynamic SPFresh splits align `RebuildThreads` to `max(AppendThreadNum, ReassignThreadNum)` (and always cap at `available_parallelism()` so smaller serving VMs never oversubscribe). Explicit `[BuildHead] RebuildThreads=<N>` is also supported.
+1. **Linux `O_DIRECT` & `AioContextPool` Sizing (`ExtraFileController.rs`)**: `FILEIO` opens `_postings` with `O_DIRECT` on Linux, budgets up to `64` cache-padded `AioContext`s (`ring_cap >= max(SpdkBatchSize, 512)`) against remaining `/proc/sys/fs/aio-max-nr` slots (scaling up to `256 x 1024` when `fs.aio-max-nr` is raised), and uses non-blocking `try_lock` probing plus zero-copy `AlignedPage` callbacks. On multi-shard hosts, set `sudo sysctl -w fs.aio-max-nr=1048576`.
+2. **Background BKT Tree Rebuild Threads (`RebuildThreads` in `BKT/Index.rs`)**: Offline `BuildSSDIndex` sets `RebuildThreads = NumberOfThreads` for fast bulk splits, whereas online serving (`load_index_from_folder` and post-build SPFresh) sets `RebuildThreads = 1` so background tree rebuilds do not contend with concurrent insert and search threads. Explicit `[BuildHead] RebuildThreads=<N>` is also supported.
 3. **Deterministic Random Seeds (`SelectHead.rs`, `QuantizerCli.rs`)**: `SelectHeadType=Random` uses fixed seed `5489` (`ChaCha8Rng`), and `quantizer` uses `--seed 42` by default for reproducible rotation matrices.
+
+### 6.5 Verified `213.2M` `AllowZeroReplica` & `10M` `HeadRatio` Ablations
+
+* **`213.2M` `AllowZeroReplica=true` vs `false` Single-Variable Ablation** (identical `43,745,955`-row `BKT` `HeadIndex`, `nb=32, TPT=8, Iter=1`, `MC=32,768, SIR=256`):
+
+| `AllowZeroReplica` (`213.2M`) | `BuildSSDIndex` (`120T`) | Total Index Disk | `1T GLAPI` Latency | `ALL Recall@10` | `GLAPI` / `SBC5K` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `false` | `8.55 h` (`30,781 s`) | `524.5 GiB` | `16.69 ms` | `91.33%` | `85.84%` / `94.17%` |
+| **`true` *(Recommended)*** | **`4.83 h` (`17,388 s`, `-43.5%`)** | **`471.0 GiB` (`-53.5 GiB`)** | **`12.22 ms` (`-26.8%`)** | **`91.46%`** | `85.75%` / **`94.72%`** |
+
+* **`10M` `HeadRatio` (`0.10 .. 0.40`) IOPS vs. Head-RAM Sweep** (`nb=64, TPT=8, Iter=2, MC=32,768, SIR=256`; default `BKT` parameters `SelectThreshold=6, SplitFactor=5` cap selection at `31.1%`, so ratios `>= 0.30` add `SelectThreshold=12, SplitFactor=2, SplitThreshold=60` in `[SelectHead]` while keeping `BKTLeafSize=8` unchanged):
+
+| `Ratio` | Selected Heads (`HeadIndex` RAM) | Mean Posting Len | **Scanned Pages / Query (`SIR=256`)** | `32T DiskRead` | `ALL Recall@10` (`GLAPI`) | Total Build Time |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `0.10` | `1.00M` (`402 MiB`) | `130.0` | `1,406` (`5.49 p/list`) | `11.04 ms` | `95.29%` (`92.47%`) | `1,292 s` |
+| `0.20` *(Default)* | `2.00M` (`803 MiB`) | `65.9` | `777` (`3.04 p/list`) | `8.66 ms` | `94.79%` (`91.10%`) | **`824 s`** |
+| **`0.30` *(IOPS Sweet Spot)*** | `3.02M` (`1,212 MiB`) | `44.0` | **`562` (`2.20 p/list`, `-27.7%` IO)** | **`6.41 ms` (`-26%`)** | `94.78%` (`91.01%`) | `960 s` |
+| `0.40` | `3.77M` (`1,513 MiB`) | `35.3` | `476` (`1.86 p/list`) | `5.52 ms` | `94.88%` (`91.10%`) | `1,085 s` |
 
 ---
 
-## 7. Mixed-Precision `Int8` Head + `RaBitQ 2-bit` SSD, `AVX-512 FastScan` & Streaming `libaio`
+## 7. Recommended `213.2M` Optimal Pipeline: Mixed-Precision `Int8` Head + `RaBitQ 2-bit` SSD
 
-For high-dimensional two-tower inner-product workloads (`256D Int8` `FBV9 A`), keeping the `20%` in-memory `HeadIndex` in unquantized **`Int8`** while quantizing SSD postings to **`RaBitQ 2-bit`** (`--bits 2 --dist InnerProduct`) with online `O_DIRECT + libaio` forward-store reranking (`SearchK = 140 -> Top-10`) eliminates top-layer routing quantization loss and halves SSD posting I/O bandwidth:
+Keeping the `20%` in-memory `HeadIndex` in native **`Int8`** while quantizing SSD postings to **`RaBitQ 2-bit`** (`--bits 2 --dist InnerProduct`) with online `O_DIRECT + libaio` forward-store exact reranking (`SearchK = 140 -> Top-10`) is the **recommended optimal configuration for `213.2M`-scale `256D Int8` serving**:
 
-* **Build & Dynamic SPFresh Support**:
-  * Build `HeadIndex` directly on the centered `Int8` corpus (`[Base] ValueType=Int8`), then build SSD postings with `[Base] ValueType=Float`, `QuantizerFilePath=rabitq_b2_model.bin`, and `[BuildSSDIndex] AssignVectorPath=/path/to/centered_base.i8bin` (`RNGBackfill=true` optional; if `AssignVectorPath` is omitted, `BuildSSDIndex` automatically reconstructs vectors from the stored `RaBitQ` codes).
-  * Online dynamic `add_index` (accepting either pre-encoded `UInt8` codes, `Float32`, or centered `Int8` vectors), `delete_index`, posting `split` (`add_head_index` automatically reconstructs split medoids into the `Int8` `HeadIndex`), and `reassign` work natively in-place.
-* **15-bit Two-Plane `AVX-512 FastScan` + Streaming `libaio`**:
-  * `256D` `2-bit` and `4-bit` global inner-product ADC scans automatically engage the `VPMADDUBSW` `FastIpQuery256` kernel (`~6.5x–8x` faster posting compute) overlapped with `FileIO::multi_get_streaming` (`64`-page `io_getevents` micro-batches).
-  * In `SPTAGTest` (`BenchmarkFromConfig`), configure `ForwardVectorPath`, `RawQueryPath`, optional `ForwardValueType` (`Int8` / `UInt8` / `Float`), and optional `RerankDistMethod` (`InnerProduct` or `L2`) to include online `O_DIRECT + libaio` forward-store exact reranking inside end-to-end latency and QPS measurements.
+1. **Zero Head Quantization Loss & Simpler Build**: `HeadIndex` searches native `Int8` vectors directly (`[Base] ValueType=Int8`), eliminating top-layer routing quantization loss and removing the `HeadIndex/vectors.bin` code-swap step required by homogeneous `4-bit`.
+2. **Compact `93 B` SSD Posting Entries (`414 GiB` Total @ `213.2M`)**: For `D = 256, bits = 2`, each `.u8bin` codeword is **`88 B`** (`64 B` packed 2-bit codes + `24 B` `6 × f32` estimator factors), and each SSD posting entry is **`93 B`** (`4 B VID + 1 B Version + 88 B Code`) — **`40.8%` smaller than `4-bit` (`157 B`)** and **`64.4%` smaller than raw `Int8` (`261 B`)**.
+3. **15-bit Two-Plane `AVX-512 FastScan` + Zero-Copy / Streaming `libaio`**: `256D` `2-bit` and `4-bit` global inner-product ADC scans automatically engage `scan_posting_fast_ip_avx512` (`VPMADDUBSW`, `~1 ms` per-query compute across 256 postings) overlapped with `FileIO::multi_get_streaming`.
+4. **Native Dynamic SPFresh Support**: Online `add_index` (accepting pre-encoded `UInt8` codes, `Float32`, or centered `Int8` vectors), `delete_index`, posting `split` (`add_head_index` reconstructs split medoids into the `Int8` `HeadIndex`), and `reassign` operate natively in-place.
 
-### 7.1 Measured `213.2M` Five-Query-Set Summary (`Int8` Head + `RaBitQ 2-bit` SSD, `SearchK = 140` Online `O_DIRECT` Rerank Included)
+### Step 7.1: Center Base `Int8` Vectors & Encode `RaBitQ 2-Bit`
+
+Center the base `Int8` corpus by plain mean (identical to Step 1; `10M`-sample `center.bin` matches the full `213.2M` `int8` centroid `256/256` byte-for-byte), prepare unit-scale `Float32` queries (`q / 127.0`), and train/encode the **`2-bit`** RaBitQ `InnerProduct` model:
+
+```bash
+# 1. Plain-mean center base Int8 vectors (keep raw_base_vectors.i8bin on NVMe for forward rerank)
+python3 Tools/preprocessing/center_vectors.py \
+  /path/to/raw_base_vectors.i8bin \
+  /path/to/center.bin \
+  /path/to/plain_centered_base.i8bin
+
+# 2. Train 2-bit RaBitQ InnerProduct model on 1M samples & stream-encode all 213.2M vectors (88 B/row)
+target/release/quantizer \
+  -d 256 -v Int8 -f DEFAULT -t 120 \
+  -i /path/to/plain_centered_base.i8bin \
+  -o /path/to/base_rabitq_b2.u8bin \
+  -q RaBitQ --bits 2 --dist InnerProduct --train-samples 1000000 \
+  -oq /path/to/rabitq_b2_model.bin
+```
+
+### Step 7.2: Build Native `Int8` `HeadIndex` (`head_int8_213m.ini`)
+
+Save `head_int8_213m.ini` and run `target/release/ssdserving /path/to/head_int8_213m.ini` (`HeadIndex` stays in native `Int8` — no Step 3.2 vector swap needed):
+
+```ini
+[Base]
+ValueType=Int8
+DistCalcMethod=InnerProduct
+IndexAlgoType=BKT
+Dim=256
+VectorPath=/path/to/plain_centered_base.i8bin
+VectorType=DEFAULT
+IndexDirectory=/path/to/spann_213m_rabitq2_idx
+
+[SelectHead]
+isExecute=true
+SelectHeadType=BKT
+ParallelBKTBuild=true
+Ratio=0.2
+; Optional IOPS-saving Ratio=0.30 (-27.7% SSD pages/query): uncomment next 4 lines
+; Ratio=0.3
+; SelectThreshold=12
+; SplitFactor=2
+; SplitThreshold=60
+NumberOfThreads=120
+
+[BuildHead]
+isExecute=true
+; High-Recall Optimal: NeighborhoodSize=64, RefineIterations=2 (~2.8 h, 21 GiB HeadIndex)
+; Fast / Low-RAM Option: NeighborhoodSize=32, RefineIterations=1 (~1.3 h, 14.5 GiB HeadIndex)
+NeighborhoodSize=64
+TPTNumber=8
+RefineIterations=2
+GraphNeighborhoodScale=1
+GraphCEFScale=1
+CEF=500
+MaxCheckForRefineGraph=4096
+MaxCheck=4096
+BKTLambdaFactor=100.0
+AddCountForRebuild=10000
+NumberOfThreads=120
+
+[BuildSSDIndex]
+isExecute=false
+BuildSsdIndex=false
+```
+
+### Step 7.3: Build `RaBitQ 2-Bit` SSD Postings (`build_ssd_213m_2bit.ini`)
+
+Save `build_ssd_213m_2bit.ini` and execute `SPTAGTest`:
+
+* **`AssignVectorPath`**: Points to `plain_centered_base.i8bin` so `BuildSSDIndex` routes all `213.2M` vectors against the `Int8` `HeadIndex` using exact `Int8` distances while writing `88 B` `2-bit` codewords into `_postings`.
+* **`AllowZeroReplica=true`**: Recommended at `200M+` to avoid tail split storms (`-43.5%` build time).
+* **`RNGBackfill`**: Set `true` for maximum recall completeness (`414 GiB` @ `213.2M`, fills all `16` replicas per vector), or `false` for `~2×` faster `BuildSSDIndex` and `~25%` smaller postings (`~330–375 GiB`).
+
+```ini
+[Benchmark]
+VectorPath=/path/to/base_rabitq_b2.u8bin
+QueryPath=/path/to/queries_unit.fbin
+TruthPath=/path/to/unshifted_ip_truth_k10.bin
+ForwardVectorPath=/path/to/raw_base_vectors.i8bin
+RawQueryPath=/path/to/raw_queries.i8bin
+ForwardValueType=Int8
+RerankDistMethod=InnerProduct
+QuantizerFilePath=/path/to/rabitq_b2_model.bin
+IndexPath=/path/to/spann_213m_rabitq2_idx
+OutputFile=/path/to/build_213m_2bit.json
+ValueType=Float
+Dimension=256
+BaseVectorCount=213188895
+InsertVectorCount=0
+DeleteVectorCount=0
+BatchNum=1
+TopK=10
+SearchK=140
+NumBuildThreads=120
+NumSearchThreads=32
+NumInsertThreads=16
+NumQueries=3000
+DistMethod=InnerProduct
+Rebuild=false
+RebuildSSDOnly=true
+Layers=1
+
+[BuildHead]
+NeighborhoodSize=64
+MaxCheck=4096
+
+[BuildSSDIndex]
+Storage=FILEIO
+NumberOfThreads=120
+ReplicaCount=16
+PostingPageLimit=16
+SearchPostingPageLimit=16
+BufferLength=16
+PostingVectorLimit=1
+ExcludeHead=false
+AllowZeroReplica=true
+AssignVectorPath=/path/to/plain_centered_base.i8bin
+RNGBackfill=true
+InternalResultNum=128
+SearchInternalResultNum=128
+SpdkBatchSize=128
+EnableADC=true
+LatencyLimit=50
+AppendThreadNum=48
+MaxCheck=4096
+MaxSizeGB=520
+StartFileSizeGB=400
+GrowthFileSizeGB=20
+MaxID=2147483647
+ShareDB=true
+DisableCheckpoint=true
+DistributedVersionMap=false
+SearchCheckVersionMapOnlyLayer0=true
+```
+
+```bash
+BENCHMARK_CONFIG=/path/to/build_ssd_213m_2bit.ini \
+BENCHMARK_OUTPUT=/path/to/build_213m_2bit.json \
+  target/release/SPTAGTest --run_test=SPFreshTest/BenchmarkFromConfig
+```
+
+### Step 7.4: Recommended `213.2M` Serving / Evaluation Configuration (`eval_213m_2bit.ini`)
+
+* **Operating Point Presets** (hot-tunable at query time via `MaxCheck`, `SearchInternalResultNum`, `SpdkBatchSize`, and `SearchK` without rebuilding):
+  * **Balanced Production Optimal *(shown below)***: `MaxCheck=32768, SearchInternalResultNum=256, SpdkBatchSize=256, SearchK=140` -> **`92.95%` weighted `Recall@10`, `21.99 ms` mean latency, `1,263 QPS` (`32T`)**.
+  * **High-Recall Tier (`94%+`)**: `MaxCheck=32768, SearchInternalResultNum=384, SpdkBatchSize=384, SearchK=140` -> **`94.02%` weighted `Recall@10` (`GLAPI 88.83%`), `30.83 ms`, `936 QPS`**.
+  * **Low-Latency / High-QPS Tier (`~11 ms`)**: `MaxCheck=8192, SearchInternalResultNum=128, SpdkBatchSize=128, SearchK=140` -> **`88.18%` weighted `Recall@10`, `11.04 ms`, `1,987 QPS`**.
+* **Storage Topology Guidance for `ForwardVectorPath` (`51 GiB` @ `213.2M`)**:
+  * **NVMe RAID0 or Dedicated Forward Disk / KV *(Recommended)***: Keep `SearchK = 140`; `140` parallel `O_DIRECT + libaio` 4KB reads add only `~1.4 ms` at `32` threads (`~0.57 ms` at `1` thread).
+  * **Single Shared NVMe Drive (Postings + Forward File on Same Disk)**: Lower `SearchK` to **`80–100`** at high concurrency (`32T`) to halve random 4KB forward-read IOPS contention (`4,480 -> ~2,560` concurrent reads) while preserving `1T` latency wins (`-15%` to `-17%` faster than `4-bit`).
+
+```ini
+[Benchmark]
+VectorPath=/path/to/base_rabitq_b2.u8bin
+QueryPath=/path/to/queries_unit.fbin
+TruthPath=/path/to/unshifted_ip_truth_k10.bin
+ForwardVectorPath=/path/to/raw_base_vectors.i8bin
+RawQueryPath=/path/to/raw_queries.i8bin
+ForwardValueType=Int8
+RerankDistMethod=InnerProduct
+QuantizerFilePath=/path/to/rabitq_b2_model.bin
+IndexPath=/path/to/spann_213m_rabitq2_idx
+OutputFile=/path/to/eval_213m_2bit.json
+ValueType=Float
+Dimension=256
+BaseVectorCount=213188895
+InsertVectorCount=0
+DeleteVectorCount=0
+BatchNum=1
+TopK=10
+SearchK=140
+NumBuildThreads=120
+NumSearchThreads=32
+NumInsertThreads=16
+NumQueries=3000
+DistMethod=InnerProduct
+Rebuild=false
+Layers=1
+
+[BuildHead]
+NeighborhoodSize=64
+MaxCheck=32768
+
+[BuildSSDIndex]
+Storage=FILEIO
+NumberOfThreads=120
+ReplicaCount=16
+PostingPageLimit=16
+SearchPostingPageLimit=16
+BufferLength=16
+PostingVectorLimit=1
+ExcludeHead=false
+InternalResultNum=256
+SearchInternalResultNum=256
+SpdkBatchSize=256
+EnableADC=true
+LatencyLimit=50
+AppendThreadNum=48
+MaxCheck=32768
+MaxSizeGB=520
+StartFileSizeGB=400
+GrowthFileSizeGB=20
+MaxID=2147483647
+ShareDB=true
+DisableCheckpoint=true
+DistributedVersionMap=false
+SearchCheckVersionMapOnlyLayer0=true
+```
+
+### 7.5 Measured `213.2M` Five-Query-Set Summary (`Int8` Head + `RaBitQ 2-bit` SSD, `SearchK = 140` Online `O_DIRECT` Rerank Included)
 
 * **Disk Size (`213.2M`)**: **`414 GiB`** (`HeadIndex = 21 GiB` + `Postings = 374.8 GiB` + `Meta = 18 GiB`), **`-22.8%`** smaller than `RaBitQ 4-bit` (`536 GiB`) and **`-47.8%`** smaller than unquantized `Int8` (`793 GiB`).
 
@@ -498,6 +735,24 @@ For high-dimensional two-tower inner-product workloads (`256D Int8` `FBV9 A`), k
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`MC = 8,192, SIR = 128`** | `80.29%` | `80.13%` | `91.88%` | `96.06%` | `91.32%` | **`88.18%`** *(vs. `4-bit` `87.20%`)* | **`11.04 ms`** *(incl. `1.4 ms` rerank)* | **`1,987`** |
 | **`MC = 16,384, SIR = 256`** | `85.87%` | `85.09%` | `94.82%` | `97.17%` | `94.24%` | **`91.67%`** | **`18.78 ms`** | **`1,502`** |
-| **`MC = 32,768, SIR = 256`** | `87.72%` | `86.50%` | `95.95%` | `98.02%` | `95.56%` | **`92.95%`** *(vs. `4-bit` `93.07%`)* | **`21.99 ms`** *(vs. `4-bit` `49.57 ms`)* | **`1,263`** *(vs. `610`)* |
+| **`MC = 32,768, SIR = 256` *(Optimal)*** | `87.72%` | `86.50%` | `95.95%` | `98.02%` | `95.56%` | **`92.95%`** *(vs. `4-bit` `93.07%`)* | **`21.99 ms`** *(vs. `4-bit` `49.57 ms`)* | **`1,263`** *(vs. `610`)* |
 | **`MC = 32,768, SIR = 384`** | **`89.54%`** | **`88.83%`** | **`96.45%`** | **`98.26%`** | **`96.18%`** | **`94.02%`** | **`30.83 ms`** | **`936`** |
+
+### 7.6 Controlled `10M` Same-Host `AVX-512` `2-Bit (SK=140)` vs `4-Bit (SK=40)` Latency Breakdown (Single Shared NVMe)
+
+Both arms below share the exact same `2.00M` `BKT` Head IDs on Dual Xeon Gold 6530 (`AVX-512 FastScan` active on **both** `2-bit` and `4-bit`) with both `_postings` and `ForwardVectorPath` (`2.4 GiB`) co-located on a **single NVMe drive**:
+
+* **Index Disk (`10M`)**: `2-bit Mixed` = **`20 GiB`** (`1.0 GiB Int8 Head + 19 GiB Postings`) vs `4-bit` = **`26 GiB`** (**`-23.1%` disk**).
+
+| Operating Point (`MC / SIR`) | Arm (`O_DIRECT` Rerank On) | `ALL R@10` (`GLAPI` / `SBC5K`) | **`1T GLAPI` (`Disk / Comp / Rerank`)** | **`32T` Mean (`Head / Disk / Comp / Rerank`)** | `32T QPS` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`8,192 / 128`** | **`2-bit (SK=140)`** | `87.89%` (`83.90% / 89.66%`) | **`2.19 ms`** (`0.61 / 0.24 / 0.57`) | `22.80 ms` (`2.49 / 9.82 / 0.85 / 9.64`) | `1,360` |
+| **`8,192 / 128`** | `4-bit (SK=40)` | `87.99%` (`83.87% / 89.78%`) | `2.18 ms` (`0.78 / 0.21 / 0.26`) | `20.54 ms` (`3.19 / 12.13 / 0.70 / 4.52`) | `1,512` |
+| **`16,384 / 256`** | **`2-bit (SK=140)`** | `93.62%` (`90.22% / 94.79%`) | **`3.31 ms` (`-12%`)** (`0.94 / 0.43 / 0.57`) | **`37.41 ms`** (`4.95 / 19.79 / 1.57 / 11.11`) | **`836`** |
+| **`16,384 / 256`** | `4-bit (SK=40)` | `93.81%` (`90.53% / 94.81%`) | `3.78 ms` (`1.24 / 0.43 / 0.27`) | `37.86 ms` (`6.79 / 25.42 / 1.10 / 4.55`) | `817` |
+| **`32,768 / 256`** | **`2-bit (SK=140)`** | `94.53%` (`90.64% / 96.27%`) | **`4.72 ms` (`-15%`)** (`0.96 / 0.44 / 0.57`) | **`37.31 ms`** (`10.37 / 17.78 / 1.02 / 8.15`) | `811` |
+| **`32,768 / 256`** | `4-bit (SK=40)` | `94.65%` (`91.06% / 96.14%`) | `5.58 ms` (`1.21 / 0.44 / 0.27`) | `37.97 ms` (`12.10 / 20.72 / 0.97 / 4.18`) | `814` |
+| **`32,768 / 384`** | **`2-bit (SK=140)`** | `95.77%` (`92.90% / 96.97%`) | **`5.36 ms` (`-17%`)** (`1.30 / 0.65 / 0.57`) | **`51.74 ms`** (`10.66 / 28.58 / 2.06 / 10.44`) | **`604`** |
+| **`32,768 / 384`** | `4-bit (SK=40)` | `96.01%` (`93.42% / 96.98%`) | `6.44 ms` (`1.71 / 0.66 / 0.27`) | `55.02 ms` (`14.17 / 34.77 / 1.65 / 4.43`) | `564` |
+
 
