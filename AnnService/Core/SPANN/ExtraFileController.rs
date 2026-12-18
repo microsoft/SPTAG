@@ -2097,7 +2097,7 @@ impl KeyValueIO for FileIO {
     ) -> SptagResult<f64> {
         self.check_available()?;
         #[cfg(target_os = "linux")]
-        if !self.enable_compression && self.cache.is_none() {
+        if self.block_controller.direct_io && !self.enable_compression && self.cache.is_none() {
             struct StreamPosting {
                 key_idx: usize,
                 stored_size: usize,
