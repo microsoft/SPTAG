@@ -453,6 +453,7 @@ Because `SPTAG` inherits separate default tables across `BKT` (`NeighborhoodGrap
 | **`SearchInternalResultNum` (`SIR`)** | `[BuildSSDIndex]` | `128` – `256` | Hot-tunable without rebuilding. Controls how many SSD postings are read per query (`128` for `<25 ms` high QPS; `256` for `93%+` weighted recall). |
 | **`SpdkBatchSize`** | `[BuildSSDIndex]` | Match `SIR` (`128` / `256`) | Hot-tunable. Controls Linux `libaio` `io_submit` page batch size; matching `SIR` minimizes syscall overhead. |
 | **`SearchK` / `ResultNum`** | `[Benchmark]` / `[BuildSSDIndex]` | **`140`** (`2-bit`) / **`40`** (`4-bit`) | Candidate count returned for full-precision `Int8` rerank (`140` on `2-bit` with NVMe RAID0 / separated forward store, or `80–100` when sharing a single IOPS-bound NVMe; `40` on `4-bit`). |
+| **`HeadSearchBeam` & `QueryRngFactor` & `RabitqLcbWeight`** | `[BuildSSDIndex]` | **`384`, `2.0`, `0.5`** *(or `0` to disable)* | Hot-tunable zero-extra-IO recall boost for `Int8 Head + RaBitQ 2-bit`: gathers a `384`-head candidate pool, keeps the closest `32` core heads unconditionally while pruning tail split-twin centroids (`QueryRngFactor=2.0`), and scores `2-bit` entries with an `f_error` lower-confidence bound (`RabitqLcbWeight=0.5`), lifting `10M` `Recall@10` by **`+0.20%`** (`BC +0.55%`, surpassing `4-bit` at `0` extra SSD reads). |
 | **`Ratio`** *(Head Ratio)* | `[SelectHead]` | `0.20` *(default)* or **`0.30`** *(IOPS-saving)* | Raising `Ratio` from `0.20` to `0.30` cuts scanned SSD pages per query by **`-27.7%`** (`777 -> 562` pages @ `SIR=256`); requires setting `SelectThreshold=12, SplitFactor=2, SplitThreshold=60` in `[SelectHead]` (see Section 6.5). |
 | **`ReplicaCount` / `PostingPageLimit` / `BufferLength`** | `[BuildSSDIndex]` | `16 / 16 / 16` *(or `12 / 12 / 12`)* | Build-time storage vs. recall knob. Keep all three equal (`16` = high-recall flagship `414 GiB` @ 213M `2-bit` / `536 GiB` @ 213M `4-bit`). |
 | **`NumberOfThreads` / `AppendThreadNum`** | `[SelectHead]` / `[BuildHead]` / `[BuildSSDIndex]` | `80%–95%` of CPU cores / `32–48` | Scale build threads to physical host logical cores; size `AppendThreadNum` for dynamic SPFresh split workers. |
@@ -714,6 +715,10 @@ InternalResultNum=256
 SearchInternalResultNum=256
 SpdkBatchSize=256
 EnableADC=true
+; Optional zero-extra-IO Recall@10 boost (+0.20% ALL, +0.55% BC at SIR=256):
+HeadSearchBeam=384
+QueryRngFactor=2.0
+RabitqLcbWeight=0.5
 LatencyLimit=50
 AppendThreadNum=48
 MaxCheck=32768
@@ -754,5 +759,39 @@ Both arms below share the exact same `2.00M` `BKT` Head IDs on Dual Xeon Gold 65
 | **`32,768 / 256`** | `4-bit (SK=40)` | `94.65%` (`91.06% / 96.14%`) | `5.58 ms` (`1.21 / 0.44 / 0.27`) | `37.97 ms` (`12.10 / 20.72 / 0.97 / 4.18`) | `814` |
 | **`32,768 / 384`** | **`2-bit (SK=140)`** | `95.77%` (`92.90% / 96.97%`) | **`5.36 ms` (`-17%`)** (`1.30 / 0.65 / 0.57`) | **`51.74 ms`** (`10.66 / 28.58 / 2.06 / 10.44`) | **`604`** |
 | **`32,768 / 384`** | `4-bit (SK=40)` | `96.01%` (`93.42% / 96.98%`) | `6.44 ms` (`1.71 / 0.66 / 0.27`) | `55.02 ms` (`14.17 / 34.77 / 1.65 / 4.43`) | `564` |
+
+### 7.7 `Head` Latency, Zero-Extra-IO `Recall@10`, and Dynamic `Insert` Optimizations (`10M FBV9 A` Controlled Ablation)
+
+On top of the `Int8 Head + RaBitQ 2-bit SSD` baseline (`1c0a3b69`), three orthogonal engine optimizations accelerate `Head` routing, lift `2-bit` `Recall@10` past `4-bit` at zero extra SSD reads, and raise dynamic SPFresh insert throughput by **`4.61×`** on Dual Xeon Gold 6530 (`AVX-512 VNNI`, Linux THP `[madvise]`):
+
+1. **`Head` Search Acceleration (`-24%` to `-31.5%` Head Latency at Identical Recall)**:
+   * Query-pinned `AVX-512 VNNI` (`VPDPBUSD`) 256D `Int8` inner-product kernel (`PreparedCosineI8Query256`), 4-cache-line (`256 B`) unvisited-neighbor prefetching in `BKT::search_internal`, single-word `(epoch << 32) | vid` `OptHashPosVector` (`O(1)` `clear()`, single cache-line probe), and Linux `MADV_HUGEPAGE` on multi-megabyte `Dataset` and workspace buffers (`AnonHugePages` `0 -> 988 MiB`).
+
+| Operating Point (`MC / SIR`, Exact Same Recall) | `ALL Recall@10` | **Baseline `1T Head` -> Opt `1T Head`** | **Baseline `32T Head` -> Opt `32T Head`** | `32T QPS` (`Base -> Opt`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`8,192 / 128`** | `88.054%` | `0.73 ms -> 0.54 ms` (**`-26.0%`**) | `2.49 ms -> 2.11 ms` (**`-15.3%`**) | `1,392 -> 1,383` *(NVMe IOPS cap)* |
+| **`16,384 / 256`** | `93.658%` | `1.37 ms -> 1.02 ms` (**`-25.5%`**) | `5.10 ms -> 4.21 ms` (**`-17.5%`**) | `857 -> 852` *(NVMe IOPS cap)* |
+| **`32,768 / 256`** | `94.554%` | `2.76 ms -> 1.89 ms` (**`-31.5%`**) | `12.00 ms -> 9.13 ms` (**`-23.9%`**) | `823.3 -> 852.2` (**`+3.5%`**) |
+| **`32,768 / 384`** | `95.801%` | `2.82 ms -> 1.99 ms` (**`-29.4%`**) | `12.50 ms -> 8.89 ms` (**`-28.9%`**) | `618.3 -> 616.3` *(NVMe IOPS cap)* |
+| **`49,152 / 256`** | `94.663%` | `4.03 ms -> 2.83 ms` (**`-29.8%`**) | `17.32 ms -> 13.65 ms` (**`-21.2%`**) | `740.9 -> 833.0` (**`+12.4%`**) |
+
+2. **Zero-Extra-IO `Recall@10` Optimization (`HeadSearchBeam=384, QueryRngFactor=2.0, RabitqLcbWeight=0.5`)**:
+   * Preserves the closest `32` core heads unconditionally while pruning redundant split-twin centroids in the tail (`#33..#256` from a `384`-candidate beam) and scoring `2-bit` codes with `f_error` lower-confidence bounds (`SIR = 256` postings, `SK = 140` rerank, `20 GiB` disk unchanged):
+
+| Configuration (`MC = 32,768, SIR = 256, SK = 140`) | **`ALL Recall@10`** | **`BC`** | **`GLAPI`** | **`SBC5K`** | **`DQA`** | **`AAO`** | `32T Mean` / `QPS` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Baseline `2-bit` (`20 GiB`)** | `94.554%` | `90.69%` | `90.66%` | `96.21%` | `97.97%` | `96.95%` | `37.41 ms` / `823.3` |
+| **Homogeneous `4-bit` (`26 GiB`, `SK = 40`)** | `94.650%` | — | `91.06%` | `96.14%` | — | — | `37.97 ms` / `814.0` |
+| **Optimized `2-bit` (`Beam=384, QRNG=2.0, LCB=0.5`, `20 GiB`)** | **`94.752%` (`+0.198%`)** | **`91.24%` (`+0.55%`)** | **`90.70%`** | **`96.39%` (`+0.18%`)** | **`98.11%` (`+0.14%`)** | **`97.16%` (`+0.21%`)** | **`37.11 ms` / `839.4`** |
+
+3. **Dynamic SPFresh Online Insert Throughput (`9.9M -> 10.0M`, `5 × 20,000` Vectors, `16` Insert Threads)**:
+   * Routes and RNG-prunes mixed-precision inserts directly in RAM over native `Int8` head vectors (`add_index_with_assign` + `rng_selection_with_raw`), parallelizes zero-allocation `RaBitQ` batch encoding via `rayon`, clusters overflowing `2-bit` postings once in isometric rotated `Float32` space (`decode_for_isometric_clustering`, eliminating `~25,000` `rotate_vec_transpose` calls per split), and precomputes `ADC` head queries once per posting in `collect_reassign`:
+
+| Insert Arm (`9.9M -> 10.0M`, `100K` Vectors, `16T`) | **Aggregate Throughput** | Total Time | **Batch 1 (`~1,570` Splits)** | **Steady-State Batches (`3–5`)** |
+| :--- | :---: | :---: | :---: | :---: |
+| **Baseline (`Float32`, `1c0a3b69`)** | `655.5 vec/s` (`1.00×`) | `152.55 s` | `264.2 vec/s` (`75.7 s`) | `~1,027 vec/s` (`[1078.7, 1025.5, 978.2]`) |
+| **Optimized (`Float32` Input)** | **`3,021.1 vec/s` (`4.61×`)** | **`33.10 s`** | **`2,292.5 vec/s` (`8.7 s`, `8.68×`)** | **`~3,545 vec/s` (`3.45×`, `[3597.9, 3498.1, 3537.8]`)** |
+| **Optimized (Native Centered `Int8` Input)** | **`2,747.3 vec/s` (`4.19×`)** | **`36.40 s`** | **`1,814.8 vec/s` (`11.0 s`, `6.87×`)** | **`~3,437 vec/s` (`3.35×`, peak `3,713.8 vec/s`)** |
+
 
 
