@@ -2309,5 +2309,238 @@ fn test_mixed_precision_int8_head_rabitq_dynamic_10_batches_split_delete_and_mul
     assert!(qr2_mixed.results.iter().any(|r| r.vid >= 0));
 }
 
+#[test]
+fn test_compact_rabitq_v7_packed_fileio_and_head_replica_dynamic_split_reload() {
+    use sptag::Quantizer::train_rabitq;
+
+    let work_dir = ScopedTestDir::new("compact_rabitq_v7_packed_spann");
+    let dim = 256usize;
+    let initial_n = 320usize;
+    let add_n = 160usize;
+    let total_n = initial_n + add_n;
+    let q_cnt = 16usize;
+    let k = 10usize;
+
+    let (mut vecs_i8, mut queries_i8) = generate_clustered_data::<i8>(
+        total_n,
+        q_cnt,
+        dim,
+        DistCalcMethod::InnerProduct,
+        20261217,
+    );
+    for row in vecs_i8.chunks_exact_mut(dim) {
+        normalize_slice_exact(row, i8::base_value());
+    }
+    for row in queries_i8.chunks_exact_mut(dim) {
+        normalize_slice_exact(row, i8::base_value());
+    }
+    let vecs_f32: Vec<f32> = vecs_i8.iter().map(|&v| (v as f32) / 127.0).collect();
+    let unit_queries_f32: Vec<f32> = queries_i8.iter().map(|&v| (v as f32) / 127.0).collect();
+
+    let mut rq = train_rabitq(
+        &vecs_f32[..initial_n * dim],
+        initial_n,
+        dim as DimensionType,
+        2,
+        false,
+        None,
+    )
+    .expect("RaBitQ 2-bit train failed");
+    rq.set_compact_ip(true);
+    rq.set_enable_adc(true);
+    assert_eq!(rq.code_bytes(), 68);
+    assert_eq!(rq.model_version(), 7);
+    let quantizer = Arc::new(rq);
+
+    // 1. Mixed-precision Int8 Head + 68B Compact RaBitQ v7 + PackStaticPostings + HeadReplicaCount=2 + Splits!
+    let idx_dir = work_dir.path().join("compact_l1");
+    std::fs::create_dir_all(&idx_dir).unwrap();
+    let q_path = idx_dir.join("rabitq_b2_v7.bin");
+    {
+        let mut q_bytes = Vec::new();
+        quantizer.save_quantizer(&mut q_bytes).unwrap();
+        fs::write(&q_path, &q_bytes).unwrap();
+    }
+
+    let head_count_expected: usize;
+    {
+        let mut head_opts =
+            default_dynamic_options(&idx_dir, dim as DimensionType, DistCalcMethod::InnerProduct);
+        head_opts.value_type = VectorValueType::Int8;
+        head_opts.enable_ssd = false;
+        head_opts.build_ssd_index = false;
+        head_opts.ratio = 0.2;
+        let head_builder = SpannIndex::<i8>::from_options(head_opts);
+        head_builder
+            .build_index(
+                bytemuck::cast_slice(&vecs_i8[..initial_n * dim]),
+                initial_n as SizeType,
+                dim as DimensionType,
+                false,
+            )
+            .expect("Int8 HeadIndex build failed");
+        head_count_expected = head_builder.memory_index().unwrap().get_num_samples() as usize;
+    }
+
+    let mut opts = default_dynamic_options(&idx_dir, dim as DimensionType, DistCalcMethod::InnerProduct);
+    opts.value_type = VectorValueType::Float;
+    opts.quantizer_file_path = "rabitq_b2_v7.bin".to_string();
+    opts.select_head = false;
+    opts.build_head = false;
+    opts.enable_ssd = true;
+    opts.build_ssd_index = true;
+    opts.enable_adc = true;
+    opts.exclude_head = false;
+    opts.pack_static_postings = true;
+    opts.head_replica_count = 2;
+    opts.replica_count = 6;
+    opts.posting_page_limit = 1; // 4096 / 73 = 56 entries max -> forces CoW dynamic splits on packed pages!
+    opts.posting_vector_limit = 1;
+    opts.buffer_length = 1;
+    opts.search_posting_page_limit = 1;
+    opts.search_internal_result_num = 32;
+    opts.mixed_query_scale = 127.0;
+
+    let index = SpannIndex::<f32>::from_options(opts);
+    index.set_quantizer(Some(quantizer.clone() as Arc<dyn IQuantizer>));
+    index
+        .build_index(
+            bytemuck::cast_slice(&vecs_f32[..initial_n * dim]),
+            initial_n as SizeType,
+            dim as DimensionType,
+            false,
+        )
+        .expect("Compact v7 + packed SPANN build failed");
+    index.check().expect("Initial compact v7 + packed check() failed");
+
+    // Verify zero-padding shrunk _postings blocks are strictly fewer than 1 unshared 4KB page per bucket!
+    let packed_blocks = index.dynamic_searcher(0).unwrap().db().get_num_blocks() as usize;
+    assert!(
+        packed_blocks > 0 && packed_blocks < head_count_expected,
+        "Expected packed blocks ({packed_blocks}) < unshared 1-page-per-bucket ({head_count_expected})"
+    );
+
+    // Dynamic SPFresh insertions in 4 batches -> Copy-on-Write promotion + splits into Int8 HeadIndex!
+    for b in 0..4usize {
+        let bs = initial_n + b * 40;
+        let be = bs + 40;
+        index
+            .add_index_with_vids(
+                bytemuck::cast_slice(&vecs_i8[bs * dim..be * dim]),
+                40,
+                dim as DimensionType,
+                None,
+                false,
+                false,
+            )
+            .expect("Compact v7 CoW add_index_with_vids failed");
+        while !index.all_finished() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(
+        index.dynamic_searcher(0).unwrap().stats().split_num.load(Ordering::Relaxed) >= 1,
+        "Expected at least 1 Copy-on-Write bucket split on packed v7 postings"
+    );
+
+    index.delete_index_by_id(12).unwrap();
+    index.check().expect("Post-split compact v7 check() failed");
+    index.force_compaction();
+    index.save_index_to_folder(&idx_dir).unwrap();
+    drop(index);
+
+    // Cold reload from disk and verify check() + search recall
+    let reloaded = SpannIndex::<f32>::load_index_from_folder(&idx_dir)
+        .expect("Compact v7 + packed reload failed");
+    reloaded.check().expect("Reloaded compact v7 + packed check() failed");
+
+    let mut hits = 0usize;
+    for qi in 0..q_cnt {
+        let q_f32 = &unit_queries_f32[qi * dim..(qi + 1) * dim];
+        let mut exact: Vec<(f32, SizeType)> = (0..total_n)
+            .filter(|&vid| vid != 12)
+            .map(|vid| {
+                let x = &vecs_f32[vid * dim..(vid + 1) * dim];
+                let dot: f32 = q_f32.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+                (1.0 - dot, vid as SizeType)
+            })
+            .collect();
+        exact.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let gt: HashSet<SizeType> = exact.iter().take(k).map(|x| x.1).collect();
+
+        let mut qr = QueryResult::new(bytemuck::cast_slice(q_f32), 60, false);
+        reloaded.search_index(&mut qr, false).unwrap();
+        assert!(qr.results.iter().all(|r| r.vid != 12));
+        let q_i8 = &queries_i8[qi * dim..(qi + 1) * dim];
+        let mut reranked: Vec<(i32, SizeType)> = qr
+            .results
+            .iter()
+            .filter(|r| r.vid >= 0)
+            .map(|r| {
+                let x = &vecs_i8[(r.vid as usize) * dim..(r.vid as usize + 1) * dim];
+                let dot: i32 = q_i8
+                    .iter()
+                    .zip(x.iter())
+                    .map(|(&a, &b)| (a as i32) * (b as i32))
+                    .sum();
+                (dot, r.vid)
+            })
+            .collect();
+        reranked.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        hits += reranked.iter().take(k).filter(|x| gt.contains(&x.1)).count();
+    }
+    let recall = (hits as f64) / ((q_cnt * k) as f64);
+    assert!(
+        recall >= 0.88,
+        "Compact v7 + packed + HeadReplicaCount=2 reranked Recall@10 too low: {recall:.4}"
+    );
+
+    // 2. Also verify Layers=2 with PackStaticPostings=true + HeadReplicaCount=2 + RaBitQ v7!
+    let l2_dir = work_dir.path().join("compact_l2");
+    fs::create_dir_all(&l2_dir).unwrap();
+    fs::copy(&q_path, l2_dir.join("rabitq_b2_v7.bin")).unwrap();
+    let mut l2_opts =
+        default_dynamic_options(&l2_dir, dim as DimensionType, DistCalcMethod::InnerProduct);
+    l2_opts.value_type = VectorValueType::Float;
+    l2_opts.quantizer_file_path = "rabitq_b2_v7.bin".to_string();
+    l2_opts.layers = 2;
+    l2_opts.ratio = 0.35;
+    l2_opts.enable_adc = true;
+    l2_opts.exclude_head = false;
+    l2_opts.pack_static_postings = true;
+    l2_opts.head_replica_count = 2;
+    l2_opts.replica_count = 5;
+    l2_opts.posting_page_limit = 2;
+    l2_opts.posting_vector_limit = 1;
+    l2_opts.search_posting_page_limit = 2;
+    l2_opts.search_internal_result_num = 24;
+
+    let l2_idx = SpannIndex::<f32>::from_options(l2_opts);
+    l2_idx.set_quantizer(Some(quantizer as Arc<dyn IQuantizer>));
+    l2_idx
+        .build_index(
+            bytemuck::cast_slice(&vecs_f32[..initial_n * dim]),
+            initial_n as SizeType,
+            dim as DimensionType,
+            false,
+        )
+        .expect("Layers=2 compact v7 + packed build failed");
+    l2_idx
+        .add_index_with_vids(
+            bytemuck::cast_slice(&vecs_f32[initial_n * dim..(initial_n + 40) * dim]),
+            40,
+            dim as DimensionType,
+            None,
+            false,
+            false,
+        )
+        .expect("Layers=2 compact v7 dynamic add failed");
+    while !l2_idx.all_finished() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    l2_idx.check().expect("Layers=2 compact v7 + packed check() failed");
+}
+
+
 
 

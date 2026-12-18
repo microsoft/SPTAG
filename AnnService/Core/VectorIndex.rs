@@ -49,9 +49,15 @@ pub trait IQuantizer: Send + Sync {
         true
     }
 
-    /// Returns `(padded_dim, bits)` when this quantizer is a global IP-capable RaBitQ model in ADC mode.
-    fn rabitq_global_ip_adc_params(&self) -> Option<(usize, u8)> {
+    /// Returns `(padded_dim, bits, compact_scales)` when this quantizer is a global IP-capable RaBitQ model in ADC mode.
+    /// `compact_scales` is `Some((rescale_unit, ip_add_unit))` for compact `v7` (`2×f16`) models and `None` for `v5` (`f32`) models.
+    fn rabitq_global_ip_adc_params(&self) -> Option<(usize, u8, Option<(f32, f32)>)> {
         None
+    }
+
+    /// Returns true if this quantizer stores compact inner-product-only factors (RaBitQ v7) and does not support L2.
+    fn is_compact_ip(&self) -> bool {
+        false
     }
 }
 
@@ -190,6 +196,25 @@ pub trait KeyValueIO: Send + Sync {
 
     fn multi_get_str(&self, keys: &[String], timeout: Duration) -> SptagResult<Vec<Option<Vec<u8>>>> {
         keys.iter().map(|k| self.get_str(k, timeout)).collect()
+    }
+
+    /// Writes a batch of static postings contiguously without 4KB page-tail padding when supported (`FileIO`),
+    /// preserving Copy-on-Write promotion on subsequent dynamic `put` / `merge` operations.
+    fn put_packed_batch(
+        &self,
+        keys: &[SizeType],
+        values: &[Vec<u8>],
+        timeout: Duration,
+    ) -> SptagResult<()> {
+        for (k, v) in keys.iter().zip(values.iter()) {
+            self.put(*k, v, timeout)?;
+        }
+        Ok(())
+    }
+
+    /// Flushes any buffered packed static tail page and shrinks unused preallocated tail blocks.
+    fn finalize_packed_static(&self) -> SptagResult<()> {
+        Ok(())
     }
 
     fn put_str(&self, _key: &str, _value: &[u8], _timeout: Duration) -> SptagResult<()> {

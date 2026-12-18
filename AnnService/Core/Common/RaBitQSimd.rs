@@ -2690,6 +2690,71 @@ pub fn fastscan_accumulate_hacc(codes: &[u8], hc_lut: &[u8], accu_res: &mut [i32
     scalar::fastscan_accumulate_hacc(codes, hc_lut, accu_res, dim);
 }
 
+/// Converts an IEEE-754 `f32` to IEEE-754 binary16 (`f16` bits as `u16`, round-to-nearest-even).
+#[inline(always)]
+pub fn f32_to_f16(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = bits & 0x007f_ffff;
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let full_mant = mant | 0x0080_0000;
+        let shift = (14 - exp) as u32; // 14..=24
+        let half = 1u32 << (shift - 1);
+        let rem = full_mant & ((1u32 << shift) - 1);
+        let mut q = full_mant >> shift;
+        if rem > half || (rem == half && (q & 1) == 1) {
+            q += 1;
+        }
+        return sign | (q as u16);
+    } else if exp >= 31 {
+        if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+            return sign | 0x7e00;
+        }
+        return sign | 0x7c00;
+    }
+    let rounded = mant + 0x0fff + ((mant >> 13) & 1);
+    if rounded >= 0x0080_0000 {
+        let next_exp = exp + 1;
+        if next_exp >= 31 {
+            sign | 0x7c00
+        } else {
+            sign | ((next_exp as u16) << 10)
+        }
+    } else {
+        sign | ((exp as u16) << 10) | ((rounded >> 13) as u16)
+    }
+}
+
+/// Converts IEEE-754 binary16 (`u16`) bits back to `f32`.
+#[inline(always)]
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h as u32) & 0x8000) << 16;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let mant = (h & 0x03ff) as u32;
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = 127u32 - 14u32;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x03ff) << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
 /// Pre-permuted 15-bit (`128 * hi + lo`) query representation for register-pinned AVX-512
 /// `VPMADDUBSW` batch scoring of 256D `2-bit` and `4-bit` RaBitQ global IP codewords without disk repacking.
 #[repr(C, align(64))]
@@ -2700,12 +2765,20 @@ pub struct FastIpQuery256 {
     pub inv_scale: f32,
     pub k1_scaled: f32,
     pub neg_centroid_dot: f32,
+    pub rescale_half_unit: f32,
+    pub ip_add_unit: f32,
     pub packed_bytes: usize,
     pub bits: u8,
+    pub compact_ip: bool,
 }
 
 impl FastIpQuery256 {
-    pub fn from_adc_buffer(adc_buf: &[u8], padded_dim: usize, bits: u8) -> Option<Self> {
+    pub fn from_adc_buffer(
+        adc_buf: &[u8],
+        padded_dim: usize,
+        bits: u8,
+        compact_scales: Option<(f32, f32)>,
+    ) -> Option<Self> {
         if padded_dim != 256 || !matches!(bits, 2 | 4) {
             return None;
         }
@@ -2748,14 +2821,15 @@ impl FastIpQuery256 {
         let max_abs = q_f32.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
         let mut hi_raw = [0i8; 256];
         let mut lo_raw = [0i8; 256];
-        let inv_scale = if max_abs > 1e-30 {
-            let scale = 16256.0_f32 / max_abs;
+        let max_abs_f64 = max_abs as f64;
+        let inv_scale = if max_abs_f64 > 0.0 && max_abs_f64.is_finite() {
+            let scale = 16256.0_f64 / max_abs_f64;
             for d in 0..256 {
-                let qi = (q_f32[d] * scale).round().clamp(-16256.0, 16256.0) as i32;
+                let qi = ((q_f32[d] as f64) * scale).round().clamp(-16256.0, 16256.0) as i32;
                 hi_raw[d] = qi.div_euclid(128) as i8;
                 lo_raw[d] = qi.rem_euclid(128) as i8;
             }
-            1.0_f32 / scale
+            (1.0_f64 / scale) as f32
         } else {
             0.0_f32
         };
@@ -2796,21 +2870,37 @@ impl FastIpQuery256 {
         }
 
         let bit_scale = ((1u32 << bits) - 1) as f32;
+        let (compact_ip, rescale_half_unit, ip_add_unit) = match compact_scales {
+            Some((res_u, add_u)) => (true, 0.5_f32 * res_u, add_u),
+            None => (false, 0.5_f32, 1.0_f32),
+        };
         Some(Self {
             hi_planes,
             lo_planes,
             inv_scale,
             k1_scaled: k1xsumq * bit_scale,
             neg_centroid_dot: -centroid_dot,
+            rescale_half_unit,
+            ip_add_unit,
             packed_bytes: (256 * (bits as usize)) / 8,
             bits,
+            compact_ip,
         })
+    }
+
+    #[inline(always)]
+    pub const fn min_code_bytes(&self) -> usize {
+        self.packed_bytes + if self.compact_ip { 4 } else { 24 }
     }
 
     #[cfg(target_arch = "x86_64")]
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw")]
     pub unsafe fn score_code_avx512(&self, stored_code: &[u8]) -> f32 {
+        assert!(
+            stored_code.len() >= self.min_code_bytes(),
+            "RaBitQ stored code too short for FastIpQuery256"
+        );
         use std::arch::x86_64::*;
         let c_ptr = stored_code.as_ptr();
         let zhi0 = _mm512_loadu_si512(self.hi_planes[0].as_ptr() as *const __m512i);
@@ -2870,9 +2960,17 @@ impl FastIpQuery256 {
         let ip = (_mm512_reduce_add_epi32(tot32) as f32) * self.inv_scale;
 
         let pb = self.packed_bytes;
-        let f_rescale = f32::from_bits((c_ptr.add(pb + 4) as *const u32).read_unaligned().to_le());
-        let ip_add = f32::from_bits((c_ptr.add(pb + 20) as *const u32).read_unaligned().to_le());
-        ip_add + self.neg_centroid_dot + (0.5_f32 * f_rescale) * (ip + self.k1_scaled)
+        if self.compact_ip {
+            let h_res = (c_ptr.add(pb) as *const u16).read_unaligned().to_le();
+            let h_add = (c_ptr.add(pb + 2) as *const u16).read_unaligned().to_le();
+            let half_res = self.rescale_half_unit * f16_to_f32(h_res);
+            let add_delta = self.ip_add_unit * f16_to_f32(h_add);
+            1.0_f32 + ((add_delta + self.neg_centroid_dot) + half_res * (ip + self.k1_scaled))
+        } else {
+            let f_rescale = f32::from_bits((c_ptr.add(pb + 4) as *const u32).read_unaligned().to_le());
+            let ip_add = f32::from_bits((c_ptr.add(pb + 20) as *const u32).read_unaligned().to_le());
+            ip_add + self.neg_centroid_dot + (0.5_f32 * f_rescale) * (ip + self.k1_scaled)
+        }
     }
 }
 

@@ -671,16 +671,21 @@ pub fn run_with_report(options: &BuilderOptions) -> SptagResult<BuilderRunReport
         loaded_quantizer = Some(q);
     }
 
-    // If a RaBitQ quantizer is active, ensure `DistCalcMethod=L2` is set when unspecified.
-    if loaded_quantizer
+    // If a RaBitQ quantizer is active, ensure `DistCalcMethod` is set when unspecified (`InnerProduct` for compact v7, `L2` otherwise).
+    if let Some(q) = loaded_quantizer
         .as_ref()
-        .is_some_and(|q| q.quantizer_type() == crate::Core::QuantizerType::RaBitQQuantizer)
+        .filter(|q| q.quantizer_type() == crate::Core::QuantizerType::RaBitQQuantizer)
     {
+        let default_dist = if q.is_compact_ip() {
+            "InnerProduct"
+        } else {
+            "L2"
+        };
         if !ini.does_parameter_exist("Index", "DistCalcMethod") {
-            ini.set_parameter("Index", "DistCalcMethod", "L2");
+            ini.set_parameter("Index", "DistCalcMethod", default_dist);
         }
         if !ini.does_parameter_exist("Base", "DistCalcMethod") {
-            ini.set_parameter("Base", "DistCalcMethod", "L2");
+            ini.set_parameter("Base", "DistCalcMethod", default_dist);
         }
     }
 

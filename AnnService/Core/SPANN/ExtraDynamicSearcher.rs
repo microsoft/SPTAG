@@ -105,8 +105,11 @@ unsafe fn scan_posting_fast_ip_avx512(
     let inv_scale = fast_q.inv_scale;
     let k1_scaled = fast_q.k1_scaled;
     let neg_c_dot = fast_q.neg_centroid_dot;
+    let rescale_half_unit = fast_q.rescale_half_unit;
+    let ip_add_unit = fast_q.ip_add_unit;
     let pb = fast_q.packed_bytes;
     let is_2bit = fast_q.bits == 2;
+    let is_compact = fast_q.compact_ip;
     let base_ptr = posting_slice.as_ptr();
 
     let heap_len = result_num.min(results.len());
@@ -195,9 +198,17 @@ unsafe fn scan_posting_fast_ip_avx512(
         let tot32 = _mm512_add_epi32(_mm512_slli_epi32(hi32, 7), lo32);
         let ip = (_mm512_reduce_add_epi32(tot32) as f32) * inv_scale;
 
-        let f_rescale = f32::from_bits((c_ptr.add(pb + 4) as *const u32).read_unaligned().to_le());
-        let ip_add = f32::from_bits((c_ptr.add(pb + 20) as *const u32).read_unaligned().to_le());
-        let dist = ip_add + neg_c_dot + (0.5_f32 * f_rescale) * (ip + k1_scaled);
+        let dist = if is_compact {
+            let h_res = (c_ptr.add(pb) as *const u16).read_unaligned().to_le();
+            let h_add = (c_ptr.add(pb + 2) as *const u16).read_unaligned().to_le();
+            let half_res = rescale_half_unit * crate::Core::Common::f16_to_f32(h_res);
+            let add_delta = ip_add_unit * crate::Core::Common::f16_to_f32(h_add);
+            1.0_f32 + ((add_delta + neg_c_dot) + half_res * (ip + k1_scaled))
+        } else {
+            let f_rescale = f32::from_bits((c_ptr.add(pb + 4) as *const u32).read_unaligned().to_le());
+            let ip_add = f32::from_bits((c_ptr.add(pb + 20) as *const u32).read_unaligned().to_le());
+            ip_add + neg_c_dot + (0.5_f32 * f_rescale) * (ip + k1_scaled)
+        };
 
         if !need_stale_count {
             let worst = results[0].dist;
@@ -2809,13 +2820,15 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             if dist_method != crate::Core::DistCalcMethod::L2 {
                 q_opt
                     .and_then(|q| q.rabitq_global_ip_adc_params())
-                    .and_then(|(pdim, bits)| {
+                    .and_then(|(pdim, bits, compact_ip)| {
                         crate::Core::Common::FastIpQuery256::from_adc_buffer(
                             eval_target,
                             pdim,
                             bits,
+                            compact_ip,
                         )
                     })
+                    .filter(|fq| vec_data_size >= fq.min_code_bytes())
             } else {
                 None
             };
@@ -3545,6 +3558,23 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             || std::env::var("SPTAG_RNG_BACKFILL")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
+        let is_top_layer = self.inner.layer + 1 >= opts.layers.max(1) as usize;
+        let head_rep_raw: Option<usize> = if !is_top_layer {
+            None
+        } else if opts.head_replica_count > 0 {
+            Some(opts.head_replica_count as usize)
+        } else {
+            std::env::var("SPTAG_HEAD_REPLICA_COUNT")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&c| c > 0)
+        };
+        let head_rep_cap_opt: Option<usize> = head_rep_raw.map(|c| c.max(1).min(replica_cap));
+        let head_local_set: HashSet<SizeType> = if head_rep_cap_opt.is_some() {
+            head_local_to_global[..head_count].iter().copied().collect()
+        } else {
+            HashSet::new()
+        };
 
         for b in 0..batches {
             let start = b * batch_size;
@@ -3644,10 +3674,23 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             for local_j in start..end {
                 let ju = local_j as usize;
                 let base_off = ju * replica_cap;
+                let cap_for_j = if let Some(h_cap) = head_rep_cap_opt {
+                    if head_local_set.contains(&local_j) {
+                        h_cap
+                    } else {
+                        replica_cap
+                    }
+                } else {
+                    replica_cap
+                };
                 for r in 0..replica_cap {
                     let node = selections[base_off + r].node;
                     if node == MAX_SIZE || node < 0 || (node as usize) >= head_count {
                         break;
+                    }
+                    if r >= cap_for_j {
+                        selections[base_off + r].node = MAX_SIZE;
+                        continue;
                     }
                     posting_list_sizes[node as usize] += 1;
                     selections[base_off + r].tonode = local_j;
@@ -3785,7 +3828,16 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         } else {
             0u8
         };
-        let batch_stride: usize = if !use_cas_init && opts.storage == Storage::TIKVIO {
+        let pack_static_postings = !use_cas_init
+            && opts.storage == Storage::FILEIO
+            && !opts.enable_data_compression
+            && (opts.pack_static_postings
+                || std::env::var("SPTAG_PACK_STATIC_POSTINGS")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false));
+        let batch_stride: usize = if (!use_cas_init && opts.storage == Storage::TIKVIO)
+            || pack_static_postings
+        {
             64
         } else {
             1
@@ -3955,12 +4007,16 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                         }
 
                         if batch_stride > 1 && !batch_keys.is_empty() {
-                            if self
-                                .inner
-                                .db
-                                .multi_put(&batch_keys, &batch_vals, timeout)
-                                .is_err()
-                            {
+                            let res = if pack_static_postings {
+                                self.inner
+                                    .db
+                                    .put_packed_batch(&batch_keys, &batch_vals, timeout)
+                            } else {
+                                self.inner
+                                    .db
+                                    .multi_put(&batch_keys, &batch_vals, timeout)
+                            };
+                            if res.is_err() {
                                 failed_ref.store(true, Ordering::Release);
                                 return;
                             }
@@ -3969,6 +4025,12 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                 });
             }
         });
+
+        if pack_static_postings && !write_failed.load(Ordering::Acquire) {
+            if self.inner.db.finalize_packed_static().is_err() {
+                return false;
+            }
+        }
 
         if write_failed.load(Ordering::Acquire) {
             return false;
@@ -4076,6 +4138,10 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
 
             if opts.storage == Storage::FILEIO && !opts.global_id_path.is_empty() {
                 let _ = self.refine_index();
+            }
+
+            if pack_static_postings {
+                let _ = self.inner.db.finalize_packed_static();
             }
 
             // Snapshot full uncompacted `top_local_to_global_id` slots (`len == HeadIndex::GetNumSamples()`,

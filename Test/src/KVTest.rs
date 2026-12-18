@@ -911,3 +911,166 @@ fn test_persistent_buffer_backed_by_file_io_persistence() {
     pb2.clear_previous_record().unwrap();
     assert_eq!(pb2.start_to_scan().unwrap(), None);
 }
+
+#[test]
+fn test_file_io_packed_static_postings_and_cow_merge_delete() {
+    let dir = tempdir().unwrap();
+    let num_keys = 96usize; // > 64 keys so both multi_get_into (<=64) and Linux AIO multi_get_streaming (>64) run
+    let expected_vals: Vec<Vec<u8>> = (0..num_keys)
+        .map(|k| {
+            // Spans both 1-page (<4KB) and multi-page (4KB + tail) buckets!
+            let len = if k % 3 == 0 {
+                4096 + 300 + (k * 97) % 1400
+            } else {
+                350 + (k * 137) % 1600
+            };
+            (0..len).map(|b| ((k * 31 + b) & 0xff) as u8).collect()
+        })
+        .collect();
+    let unshared_blocks: i64 = expected_vals
+        .iter()
+        .map(|v| v.len().div_ceil(PAGE_SIZE) as i64)
+        .sum();
+
+    {
+        let mut opt = FileIOOptions::new(dir.path())
+            .with_page_limits(8, 4)
+            .with_block_pool(64, 16, 512)
+            .with_disable_checkpoint(false);
+        opt.enable_checksum = true;
+        opt.checksum_in_multiget = true;
+        let db = FileIO::open(opt).unwrap();
+
+        let keys: Vec<SizeType> = (0..num_keys as SizeType).collect();
+        db.put_packed_batch(&keys[..48], &expected_vals[..48], TIMEOUT)
+            .unwrap();
+        // Verify tail-page immediate consistency BEFORE finalize_packed_static() via <= 64 multi_get!
+        let pre_finalize = db.multi_get(&keys[..48], TIMEOUT).unwrap();
+        for (idx, got) in pre_finalize.into_iter().enumerate() {
+            assert_eq!(got.unwrap(), expected_vals[idx]);
+        }
+
+        // Concurrently pack the remaining 48 keys across 4 threads to stress lock-free batched O_DIRECT writes!
+        std::thread::scope(|s| {
+            for t in 0..4usize {
+                let s_idx = 48 + t * 12;
+                let e_idx = s_idx + 12;
+                let db_ref = &db;
+                let k_slice = &keys[s_idx..e_idx];
+                let v_slice = &expected_vals[s_idx..e_idx];
+                s.spawn(move || {
+                    db_ref.put_packed_batch(k_slice, v_slice, TIMEOUT).unwrap();
+                });
+            }
+        });
+        db.finalize_packed_static().unwrap();
+
+        // Zero-straddle tail bin-packing saves >55% of tail blocks with 0 trailing unused blocks!
+        let packed_blocks = db.get_num_blocks();
+        assert!(
+            packed_blocks < (unshared_blocks * 65) / 100,
+            "Expected substantial tail-packing savings: packed={packed_blocks} vs unshared={unshared_blocks}"
+        );
+        assert_eq!(db.remain_blocks(), 0);
+
+        // Verify streaming multi-get (> 64 keys -> Linux AIO streaming path with shared-page dedup)
+        let mut streamed: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut scratch_bufs: Vec<Vec<u8>> = vec![Vec::new(); keys.len()];
+        let mut scratch_lens: Vec<Option<usize>> = Vec::new();
+        KeyValueIO::multi_get_streaming(
+            &db,
+            &keys,
+            &mut scratch_bufs,
+            &mut scratch_lens,
+            TIMEOUT,
+            &mut |idx, bytes: &[u8]| {
+                streamed.push((idx, bytes.to_vec()));
+            },
+        )
+        .unwrap();
+        streamed.sort_by_key(|x| x.0);
+        assert_eq!(streamed.len(), num_keys);
+        for (idx, got) in streamed {
+            assert_eq!(got, expected_vals[idx]);
+        }
+
+        // Copy-on-Write dynamic merge on key 0 (2-page bucket!) and key 7, delete on key 8, and put overwrite on key 9
+        // MUST NOT corrupt shared-tail neighbors AND must pass exact ceil(S/4096) zero-straddle check()!
+        db.merge(0, b"_MULTI_PAGE_MERGE", TIMEOUT).unwrap();
+        db.merge(7, b"_DYNAMIC_TAIL", TIMEOUT).unwrap();
+        db.delete(8).unwrap();
+        db.put(9, b"OVERWRITTEN_KEY_9", TIMEOUT).unwrap();
+
+        // Also verify mixed shared_tail + CoW-promoted entries through > 64 multi_get_streaming!
+        let mut mixed_streamed: Vec<(usize, Vec<u8>)> = Vec::new();
+        KeyValueIO::multi_get_streaming(
+            &db,
+            &keys,
+            &mut scratch_bufs,
+            &mut scratch_lens,
+            TIMEOUT,
+            &mut |idx, bytes: &[u8]| {
+                mixed_streamed.push((idx, bytes.to_vec()));
+            },
+        )
+        .unwrap();
+        assert_eq!(mixed_streamed.len(), num_keys - 1); // key 8 deleted
+
+        let mut visited = vec![0u8; (db.get_num_blocks() as usize) + 16];
+        for k in 0..num_keys {
+            if k != 8 {
+                db.check(k as SizeType, Some(&mut visited)).unwrap();
+            }
+        }
+        db.checkpoint(dir.path().to_str().unwrap()).unwrap();
+    }
+
+    // Reopen from disk and verify persistence, rebuilt u8 block refcounts, and zero-straddle check()
+    let mut reopen_opt = FileIOOptions::new(dir.path())
+        .with_page_limits(8, 4)
+        .with_block_pool(64, 16, 512)
+        .with_disable_checkpoint(false);
+    reopen_opt.enable_checksum = true;
+    reopen_opt.checksum_in_multiget = true;
+    let reopened = FileIO::open(reopen_opt).unwrap();
+    let mut visited = vec![0u8; (reopened.get_num_blocks() as usize) + 16];
+    for k in 0..num_keys {
+        if k != 8 {
+            reopened.check(k as SizeType, Some(&mut visited)).unwrap();
+        }
+    }
+
+    for k in 0..num_keys {
+        let got = reopened.get(k as SizeType, TIMEOUT).unwrap();
+        if k == 8 {
+            assert_eq!(got, None);
+        } else if k == 0 {
+            let mut want = expected_vals[0].clone();
+            want.extend_from_slice(b"_MULTI_PAGE_MERGE");
+            assert_eq!(got.unwrap(), want);
+        } else if k == 7 {
+            let mut want = expected_vals[7].clone();
+            want.extend_from_slice(b"_DYNAMIC_TAIL");
+            assert_eq!(got.unwrap(), want);
+        } else if k == 9 {
+            assert_eq!(got.unwrap(), b"OVERWRITTEN_KEY_9".to_vec());
+        } else {
+            assert_eq!(got.unwrap(), expected_vals[k]);
+        }
+    }
+
+    // Verify 100% automatic block reclamation (zero dead space!) via 1B/4KB block refcounts:
+    // deleting all remaining entries and checkpointing MUST return EVERY block to `free_blocks`!
+    for k in 0..num_keys {
+        if k != 8 {
+            reopened.delete(k as SizeType).unwrap();
+        }
+    }
+    reopened.checkpoint(dir.path().to_str().unwrap()).unwrap();
+    assert_eq!(
+        reopened.remain_blocks(),
+        reopened.get_num_blocks(),
+        "Expected 100% of blocks (both full and shared-tail) to be reclaimed into free_blocks!"
+    );
+}
+

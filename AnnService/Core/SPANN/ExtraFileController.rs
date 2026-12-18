@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -254,7 +254,23 @@ mod linux_direct_aio {
             let ctx = *ctx_guard;
             let mut io_wait_us = t_lock.elapsed().as_secs_f64() * 1_000_000.0;
 
-            let mut ptrs: Vec<*mut IoCb> = cbs.iter_mut().map(|cb| cb as *mut IoCb).collect();
+            let mut stack_ptrs: [std::mem::MaybeUninit<*mut IoCb>; 1024] =
+                unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+            let mut heap_ptrs: Vec<*mut IoCb>;
+            let ptrs: &mut [*mut IoCb] = if total <= 1024 {
+                for (dst, cb) in stack_ptrs[..total].iter_mut().zip(cbs.iter_mut()) {
+                    dst.write(cb as *mut IoCb);
+                }
+                unsafe {
+                    std::slice::from_raw_parts_mut(
+                        stack_ptrs.as_mut_ptr() as *mut *mut IoCb,
+                        total,
+                    )
+                }
+            } else {
+                heap_ptrs = cbs.iter_mut().map(|cb| cb as *mut IoCb).collect();
+                &mut heap_ptrs[..]
+            };
             let mut events = [IoEvent {
                 data: 0,
                 obj: 0,
@@ -853,8 +869,14 @@ impl ShardedLruCache {
     }
 }
 
+struct BlockAllocState {
+    is_free: Vec<bool>,
+    refcounts: Vec<u8>,
+}
+
 /// Page-aligned 4096-byte free-block allocator and positioned disk I/O controller
-/// matching `SPTAG::SPANN::FileIO::BlockController`.
+/// matching `SPTAG::SPANN::FileIO::BlockController`, extended with 1-byte per-block
+/// reference counts for automatic Copy-on-Write tail-page reclamation.
 struct BlockController {
     file_path: PathBuf,
     file: File,
@@ -868,7 +890,7 @@ struct BlockController {
     reserved_blocks: SegQueue<AddressType>,
     free_count: AtomicI64,
     reserved_count: AtomicI64,
-    available_flags: Mutex<Vec<bool>>,
+    alloc_state: Mutex<BlockAllocState>,
     total_allocated_blocks: AtomicI64,
     growth_threshold: f32,
     growth_blocks: AddressType,
@@ -983,7 +1005,10 @@ impl BlockController {
             reserved_blocks: SegQueue::new(),
             free_count: AtomicI64::new(0),
             reserved_count: AtomicI64::new(0),
-            available_flags: Mutex::new(Vec::new()),
+            alloc_state: Mutex::new(BlockAllocState {
+                is_free: Vec::new(),
+                refcounts: Vec::new(),
+            }),
             total_allocated_blocks: AtomicI64::new(0),
             growth_threshold: opt.growth_threshold,
             growth_blocks: opt.growth_blocks.max(1),
@@ -1015,8 +1040,9 @@ impl BlockController {
                 self.file.set_len(required_bytes)?;
             }
 
-            let mut flags = self.available_flags.lock();
-            *flags = vec![true; start_num_blocks as usize];
+            let mut st = self.alloc_state.lock();
+            st.is_free = vec![true; start_num_blocks as usize];
+            st.refcounts = vec![0u8; start_num_blocks as usize];
             for i in 0..start_num_blocks {
                 self.free_blocks.push(i);
             }
@@ -1041,6 +1067,7 @@ impl BlockController {
         }
 
         let mut flags = vec![false; total_allocated as usize];
+        let mut refcounts = vec![1u8; total_allocated as usize];
         let mut loaded_free: AddressType = 0;
         for _ in 0..free_blocks {
             let addr = reader.read_i64::<LittleEndian>()?;
@@ -1049,12 +1076,16 @@ impl BlockController {
             }
             if !flags[addr as usize] {
                 flags[addr as usize] = true;
+                refcounts[addr as usize] = 0;
                 self.free_blocks.push(addr);
                 loaded_free += 1;
             }
         }
 
-        *self.available_flags.lock() = flags;
+        *self.alloc_state.lock() = BlockAllocState {
+            is_free: flags,
+            refcounts,
+        };
         self.free_count.store(loaded_free, Ordering::SeqCst);
         self.total_allocated_blocks
             .store(total_allocated, Ordering::SeqCst);
@@ -1099,8 +1130,9 @@ impl BlockController {
             .set_len((new_total as u64) * (PAGE_SIZE as u64))?;
 
         {
-            let mut flags = self.available_flags.lock();
-            flags.resize(new_total as usize, true);
+            let mut st = self.alloc_state.lock();
+            st.is_free.resize(new_total as usize, true);
+            st.refcounts.resize(new_total as usize, 0);
         }
         for i in 0..allowed {
             self.free_blocks.push(current_total + i);
@@ -1147,9 +1179,10 @@ impl BlockController {
                 Some(addr) => {
                     self.free_count.fetch_sub(1, Ordering::SeqCst);
                     {
-                        let mut flags = self.available_flags.lock();
-                        if (addr as usize) < flags.len() {
-                            flags[addr as usize] = false;
+                        let mut st = self.alloc_state.lock();
+                        if (addr as usize) < st.is_free.len() {
+                            st.is_free[addr as usize] = false;
+                            st.refcounts[addr as usize] = 1;
                         }
                     }
                     out.push(addr);
@@ -1157,10 +1190,11 @@ impl BlockController {
                 None => {
                     // Roll back partially popped blocks.
                     {
-                        let mut flags = self.available_flags.lock();
+                        let mut st = self.alloc_state.lock();
                         for &b in &out {
-                            if (b as usize) < flags.len() {
-                                flags[b as usize] = true;
+                            if (b as usize) < st.is_free.len() {
+                                st.is_free[b as usize] = true;
+                                st.refcounts[b as usize] = 0;
                             }
                         }
                     }
@@ -1175,17 +1209,36 @@ impl BlockController {
         Ok(out)
     }
 
+    fn retain_block(&self, addr: AddressType) -> SptagResult<()> {
+        if addr < 0 {
+            return Err(ErrorCode::BlockIDError);
+        }
+        let mut st = self.alloc_state.lock();
+        let idx = addr as usize;
+        if idx >= st.is_free.len() || st.is_free[idx] {
+            return Err(ErrorCode::BlockIDError);
+        }
+        st.refcounts[idx] = st.refcounts[idx]
+            .checked_add(1)
+            .ok_or(ErrorCode::BlockIDError)?;
+        Ok(())
+    }
+
     fn release_blocks(&self, blocks: &[AddressType]) {
         if blocks.is_empty() {
             return;
         }
         let mut to_release = Vec::with_capacity(blocks.len());
         {
-            let mut flags = self.available_flags.lock();
+            let mut st = self.alloc_state.lock();
             for &addr in blocks {
-                if addr >= 0 && (addr as usize) < flags.len() && !flags[addr as usize] {
-                    flags[addr as usize] = true;
-                    to_release.push(addr);
+                if addr >= 0 && (addr as usize) < st.is_free.len() && !st.is_free[addr as usize] {
+                    let idx = addr as usize;
+                    st.refcounts[idx] = st.refcounts[idx].saturating_sub(1);
+                    if st.refcounts[idx] == 0 {
+                        st.is_free[idx] = true;
+                        to_release.push(addr);
+                    }
                 }
             }
         }
@@ -1404,11 +1457,11 @@ impl BlockController {
             self.free_count.fetch_add(1, Ordering::SeqCst);
         }
 
-        // Snapshot free blocks from available_flags so we don't drain live free_blocks.
+        // Snapshot free blocks from alloc_state so we don't drain live free_blocks.
         let total_blocks = self.total_allocated_blocks.load(Ordering::SeqCst);
         let free_snapshot: Vec<AddressType> = {
-            let flags = self.available_flags.lock();
-            flags
+            let st = self.alloc_state.lock();
+            st.is_free
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, &is_free)| if is_free { Some(idx as AddressType) } else { None })
@@ -1438,13 +1491,93 @@ impl BlockController {
     fn shut_down(&self) -> SptagResult<()> {
         self.checkpoint(&self.file_path)
     }
+
+    fn block_refcount(&self, blk: AddressType) -> u8 {
+        if blk < 0 {
+            return 0;
+        }
+        let st = self.alloc_state.lock();
+        let idx = blk as usize;
+        if idx >= st.is_free.len() || st.is_free[idx] {
+            0
+        } else {
+            st.refcounts[idx]
+        }
+    }
+
+    fn refcount_memory_bytes(&self) -> usize {
+        self.alloc_state.lock().refcounts.len()
+    }
+
+    fn shrink_trailing_free_blocks(&self) -> SptagResult<()> {
+        let _eg = self.expand_lock.lock();
+        let mut st = self.alloc_state.lock();
+        let new_total = match st.is_free.iter().rposition(|&is_free| !is_free) {
+            Some(idx) => (idx + 1) as AddressType,
+            None => 1.min(st.is_free.len() as AddressType),
+        };
+        let old_total = self.total_allocated_blocks.load(Ordering::SeqCst);
+        if new_total <= 0 || new_total >= old_total {
+            return Ok(());
+        }
+        st.is_free.truncate(new_total as usize);
+        st.refcounts.truncate(new_total as usize);
+        let mut reserved_in_range: std::collections::HashSet<AddressType> =
+            std::collections::HashSet::new();
+        while let Some(addr) = self.reserved_blocks.pop() {
+            if addr >= 0 && addr < new_total && st.is_free[addr as usize] {
+                reserved_in_range.insert(addr);
+            }
+        }
+        while self.free_blocks.pop().is_some() {}
+        let mut kept_free: AddressType = 0;
+        for (i, &is_free) in st.is_free.iter().enumerate() {
+            if is_free {
+                let addr = i as AddressType;
+                if !reserved_in_range.contains(&addr) {
+                    self.free_blocks.push(addr);
+                    kept_free += 1;
+                }
+            }
+        }
+        let kept_res = reserved_in_range.len() as AddressType;
+        for addr in reserved_in_range {
+            self.reserved_blocks.push(addr);
+        }
+        self.reserved_count.store(kept_res, Ordering::SeqCst);
+        self.free_count.store(kept_free, Ordering::SeqCst);
+        self.total_allocated_blocks.store(new_total, Ordering::SeqCst);
+        drop(st);
+        self.file
+            .set_len((new_total as u64) * (PAGE_SIZE as u64))?;
+        Ok(())
+    }
 }
+
+const PACKED_BLK_TAG: i64 = 1i64 << 62;
+const PACKED_BLK_ID_MASK: i64 = (1i64 << 48) - 1;
+const MAX_OPEN_TAIL_BINS: usize = 64;
+const MIN_TAIL_SHARE_SLACK: usize = 16;
 
 #[derive(Clone, Debug)]
 struct PostingMapping {
     stored_size: usize,
     checksum: u32,
+    tail_offset: u16,
+    shared_tail: bool,
     blocks: Vec<AddressType>,
+}
+
+struct TailBin {
+    blk: AddressType,
+    used: usize,
+    owners: u8,
+    dirty: bool,
+    page: Vec<u8>,
+}
+
+struct PackedTailState {
+    bins: Vec<TailBin>,
 }
 
 struct ScanState {
@@ -1463,6 +1596,9 @@ pub struct FileIO {
     mapping: DashMap<SizeType, PostingMapping>,
     key_locks: FineGrainedRWLock,
     block_controller: BlockController,
+    packed_tail: Mutex<PackedTailState>,
+    has_unflushed_packed_tail: AtomicBool,
+    in_flight_packed_writes: AtomicUsize,
     cache: Option<ShardedLruCache>,
     enable_checksum: bool,
     checksum_in_multiget: bool,
@@ -1514,6 +1650,11 @@ impl FileIO {
             mapping: DashMap::new(),
             key_locks: FineGrainedRWLock::new(),
             block_controller,
+            packed_tail: Mutex::new(PackedTailState {
+                bins: Vec::with_capacity(MAX_OPEN_TAIL_BINS),
+            }),
+            has_unflushed_packed_tail: AtomicBool::new(false),
+            in_flight_packed_writes: AtomicUsize::new(0),
             cache,
             enable_checksum: opt.enable_checksum,
             checksum_in_multiget: opt.checksum_in_multiget,
@@ -1612,17 +1753,45 @@ impl FileIO {
             }
         }
 
-        let Some(entry) = self.mapping.get(&key).map(|e| e.value().clone()) else {
+        let Some((stored_size, checksum, tail_offset, shared_tail, blocks)) =
+            self.mapping.get(&key).map(|e| {
+                let v = e.value();
+                (
+                    v.stored_size,
+                    v.checksum,
+                    v.tail_offset,
+                    v.shared_tail,
+                    v.blocks.clone(),
+                )
+            })
+        else {
             return Ok(None);
         };
+        if shared_tail && self.has_unflushed_packed_tail.load(Ordering::Acquire) {
+            self.sync_dirty_packed_tail()?;
+        }
 
-        let stored = self
-            .block_controller
-            .read_blocks(&entry.blocks, entry.stored_size)?;
-        if !self.validate_checksum(&stored, entry.checksum) {
+        let mut raw_stored = if stored_size == 0 {
+            Vec::new()
+        } else if !shared_tail || tail_offset == 0 {
+            self.block_controller.read_blocks(&blocks, stored_size)?
+        } else {
+            let nb = blocks.len();
+            let full_bytes = nb.saturating_sub(1) * PAGE_SIZE;
+            let tail_len = stored_size - full_bytes;
+            let toff = tail_offset as usize;
+            let mut raw = self
+                .block_controller
+                .read_blocks(&blocks, full_bytes + toff + tail_len)?;
+            raw.copy_within(full_bytes + toff..full_bytes + toff + tail_len, full_bytes);
+            raw.truncate(stored_size);
+            raw
+        };
+        let stored = &mut raw_stored[..];
+        if !self.validate_checksum(stored, checksum) {
             return Err(ErrorCode::PostingChecksumError);
         }
-        let logical = self.decode_payload(&stored)?;
+        let logical = self.decode_payload(stored)?;
 
         if use_cache {
             if let Some(cache) = &self.cache {
@@ -1630,6 +1799,54 @@ impl FileIO {
             }
         }
         Ok(Some(logical))
+    }
+
+    fn sync_dirty_packed_tail(&self) -> SptagResult<()> {
+        let mut st = self.packed_tail.lock();
+        while self.in_flight_packed_writes.load(Ordering::Acquire) > 0 {
+            std::thread::yield_now();
+        }
+        let dirty_cnt = st.bins.iter().filter(|b| b.dirty && b.used > 0).count();
+        if dirty_cnt > 0 {
+            let mut blks = Vec::with_capacity(dirty_cnt);
+            let mut bytes = Vec::with_capacity(dirty_cnt * PAGE_SIZE);
+            for bin in &st.bins {
+                if bin.dirty && bin.used > 0 {
+                    blks.push(bin.blk);
+                    bytes.extend_from_slice(&bin.page);
+                }
+            }
+            self.block_controller.write_blocks(&blks, &bytes)?;
+            for bin in &mut st.bins {
+                bin.dirty = false;
+            }
+        }
+        self.has_unflushed_packed_tail.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn flush_packed_tail(&self) -> SptagResult<()> {
+        let mut st = self.packed_tail.lock();
+        while self.in_flight_packed_writes.load(Ordering::Acquire) > 0 {
+            std::thread::yield_now();
+        }
+        if !st.bins.is_empty() {
+            let mut write_blks = Vec::with_capacity(st.bins.len());
+            let mut write_bytes = Vec::with_capacity(st.bins.len() * PAGE_SIZE);
+            for bin in &st.bins {
+                if bin.dirty && bin.used > 0 {
+                    write_blks.push(bin.blk);
+                    write_bytes.extend_from_slice(&bin.page);
+                }
+            }
+            if !write_blks.is_empty() {
+                self.block_controller.write_blocks(&write_blks, &write_bytes)?;
+            }
+            let pin_blks: Vec<AddressType> = st.bins.drain(..).map(|b| b.blk).collect();
+            self.block_controller.release_blocks(&pin_blks);
+        }
+        self.has_unflushed_packed_tail.store(false, Ordering::Release);
+        Ok(())
     }
 
     fn put_unlocked(&self, key: SizeType, value: &[u8]) -> SptagResult<()> {
@@ -1656,6 +1873,8 @@ impl FileIO {
         let new_entry = PostingMapping {
             stored_size: stored.len(),
             checksum,
+            tail_offset: 0,
+            shared_tail: false,
             blocks: new_blocks,
         };
 
@@ -1673,6 +1892,7 @@ impl FileIO {
     /// `[CR: SizeType][CC: SizeType]` followed by `CR` rows of
     /// `[key: i64][meta: i64][blk_1: i64 ... blk_{block_limit-1}: i64]`.
     pub fn save_mapping(&self, path: &Path) -> SptagResult<()> {
+        self.flush_packed_tail()?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|_| ErrorCode::FailedCreateFile)?;
@@ -1702,8 +1922,17 @@ impl FileIO {
             let meta = ((entry.stored_size as u64 & 0xffff_ffff)
                 | ((entry.checksum as u64) << 32)) as i64;
             writer.write_i64::<LittleEndian>(meta)?;
+            let last_idx = entry.blocks.len().saturating_sub(1);
             for i in 0..addr_slots {
-                let blk = entry.blocks.get(i).copied().unwrap_or(-1);
+                let mut blk = entry.blocks.get(i).copied().unwrap_or(-1);
+                if i == last_idx && blk >= 0 && entry.shared_tail {
+                    if (blk & !PACKED_BLK_ID_MASK) != 0 {
+                        return Err(ErrorCode::BlockIDError);
+                    }
+                    blk = (blk & PACKED_BLK_ID_MASK)
+                        | ((entry.tail_offset as i64 & 0xfff) << 48)
+                        | PACKED_BLK_TAG;
+                }
                 writer.write_i64::<LittleEndian>(blk)?;
             }
         }
@@ -1761,15 +1990,32 @@ impl FileIO {
             if num_blocks > raw_blocks.len() {
                 return Err(ErrorCode::PostingSizeError);
             }
+            let (shared_tail, tail_offset) = if num_blocks > 0
+                && raw_blocks[num_blocks - 1] >= 0
+                && (raw_blocks[num_blocks - 1] & PACKED_BLK_TAG) != 0
+            {
+                let toff = ((raw_blocks[num_blocks - 1] >> 48) & 0xfff) as u16;
+                raw_blocks[num_blocks - 1] &= PACKED_BLK_ID_MASK;
+                let tail_len = stored_size - (num_blocks - 1) * PAGE_SIZE;
+                if (toff as usize) + tail_len > PAGE_SIZE {
+                    return Err(ErrorCode::PostingSizeError);
+                }
+                (true, toff)
+            } else {
+                (false, 0u16)
+            };
             self.mapping.insert(
                 key,
                 PostingMapping {
                     stored_size,
                     checksum,
+                    tail_offset,
+                    shared_tail,
                     blocks: raw_blocks[..num_blocks].to_vec(),
                 },
             );
         }
+        self.rebuild_block_refcounts()?;
 
         if self.enable_compression && self.use_dict {
             if let Some(comp) = &self.compressor {
@@ -1789,27 +2035,85 @@ impl FileIO {
         Ok(())
     }
 
-    /// Validates that every block referenced by `key` is within `[0, total_blocks)` and
-    /// optionally marks `visited` to detect double-used blocks (`FileIO::Check`).
+    fn rebuild_block_refcounts(&self) -> SptagResult<()> {
+        let _eg = self.block_controller.expand_lock.lock();
+        let mut st = self.block_controller.alloc_state.lock();
+        let n = st.refcounts.len();
+        let mut new_rc = vec![0u8; n];
+        for it in self.mapping.iter() {
+            for &blk in &it.value().blocks {
+                if blk < 0 || (blk as usize) >= n {
+                    return Err(ErrorCode::BlockIDError);
+                }
+                let idx = blk as usize;
+                new_rc[idx] = new_rc[idx]
+                    .checked_add(1)
+                    .ok_or(ErrorCode::BlockIDError)?;
+            }
+        }
+        let mut flags_changed = false;
+        for i in 0..n {
+            let want_free = new_rc[i] == 0;
+            if st.is_free[i] != want_free {
+                st.is_free[i] = want_free;
+                flags_changed = true;
+            }
+        }
+        st.refcounts = new_rc;
+        if flags_changed {
+            while self.block_controller.reserved_blocks.pop().is_some() {}
+            self.block_controller.reserved_count.store(0, Ordering::SeqCst);
+            while self.block_controller.free_blocks.pop().is_some() {}
+            let mut free_cnt: AddressType = 0;
+            for (i, &is_free) in st.is_free.iter().enumerate() {
+                if is_free {
+                    self.block_controller.free_blocks.push(i as AddressType);
+                    free_cnt += 1;
+                }
+            }
+            self.block_controller.free_count.store(free_cnt, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    /// Validates that every block referenced by `key` is within `[0, total_blocks)`, has a
+    /// valid live reference count, and optionally marks `visited` to detect illegal sharing.
     pub fn check(&self, key: SizeType, visited: Option<&mut [u8]>) -> SptagResult<()> {
         let lock = self.key_locks.get(key);
         let _rg = lock.read();
         let Some(entry) = self.mapping.get(&key) else {
             return Err(ErrorCode::KeyOverFlow);
         };
+        let expected_blocks = entry.stored_size.div_ceil(PAGE_SIZE);
+        if entry.blocks.len() != expected_blocks {
+            return Err(ErrorCode::PostingSizeError);
+        }
         let total = self.block_controller.total_blocks();
         let mut visited = visited;
-        for &blk in &entry.blocks {
+        let last_idx = entry.blocks.len().saturating_sub(1);
+        for (bi, &blk) in entry.blocks.iter().enumerate() {
             if blk < 0 || blk >= total {
+                return Err(ErrorCode::BlockIDError);
+            }
+            let rc = self.block_controller.block_refcount(blk);
+            let is_shared_tail_blk = entry.shared_tail && bi == last_idx;
+            if rc == 0 || (!is_shared_tail_blk && rc != 1) {
                 return Err(ErrorCode::BlockIDError);
             }
             if let Some(v) = visited.as_deref_mut() {
                 let idx = blk as usize;
                 if idx < v.len() {
-                    if v[idx] > 0 {
-                        return Err(ErrorCode::BlockIDError);
+                    if is_shared_tail_blk {
+                        if (v[idx] & 1) != 0 {
+                            return Err(ErrorCode::BlockIDError);
+                        }
+                        v[idx] |= 2;
+                    } else {
+                        if v[idx] != 0 {
+                            return Err(ErrorCode::BlockIDError);
+                        }
+                        v[idx] = 1;
                     }
-                    v[idx] = 1;
                 }
             }
         }
@@ -1832,7 +2136,8 @@ impl FileIO {
         let bl = *self.block_limit.read();
         let mapping_bytes = self.mapping.len() * bl * std::mem::size_of::<AddressType>();
         let cache_bytes = self.cache.as_ref().map_or(0, |c| c.memory_usage());
-        (mapping_bytes + cache_bytes) as i64
+        let refcount_bytes = self.block_controller.refcount_memory_bytes();
+        (mapping_bytes + cache_bytes + refcount_bytes) as i64
     }
 
     /// Simulates an abrupt shutdown without writing updated mapping/blockpool metadata on drop.
@@ -1913,12 +2218,17 @@ impl KeyValueIO for FileIO {
                 key: SizeType,
                 stored_size: usize,
                 checksum: u32,
+                tail_offset: usize,
                 first_page: usize,
                 num_pages: usize,
             }
 
             let mut pending: Vec<PendingPosting> = Vec::with_capacity(keys.len());
             let mut all_blocks: Vec<AddressType> = Vec::with_capacity(keys.len() * 4);
+            let mut posting_slots: Vec<u32> = Vec::new();
+            let mut shared_blk_to_slot: std::collections::HashMap<AddressType, u32> =
+                std::collections::HashMap::new();
+            let mut any_shared_tail = false;
 
             for (i, &key) in keys.iter().enumerate() {
                 if let Some(cache) = &self.cache {
@@ -1935,35 +2245,104 @@ impl KeyValueIO for FileIO {
                     }
                 }
 
-                // Short scoped read guard per key to snapshot `PostingMapping` metadata safely.
-                let entry_opt = {
+                // Short scoped read guard per key to snapshot `PostingMapping` metadata without cloning `blocks`.
+                let snap_res: SptagResult<Option<(usize, u32, usize, usize, usize)>> = {
                     let _rg = self.key_locks.read(key);
-                    self.mapping.get(&key).map(|e| e.value().clone())
+                    if let Some(entry_ref) = self.mapping.get(&key) {
+                        let entry = entry_ref.value();
+                        if entry.stored_size == 0 {
+                            Ok(Some((0, 0, 0, 0, 0)))
+                        } else {
+                            let expected_blocks = entry.stored_size.div_ceil(PAGE_SIZE);
+                            let toff = entry.tail_offset as usize;
+                            let tail_len = entry.stored_size - (expected_blocks - 1) * PAGE_SIZE;
+                            if entry.blocks.len() < expected_blocks || toff + tail_len > PAGE_SIZE {
+                                Err(ErrorCode::BlockIDError)
+                            } else if entry.shared_tail {
+                                if !any_shared_tail {
+                                    any_shared_tail = true;
+                                    posting_slots.reserve(keys.len() * 4);
+                                    for slot_i in 0..(all_blocks.len() as u32) {
+                                        posting_slots.push(slot_i);
+                                    }
+                                    shared_blk_to_slot.reserve(keys.len() * 2);
+                                }
+                                let first_slot_off = posting_slots.len();
+                                let last_bi = expected_blocks - 1;
+                                for (bi, &blk) in entry.blocks[..expected_blocks].iter().enumerate() {
+                                    let slot = if bi == last_bi {
+                                        *shared_blk_to_slot.entry(blk).or_insert_with(|| {
+                                            let s = all_blocks.len() as u32;
+                                            all_blocks.push(blk);
+                                            s
+                                        })
+                                    } else {
+                                        let s = all_blocks.len() as u32;
+                                        all_blocks.push(blk);
+                                        s
+                                    };
+                                    posting_slots.push(slot);
+                                }
+                                Ok(Some((
+                                    entry.stored_size,
+                                    entry.checksum,
+                                    toff,
+                                    first_slot_off,
+                                    expected_blocks,
+                                )))
+                            } else if any_shared_tail {
+                                let first_slot_off = posting_slots.len();
+                                for &blk in &entry.blocks[..expected_blocks] {
+                                    let s = all_blocks.len() as u32;
+                                    all_blocks.push(blk);
+                                    posting_slots.push(s);
+                                }
+                                Ok(Some((
+                                    entry.stored_size,
+                                    entry.checksum,
+                                    0,
+                                    first_slot_off,
+                                    expected_blocks,
+                                )))
+                            } else {
+                                let first_page = all_blocks.len();
+                                all_blocks.extend_from_slice(&entry.blocks[..expected_blocks]);
+                                Ok(Some((
+                                    entry.stored_size,
+                                    entry.checksum,
+                                    0,
+                                    first_page,
+                                    expected_blocks,
+                                )))
+                            }
+                        }
+                    } else {
+                        Ok(None)
+                    }
                 };
-                let Some(entry) = entry_opt else {
+                let Some((stored_size, checksum, toff, first_page, expected_blocks)) = snap_res?
+                else {
                     continue;
                 };
-                if entry.stored_size == 0 {
+                if stored_size == 0 {
                     lengths[i] = Some(0);
                     continue;
                 }
-                let expected_blocks = entry.stored_size.div_ceil(PAGE_SIZE);
-                if entry.blocks.len() < expected_blocks {
-                    return Err(ErrorCode::BlockIDError);
-                }
-                let first_page = all_blocks.len();
-                all_blocks.extend_from_slice(&entry.blocks[..expected_blocks]);
                 pending.push(PendingPosting {
                     key_idx: i,
                     key,
-                    stored_size: entry.stored_size,
-                    checksum: entry.checksum,
+                    stored_size,
+                    checksum,
+                    tail_offset: toff,
                     first_page,
                     num_pages: expected_blocks,
                 });
             }
 
             if !pending.is_empty() {
+                if any_shared_tail && self.has_unflushed_packed_tail.load(Ordering::Acquire) {
+                    self.sync_dirty_packed_tail()?;
+                }
                 let total_pages = all_blocks.len();
                 let mut aligned = self.block_controller.rent_aligned_pages(total_pages);
                 if let Some(ref pool) = self.block_controller.aio_pool {
@@ -2021,9 +2400,21 @@ impl KeyValueIO for FileIO {
                         }
                         let mut off = 0usize;
                         for page_i in 0..p.num_pages {
-                            let clen = (p.stored_size - off).min(PAGE_SIZE);
-                            buffers[dst_idx][off..off + clen]
-                                .copy_from_slice(&aligned[p.first_page + page_i].0[..clen]);
+                            let slot = if any_shared_tail {
+                                posting_slots[p.first_page + page_i] as usize
+                            } else {
+                                p.first_page + page_i
+                            };
+                            let is_last = page_i + 1 == p.num_pages;
+                            let src_start = if is_last { p.tail_offset } else { 0 };
+                            let clen = if is_last {
+                                p.stored_size - off
+                            } else {
+                                PAGE_SIZE
+                            };
+                            buffers[dst_idx][off..off + clen].copy_from_slice(
+                                &aligned[slot].0[src_start..src_start + clen],
+                            );
                             off += clen;
                         }
                         let slice = &buffers[dst_idx][..p.stored_size];
@@ -2060,17 +2451,9 @@ impl KeyValueIO for FileIO {
                 }
             }
 
-            let Some(entry) = self.mapping.get(&key).map(|e| e.value().clone()) else {
+            let Some(logical) = self.read_unlocked(key, false)? else {
                 continue;
             };
-
-            let stored = self
-                .block_controller
-                .read_blocks(&entry.blocks, entry.stored_size)?;
-            if self.checksum_in_multiget && !self.validate_checksum(&stored, entry.checksum) {
-                return Err(ErrorCode::PostingChecksumError);
-            }
-            let logical = self.decode_payload(&stored)?;
             if let Some(cache) = &self.cache {
                 cache.put(key, &logical);
             }
@@ -2102,6 +2485,7 @@ impl KeyValueIO for FileIO {
                 key_idx: usize,
                 stored_size: usize,
                 checksum: u32,
+                tail_offset: usize,
                 first_page: usize,
                 num_pages: usize,
             }
@@ -2121,34 +2505,122 @@ impl KeyValueIO for FileIO {
             } else {
                 Vec::new()
             };
+            let mut posting_slots: Vec<u32> = Vec::new();
+            let mut slot_head_waiter: Vec<u32> = Vec::new();
+            let mut waiter_posting: Vec<u32> = Vec::new();
+            let mut waiter_next: Vec<u32> = Vec::new();
+            let mut shared_blk_to_slot: std::collections::HashMap<AddressType, u32> =
+                std::collections::HashMap::new();
+            let mut any_shared_tail = false;
 
             for (i, &key) in keys.iter().enumerate() {
-                let entry_opt = {
+                let snap_res: SptagResult<Option<(usize, u32, usize, usize, usize)>> = {
                     let _rg = self.key_locks.read(key);
-                    self.mapping.get(&key).map(|e| e.value().clone())
+                    if let Some(entry_ref) = self.mapping.get(&key) {
+                        let entry = entry_ref.value();
+                        if entry.stored_size == 0 {
+                            Ok(Some((0, 0, 0, 0, 0)))
+                        } else {
+                            let expected_blocks = entry.stored_size.div_ceil(PAGE_SIZE);
+                            let toff = entry.tail_offset as usize;
+                            let tail_len = entry.stored_size - (expected_blocks - 1) * PAGE_SIZE;
+                            if entry.blocks.len() < expected_blocks || toff + tail_len > PAGE_SIZE {
+                                Err(ErrorCode::BlockIDError)
+                            } else {
+                                let p_idx = pending.len() as u32;
+                                if entry.shared_tail && !any_shared_tail {
+                                    any_shared_tail = true;
+                                    let prev_slots = all_blocks.len();
+                                    posting_slots.reserve(keys.len().saturating_mul(2));
+                                    for s_i in 0..(prev_slots as u32) {
+                                        posting_slots.push(s_i);
+                                    }
+                                    if use_streaming_harvest {
+                                        slot_head_waiter.reserve(keys.len().saturating_mul(2));
+                                        waiter_posting.reserve(keys.len().saturating_mul(2));
+                                        waiter_next.reserve(keys.len().saturating_mul(2));
+                                        for (s_i, &w_p) in page_to_posting.iter().enumerate() {
+                                            slot_head_waiter.push(s_i as u32);
+                                            waiter_posting.push(w_p);
+                                            waiter_next.push(u32::MAX);
+                                        }
+                                        debug_assert_eq!(prev_slots, slot_head_waiter.len());
+                                    }
+                                    shared_blk_to_slot.reserve(keys.len().saturating_mul(2));
+                                }
+
+                                if any_shared_tail {
+                                    let first_slot_off = posting_slots.len();
+                                    let last_bi = expected_blocks - 1;
+                                    for (bi, &blk) in entry.blocks[..expected_blocks].iter().enumerate() {
+                                        let slot = if entry.shared_tail && bi == last_bi {
+                                            *shared_blk_to_slot.entry(blk).or_insert_with(|| {
+                                                let s = all_blocks.len() as u32;
+                                                all_blocks.push(blk);
+                                                if use_streaming_harvest {
+                                                    slot_head_waiter.push(u32::MAX);
+                                                }
+                                                s
+                                            })
+                                        } else {
+                                            let s = all_blocks.len() as u32;
+                                            all_blocks.push(blk);
+                                            if use_streaming_harvest {
+                                                slot_head_waiter.push(u32::MAX);
+                                            }
+                                            s
+                                        };
+                                        posting_slots.push(slot);
+                                        if use_streaming_harvest {
+                                            let w_idx = waiter_posting.len() as u32;
+                                            waiter_posting.push(p_idx);
+                                            waiter_next.push(slot_head_waiter[slot as usize]);
+                                            slot_head_waiter[slot as usize] = w_idx;
+                                        }
+                                    }
+                                    Ok(Some((
+                                        entry.stored_size,
+                                        entry.checksum,
+                                        toff,
+                                        first_slot_off,
+                                        expected_blocks,
+                                    )))
+                                } else {
+                                    let first_page = all_blocks.len();
+                                    all_blocks.extend_from_slice(&entry.blocks[..expected_blocks]);
+                                    if use_streaming_harvest {
+                                        page_to_posting.resize(all_blocks.len(), p_idx);
+                                    }
+                                    Ok(Some((
+                                        entry.stored_size,
+                                        entry.checksum,
+                                        0,
+                                        first_page,
+                                        expected_blocks,
+                                    )))
+                                }
+                            }
+                        }
+                    } else {
+                        Ok(None)
+                    }
                 };
-                let Some(entry) = entry_opt else {
+                let Some((stored_size, checksum, toff, first_page, expected_blocks)) = snap_res?
+                else {
                     continue;
                 };
-                if entry.stored_size == 0 {
+                if stored_size == 0 {
                     on_posting(i, &[]);
                     continue;
                 };
-                let expected_blocks = entry.stored_size.div_ceil(PAGE_SIZE);
-                if entry.blocks.len() < expected_blocks {
-                    return Err(ErrorCode::BlockIDError);
-                }
-                let p_idx = pending.len() as u32;
-                let first_page = all_blocks.len();
-                all_blocks.extend_from_slice(&entry.blocks[..expected_blocks]);
                 if use_streaming_harvest {
-                    page_to_posting.resize(all_blocks.len(), p_idx);
                     rem_pages.push(expected_blocks as u16);
                 }
                 pending.push(StreamPosting {
                     key_idx: i,
-                    stored_size: entry.stored_size,
-                    checksum: entry.checksum,
+                    stored_size,
+                    checksum,
+                    tail_offset: toff,
                     first_page,
                     num_pages: expected_blocks,
                 });
@@ -2156,6 +2628,9 @@ impl KeyValueIO for FileIO {
 
             if pending.is_empty() {
                 return Ok(0.0);
+            }
+            if any_shared_tail && self.has_unflushed_packed_tail.load(Ordering::Acquire) {
+                self.sync_dirty_packed_tail()?;
             }
 
             let total_pages = all_blocks.len();
@@ -2191,35 +2666,73 @@ impl KeyValueIO for FileIO {
                     let prep_us = t_prep.elapsed().as_secs_f64() * 1_000_000.0;
                     let aligned_ref: &[AlignedPage] = &aligned;
                     let wait_res = pool.submit_streaming(&mut cbs, |evs| {
-                        for ev in evs {
-                            let pi = ev.data as usize;
-                            let p_idx = page_to_posting[pi] as usize;
-                            rem_pages[p_idx] -= 1;
-                            if rem_pages[p_idx] == 0 && !checksum_err {
-                                let p = &pending[p_idx];
-                                let slice: &[u8] = if p.num_pages == 1 {
-                                    &aligned_ref[p.first_page].0[..p.stored_size]
+                        let mut complete_posting = |p_idx: usize| {
+                            if checksum_err {
+                                return;
+                            }
+                            let p = &pending[p_idx];
+                            let slice: &[u8] = if p.num_pages == 1 {
+                                let slot = if any_shared_tail {
+                                    posting_slots[p.first_page] as usize
                                 } else {
-                                    if contig_scratch.len() < p.stored_size {
-                                        contig_scratch.resize(p.stored_size, 0);
-                                    }
-                                    let mut off = 0usize;
-                                    for page_i in 0..p.num_pages {
-                                        let clen = (p.stored_size - off).min(PAGE_SIZE);
-                                        contig_scratch[off..off + clen].copy_from_slice(
-                                            &aligned_ref[p.first_page + page_i].0[..clen],
-                                        );
-                                        off += clen;
-                                    }
-                                    &contig_scratch[..p.stored_size]
+                                    p.first_page
                                 };
-                                if self.checksum_in_multiget
-                                    && !self.validate_checksum(slice, p.checksum)
-                                {
-                                    checksum_err = true;
-                                    continue;
+                                &aligned_ref[slot].0[p.tail_offset..p.tail_offset + p.stored_size]
+                            } else {
+                                if contig_scratch.len() < p.stored_size {
+                                    contig_scratch.resize(p.stored_size, 0);
                                 }
-                                on_posting(p.key_idx, slice);
+                                let mut off = 0usize;
+                                for page_i in 0..p.num_pages {
+                                    let slot = if any_shared_tail {
+                                        posting_slots[p.first_page + page_i] as usize
+                                    } else {
+                                        p.first_page + page_i
+                                    };
+                                    let is_last = page_i + 1 == p.num_pages;
+                                    let src_start = if is_last { p.tail_offset } else { 0 };
+                                    let clen = if is_last {
+                                        p.stored_size - off
+                                    } else {
+                                        PAGE_SIZE
+                                    };
+                                    contig_scratch[off..off + clen].copy_from_slice(
+                                        &aligned_ref[slot].0[src_start..src_start + clen],
+                                    );
+                                    off += clen;
+                                }
+                                &contig_scratch[..p.stored_size]
+                            };
+                            if self.checksum_in_multiget
+                                && !self.validate_checksum(slice, p.checksum)
+                            {
+                                checksum_err = true;
+                                return;
+                            }
+                            on_posting(p.key_idx, slice);
+                        };
+
+                        if !any_shared_tail {
+                            for ev in evs {
+                                let pi = ev.data as usize;
+                                let p_idx = page_to_posting[pi] as usize;
+                                rem_pages[p_idx] -= 1;
+                                if rem_pages[p_idx] == 0 {
+                                    complete_posting(p_idx);
+                                }
+                            }
+                        } else {
+                            for ev in evs {
+                                let pi = ev.data as usize;
+                                let mut w = slot_head_waiter[pi];
+                                while w != u32::MAX {
+                                    let p_idx = waiter_posting[w as usize] as usize;
+                                    rem_pages[p_idx] -= 1;
+                                    if rem_pages[p_idx] == 0 {
+                                        complete_posting(p_idx);
+                                    }
+                                    w = waiter_next[w as usize];
+                                }
                             }
                         }
                     });
@@ -2238,16 +2751,32 @@ impl KeyValueIO for FileIO {
                     let w_us = t_prep.elapsed().as_secs_f64() * 1_000_000.0;
                     for p in &pending {
                         let slice: &[u8] = if p.num_pages == 1 {
-                            &aligned[p.first_page].0[..p.stored_size]
+                            let slot = if any_shared_tail {
+                                posting_slots[p.first_page] as usize
+                            } else {
+                                p.first_page
+                            };
+                            &aligned[slot].0[p.tail_offset..p.tail_offset + p.stored_size]
                         } else {
                             if contig_scratch.len() < p.stored_size {
                                 contig_scratch.resize(p.stored_size, 0);
                             }
                             let mut off = 0usize;
                             for page_i in 0..p.num_pages {
-                                let clen = (p.stored_size - off).min(PAGE_SIZE);
+                                let slot = if any_shared_tail {
+                                    posting_slots[p.first_page + page_i] as usize
+                                } else {
+                                    p.first_page + page_i
+                                };
+                                let is_last = page_i + 1 == p.num_pages;
+                                let src_start = if is_last { p.tail_offset } else { 0 };
+                                let clen = if is_last {
+                                    p.stored_size - off
+                                } else {
+                                    PAGE_SIZE
+                                };
                                 contig_scratch[off..off + clen]
-                                    .copy_from_slice(&aligned[p.first_page + page_i].0[..clen]);
+                                    .copy_from_slice(&aligned[slot].0[src_start..src_start + clen]);
                                 off += clen;
                             }
                             &contig_scratch[..p.stored_size]
@@ -2278,16 +2807,33 @@ impl KeyValueIO for FileIO {
                 let w_us = t_io.elapsed().as_secs_f64() * 1_000_000.0;
                 for p in &pending {
                     let slice: &[u8] = if p.num_pages == 1 {
-                        &aligned[p.first_page].0[..p.stored_size]
+                        let slot = if any_shared_tail {
+                            posting_slots[p.first_page] as usize
+                        } else {
+                            p.first_page
+                        };
+                        &aligned[slot].0[p.tail_offset..p.tail_offset + p.stored_size]
                     } else {
                         if contig_scratch.len() < p.stored_size {
                             contig_scratch.resize(p.stored_size, 0);
                         }
                         let mut off = 0usize;
                         for page_i in 0..p.num_pages {
-                            let clen = (p.stored_size - off).min(PAGE_SIZE);
-                            contig_scratch[off..off + clen]
-                                .copy_from_slice(&aligned[p.first_page + page_i].0[..clen]);
+                            let slot = if any_shared_tail {
+                                posting_slots[p.first_page + page_i] as usize
+                            } else {
+                                p.first_page + page_i
+                            };
+                            let is_last = page_i + 1 == p.num_pages;
+                            let src_start = if is_last { p.tail_offset } else { 0 };
+                            let clen = if is_last {
+                                p.stored_size - off
+                            } else {
+                                PAGE_SIZE
+                            };
+                            contig_scratch[off..off + clen].copy_from_slice(
+                                &aligned[slot].0[src_start..src_start + clen],
+                            );
                             off += clen;
                         }
                         &contig_scratch[..p.stored_size]
@@ -2373,10 +2919,20 @@ impl KeyValueIO for FileIO {
         let alloc_count = new_total_blocks - old_full_blocks;
 
         if tail_bytes_len != 0 {
+            if old_entry.shared_tail && self.has_unflushed_packed_tail.load(Ordering::Acquire) {
+                self.sync_dirty_packed_tail()?;
+            }
             let old_partial_blk = old_entry.blocks[old_full_blocks];
-            let mut tail_and_append = self
+            let toff = if old_entry.shared_tail {
+                old_entry.tail_offset as usize
+            } else {
+                0
+            };
+            let raw_tail = self
                 .block_controller
-                .read_blocks(&[old_partial_blk], tail_bytes_len)?;
+                .read_blocks(&[old_partial_blk], toff + tail_bytes_len)?;
+            let mut tail_and_append = Vec::with_capacity(tail_bytes_len + value.len());
+            tail_and_append.extend_from_slice(&raw_tail[toff..toff + tail_bytes_len]);
             tail_and_append.extend_from_slice(value);
 
             let added_blocks = self.block_controller.get_blocks(alloc_count)?;
@@ -2397,6 +2953,8 @@ impl KeyValueIO for FileIO {
                 PostingMapping {
                     stored_size: new_size,
                     checksum: new_checksum,
+                    tail_offset: 0,
+                    shared_tail: false,
                     blocks: new_blocks,
                 },
             );
@@ -2417,6 +2975,8 @@ impl KeyValueIO for FileIO {
                 PostingMapping {
                     stored_size: new_size,
                     checksum: new_checksum,
+                    tail_offset: 0,
+                    shared_tail: false,
                     blocks: new_blocks,
                 },
             );
@@ -2443,6 +3003,254 @@ impl KeyValueIO for FileIO {
         };
         self.block_controller.release_blocks(&old_entry.blocks);
         Ok(())
+    }
+
+    fn put_packed_batch(
+        &self,
+        keys: &[SizeType],
+        values: &[Vec<u8>],
+        timeout: Duration,
+    ) -> SptagResult<()> {
+        self.check_available()?;
+        if keys.len() != values.len() {
+            return Err(ErrorCode::FailedParseValue);
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+        if self.enable_compression {
+            for (k, v) in keys.iter().zip(values.iter()) {
+                self.put(*k, v, timeout)?;
+            }
+            return Ok(());
+        }
+
+        let max_allowed_blocks = self.max_blocks_per_posting();
+        let est_pages: usize = values.iter().map(|v| v.len().div_ceil(PAGE_SIZE)).sum();
+        let mut write_blks: Vec<AddressType> = Vec::with_capacity(est_pages);
+        let mut write_bytes: Vec<u8> = Vec::with_capacity(est_pages * PAGE_SIZE);
+        let mut sealed_bin_pins: Vec<AddressType> = Vec::new();
+        let mut staged: Vec<(usize, SizeType, PostingMapping)> = Vec::with_capacity(keys.len());
+        let mut max_blks_seen = 0usize;
+        let mut counted_in_flight = false;
+
+        let stage_res: SptagResult<()> = (|| {
+            for (idx, (&key, data)) in keys.iter().zip(values.iter()).enumerate() {
+                let checksum = self.calc_checksum(data);
+                if data.is_empty() {
+                    staged.push((
+                        idx,
+                        key,
+                        PostingMapping {
+                            stored_size: 0,
+                            checksum,
+                            tail_offset: 0,
+                            shared_tail: false,
+                            blocks: Vec::new(),
+                        },
+                    ));
+                    continue;
+                }
+
+                let num_blocks = data.len().div_ceil(PAGE_SIZE);
+                let _ = max_allowed_blocks;
+                let full_pages = data.len() / PAGE_SIZE;
+                let tail_len = data.len() % PAGE_SIZE;
+                let mut entry_blocks = Vec::with_capacity(num_blocks);
+
+                if full_pages > 0 {
+                    let full_blks = self.block_controller.get_blocks(full_pages)?;
+                    write_blks.extend_from_slice(&full_blks);
+                    write_bytes.extend_from_slice(&data[..full_pages * PAGE_SIZE]);
+                    entry_blocks.extend_from_slice(&full_blks);
+                }
+
+                let (tail_offset, shared_tail) = if tail_len == 0 {
+                    (0u16, false)
+                } else if PAGE_SIZE - tail_len < MIN_TAIL_SHARE_SLACK {
+                    // Nearly full page: allocate dedicated block directly without touching `packed_tail`.
+                    let dedicated_blk = match self.block_controller.get_blocks(1) {
+                        Ok(v) => v[0],
+                        Err(err) => {
+                            self.block_controller.release_blocks(&entry_blocks);
+                            return Err(err);
+                        }
+                    };
+                    let start_off = write_bytes.len();
+                    write_bytes.resize(start_off + PAGE_SIZE, 0);
+                    write_bytes[start_off..start_off + tail_len]
+                        .copy_from_slice(&data[full_pages * PAGE_SIZE..]);
+                    write_blks.push(dedicated_blk);
+                    entry_blocks.push(dedicated_blk);
+                    (0u16, false)
+                } else {
+                    // Best-Fit sub-page bin packing across up to 64 open tail pages (zero straddling!).
+                    let tail_slice = &data[full_pages * PAGE_SIZE..];
+                    let pack_res: SptagResult<(AddressType, u16)> = (|| {
+                        let mut st = self.packed_tail.lock();
+                        let mut best_bi: Option<usize> = None;
+                        let mut best_rem = usize::MAX;
+                        for (bi, bin) in st.bins.iter().enumerate() {
+                            let rem = PAGE_SIZE - bin.used;
+                            if rem >= tail_len && bin.owners < 254 && rem - tail_len < best_rem {
+                                best_rem = rem - tail_len;
+                                best_bi = Some(bi);
+                                if best_rem == 0 {
+                                    break;
+                                }
+                            }
+                        }
+
+                        let bi = if let Some(found) = best_bi {
+                            found
+                        } else {
+                            if st.bins.len() >= MAX_OPEN_TAIL_BINS {
+                                let ev_bi = st
+                                    .bins
+                                    .iter()
+                                    .enumerate()
+                                    .max_by_key(|(_, b)| b.used)
+                                    .map(|(i, _)| i)
+                                    .unwrap();
+                                let ev = st.bins.swap_remove(ev_bi);
+                                if ev.dirty && ev.used > 0 {
+                                    if !counted_in_flight {
+                                        counted_in_flight = true;
+                                        self.in_flight_packed_writes
+                                            .fetch_add(1, Ordering::AcqRel);
+                                    }
+                                    self.has_unflushed_packed_tail
+                                        .store(true, Ordering::Release);
+                                    write_blks.push(ev.blk);
+                                    write_bytes.extend_from_slice(&ev.page);
+                                }
+                                sealed_bin_pins.push(ev.blk);
+                            }
+                            let new_blk = self.block_controller.get_blocks(1)?[0];
+                            if (new_blk & !PACKED_BLK_ID_MASK) != 0 {
+                                self.block_controller.release_blocks(&[new_blk]);
+                                return Err(ErrorCode::BlockIDError);
+                            }
+                            st.bins.push(TailBin {
+                                blk: new_blk,
+                                used: 0,
+                                owners: 0,
+                                dirty: false,
+                                page: vec![0u8; PAGE_SIZE],
+                            });
+                            st.bins.len() - 1
+                        };
+
+                        let bin_blk = st.bins[bi].blk;
+                        self.block_controller.retain_block(bin_blk)?;
+
+                        let bin = &mut st.bins[bi];
+                        let toff = bin.used as u16;
+                        bin.page[bin.used..bin.used + tail_len].copy_from_slice(tail_slice);
+                        bin.used += tail_len;
+                        bin.owners += 1;
+                        bin.dirty = true;
+
+                        if PAGE_SIZE - bin.used < MIN_TAIL_SHARE_SLACK || bin.owners >= 254 {
+                            let full_bin = st.bins.swap_remove(bi);
+                            if !counted_in_flight {
+                                counted_in_flight = true;
+                                self.in_flight_packed_writes.fetch_add(1, Ordering::AcqRel);
+                            }
+                            self.has_unflushed_packed_tail.store(true, Ordering::Release);
+                            write_blks.push(full_bin.blk);
+                            write_bytes.extend_from_slice(&full_bin.page);
+                            sealed_bin_pins.push(full_bin.blk);
+                        } else {
+                            self.has_unflushed_packed_tail.store(true, Ordering::Release);
+                        }
+                        Ok((bin_blk, toff))
+                    })();
+
+                    match pack_res {
+                        Ok((tail_blk, toff)) => {
+                            entry_blocks.push(tail_blk);
+                            (toff, true)
+                        }
+                        Err(err) => {
+                            self.block_controller.release_blocks(&entry_blocks);
+                            return Err(err);
+                        }
+                    }
+                };
+
+                if entry_blocks.len() > max_blks_seen {
+                    max_blks_seen = entry_blocks.len();
+                }
+
+                staged.push((
+                    idx,
+                    key,
+                    PostingMapping {
+                        stored_size: data.len(),
+                        checksum,
+                        tail_offset,
+                        shared_tail,
+                        blocks: entry_blocks,
+                    },
+                ));
+            }
+            Ok(())
+        })();
+
+        let write_res = match stage_res {
+            Ok(()) if !write_blks.is_empty() => {
+                if !counted_in_flight {
+                    self.in_flight_packed_writes.fetch_add(1, Ordering::AcqRel);
+                }
+                let r = self.block_controller.write_blocks(&write_blks, &write_bytes);
+                self.in_flight_packed_writes.fetch_sub(1, Ordering::AcqRel);
+                counted_in_flight = false;
+                r
+            }
+            other => other,
+        };
+        if counted_in_flight {
+            self.in_flight_packed_writes.fetch_sub(1, Ordering::AcqRel);
+        }
+
+        if let Err(err) = write_res {
+            for (_, _, m) in staged {
+                self.block_controller.release_blocks(&m.blocks);
+            }
+            if !sealed_bin_pins.is_empty() {
+                self.block_controller.release_blocks(&sealed_bin_pins);
+            }
+            return Err(err);
+        }
+
+        if !sealed_bin_pins.is_empty() {
+            self.block_controller.release_blocks(&sealed_bin_pins);
+        }
+
+        if max_blks_seen + 1 > *self.block_limit.read() {
+            let mut bl = self.block_limit.write();
+            if max_blks_seen + 1 > *bl {
+                *bl = max_blks_seen + 1;
+            }
+        }
+
+        for (idx, key, new_entry) in staged {
+            let lock = self.key_locks.get(key);
+            let _wg = lock.write();
+            if let Some(old_entry) = self.mapping.insert(key, new_entry) {
+                self.block_controller.release_blocks(&old_entry.blocks);
+            }
+            if let Some(cache) = &self.cache {
+                cache.put(key, &values[idx]);
+            }
+        }
+        Ok(())
+    }
+
+    fn finalize_packed_static(&self) -> SptagResult<()> {
+        self.flush_packed_tail()?;
+        self.block_controller.shrink_trailing_free_blocks()
     }
 
     fn delete_str(&self, key: &str, _timeout: Duration) -> SptagResult<()> {
