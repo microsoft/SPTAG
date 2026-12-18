@@ -2690,6 +2690,192 @@ pub fn fastscan_accumulate_hacc(codes: &[u8], hc_lut: &[u8], accu_res: &mut [i32
     scalar::fastscan_accumulate_hacc(codes, hc_lut, accu_res, dim);
 }
 
+/// Pre-permuted 15-bit (`128 * hi + lo`) query representation for register-pinned AVX-512
+/// `VPMADDUBSW` batch scoring of 256D `2-bit` and `4-bit` RaBitQ global IP codewords without disk repacking.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub struct FastIpQuery256 {
+    pub hi_planes: [[i8; 64]; 4],
+    pub lo_planes: [[i8; 64]; 4],
+    pub inv_scale: f32,
+    pub k1_scaled: f32,
+    pub neg_centroid_dot: f32,
+    pub packed_bytes: usize,
+    pub bits: u8,
+}
+
+impl FastIpQuery256 {
+    pub fn from_adc_buffer(adc_buf: &[u8], padded_dim: usize, bits: u8) -> Option<Self> {
+        if padded_dim != 256 || !matches!(bits, 2 | 4) {
+            return None;
+        }
+        // Global IP ADC buffer layout: 256 f32s (1024B) + 2 query factors (8B) + 1 IP factor (4B) = 1036B
+        if adc_buf.len() < 1036 {
+            return None;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if !cpu_features().has_avx512() {
+            return None;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            return None;
+        }
+
+        let mut q_f32 = [0.0_f32; 256];
+        for i in 0..256 {
+            let off = i * 4;
+            q_f32[i] = f32::from_le_bytes([
+                adc_buf[off],
+                adc_buf[off + 1],
+                adc_buf[off + 2],
+                adc_buf[off + 3],
+            ]);
+        }
+        let k1xsumq = f32::from_le_bytes([
+            adc_buf[1028],
+            adc_buf[1029],
+            adc_buf[1030],
+            adc_buf[1031],
+        ]);
+        let centroid_dot = f32::from_le_bytes([
+            adc_buf[1032],
+            adc_buf[1033],
+            adc_buf[1034],
+            adc_buf[1035],
+        ]);
+
+        let max_abs = q_f32.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
+        let mut hi_raw = [0i8; 256];
+        let mut lo_raw = [0i8; 256];
+        let inv_scale = if max_abs > 1e-30 {
+            let scale = 16256.0_f32 / max_abs;
+            for d in 0..256 {
+                let qi = (q_f32[d] * scale).round().clamp(-16256.0, 16256.0) as i32;
+                hi_raw[d] = qi.div_euclid(128) as i8;
+                lo_raw[d] = qi.rem_euclid(128) as i8;
+            }
+            1.0_f32 / scale
+        } else {
+            0.0_f32
+        };
+
+        let mut hi_planes = [[0i8; 64]; 4];
+        let mut lo_planes = [[0i8; 64]; 4];
+        if bits == 2 {
+            for sub in 0..4 {
+                let blk = sub * 64;
+                for lane in 0..16 {
+                    hi_planes[0][sub * 16 + lane] = hi_raw[blk + lane];
+                    hi_planes[1][sub * 16 + lane] = hi_raw[blk + 16 + lane];
+                    hi_planes[2][sub * 16 + lane] = hi_raw[blk + 32 + lane];
+                    hi_planes[3][sub * 16 + lane] = hi_raw[blk + 48 + lane];
+
+                    lo_planes[0][sub * 16 + lane] = lo_raw[blk + lane];
+                    lo_planes[1][sub * 16 + lane] = lo_raw[blk + 16 + lane];
+                    lo_planes[2][sub * 16 + lane] = lo_raw[blk + 32 + lane];
+                    lo_planes[3][sub * 16 + lane] = lo_raw[blk + 48 + lane];
+                }
+            }
+        } else {
+            for sub8 in 0..8 {
+                let j0 = sub8 * 16;
+                let j1 = 128 + sub8 * 16;
+                for k in 0..8 {
+                    hi_planes[0][sub8 * 8 + k] = hi_raw[j0 + k];
+                    hi_planes[1][sub8 * 8 + k] = hi_raw[j0 + 8 + k];
+                    hi_planes[2][sub8 * 8 + k] = hi_raw[j1 + k];
+                    hi_planes[3][sub8 * 8 + k] = hi_raw[j1 + 8 + k];
+
+                    lo_planes[0][sub8 * 8 + k] = lo_raw[j0 + k];
+                    lo_planes[1][sub8 * 8 + k] = lo_raw[j0 + 8 + k];
+                    lo_planes[2][sub8 * 8 + k] = lo_raw[j1 + k];
+                    lo_planes[3][sub8 * 8 + k] = lo_raw[j1 + 8 + k];
+                }
+            }
+        }
+
+        let bit_scale = ((1u32 << bits) - 1) as f32;
+        Some(Self {
+            hi_planes,
+            lo_planes,
+            inv_scale,
+            k1_scaled: k1xsumq * bit_scale,
+            neg_centroid_dot: -centroid_dot,
+            packed_bytes: (256 * (bits as usize)) / 8,
+            bits,
+        })
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw")]
+    pub unsafe fn score_code_avx512(&self, stored_code: &[u8]) -> f32 {
+        use std::arch::x86_64::*;
+        let c_ptr = stored_code.as_ptr();
+        let zhi0 = _mm512_loadu_si512(self.hi_planes[0].as_ptr() as *const __m512i);
+        let zhi1 = _mm512_loadu_si512(self.hi_planes[1].as_ptr() as *const __m512i);
+        let zhi2 = _mm512_loadu_si512(self.hi_planes[2].as_ptr() as *const __m512i);
+        let zhi3 = _mm512_loadu_si512(self.hi_planes[3].as_ptr() as *const __m512i);
+        let zlo0 = _mm512_loadu_si512(self.lo_planes[0].as_ptr() as *const __m512i);
+        let zlo1 = _mm512_loadu_si512(self.lo_planes[1].as_ptr() as *const __m512i);
+        let zlo2 = _mm512_loadu_si512(self.lo_planes[2].as_ptr() as *const __m512i);
+        let zlo3 = _mm512_loadu_si512(self.lo_planes[3].as_ptr() as *const __m512i);
+        let ones16 = _mm512_set1_epi16(1);
+
+        let (c0, c1, c2, c3) = if self.bits == 2 {
+            let m03 = _mm512_set1_epi8(0x03);
+            let zc = _mm512_loadu_si512(c_ptr as *const __m512i);
+            (
+                _mm512_and_si512(zc, m03),
+                _mm512_and_si512(_mm512_srli_epi16(zc, 2), m03),
+                _mm512_and_si512(_mm512_srli_epi16(zc, 4), m03),
+                _mm512_and_si512(_mm512_srli_epi16(zc, 6), m03),
+            )
+        } else {
+            let m0f = _mm512_set1_epi8(0x0F);
+            let zc0 = _mm512_loadu_si512(c_ptr as *const __m512i);
+            let zc1 = _mm512_loadu_si512(c_ptr.add(64) as *const __m512i);
+            (
+                _mm512_and_si512(zc0, m0f),
+                _mm512_and_si512(_mm512_srli_epi16(zc0, 4), m0f),
+                _mm512_and_si512(zc1, m0f),
+                _mm512_and_si512(_mm512_srli_epi16(zc1, 4), m0f),
+            )
+        };
+
+        let hi16 = _mm512_add_epi16(
+            _mm512_add_epi16(
+                _mm512_maddubs_epi16(c0, zhi0),
+                _mm512_maddubs_epi16(c1, zhi1),
+            ),
+            _mm512_add_epi16(
+                _mm512_maddubs_epi16(c2, zhi2),
+                _mm512_maddubs_epi16(c3, zhi3),
+            ),
+        );
+        let lo16 = _mm512_add_epi16(
+            _mm512_add_epi16(
+                _mm512_maddubs_epi16(c0, zlo0),
+                _mm512_maddubs_epi16(c1, zlo1),
+            ),
+            _mm512_add_epi16(
+                _mm512_maddubs_epi16(c2, zlo2),
+                _mm512_maddubs_epi16(c3, zlo3),
+            ),
+        );
+        let hi32 = _mm512_madd_epi16(hi16, ones16);
+        let lo32 = _mm512_madd_epi16(lo16, ones16);
+        let tot32 = _mm512_add_epi32(_mm512_slli_epi32(hi32, 7), lo32);
+        let ip = (_mm512_reduce_add_epi32(tot32) as f32) * self.inv_scale;
+
+        let pb = self.packed_bytes;
+        let f_rescale = f32::from_bits((c_ptr.add(pb + 4) as *const u32).read_unaligned().to_le());
+        let ip_add = f32::from_bits((c_ptr.add(pb + 20) as *const u32).read_unaligned().to_le());
+        ip_add + self.neg_centroid_dot + (0.5_f32 * f_rescale) * (ip + self.k1_scaled)
+    }
+}
+
 // ----------------------------------------------------------------------------
 // Dispatched Orthogonal / FHT / Kac's Walk / Matrix Rotation Helpers
 // ----------------------------------------------------------------------------

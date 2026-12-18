@@ -1189,6 +1189,19 @@ impl<T: VectorElement> GraphIndexContext<T> for KdtInner<T> {
         compute_distance(x, y, method)
     }
 
+    #[inline]
+    fn dist_from_prepared_query(&self, prepared_x: &[u8], stored_y: &[T]) -> f32 {
+        let method = self.fast_dist_method();
+        if let Some(q) = self.fast_quantizer() {
+            let yb = bytemuck::cast_slice(stored_y);
+            return match method {
+                DistCalcMethod::L2 => q.l2_distance(prepared_x, yb),
+                _ => q.cosine_distance(prepared_x, yb),
+            };
+        }
+        compute_distance(bytemuck::cast_slice(prepared_x), stored_y, method)
+    }
+
     fn refine_search(&self, query: &mut QueryResult, search_deleted: bool) {
         let refine_mc = self.graph.config.read().max_check_for_refine_graph;
         let mut ws = self.rent_ws(query.result_num, None, refine_mc);

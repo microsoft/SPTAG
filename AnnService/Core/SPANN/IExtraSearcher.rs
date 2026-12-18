@@ -46,6 +46,9 @@ pub trait SpannParentOps: Send + Sync {
 
     fn top_index(&self) -> Option<Arc<dyn VectorIndex>>;
     fn set_top_index(&self, _idx: Option<Arc<dyn VectorIndex>>) {}
+    fn extra_layer_count(&self) -> usize {
+        1
+    }
     fn get_top_sample_bytes(&self, local_or_global_vid: SizeType, by_global_id: bool) -> Option<Vec<u8>>;
 
     fn contain_sample_in_layer(&self, vid: SizeType, layer: usize) -> bool;

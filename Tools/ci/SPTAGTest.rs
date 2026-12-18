@@ -10,9 +10,10 @@ use sptag::Core::Graph::MemMetadataSet;
 use sptag::Core::SPANN::stats::SEARCH_LATENCY_BREAKDOWN_LAYERS;
 use sptag::Core::SPANN::{SearchStats, SpannIndex, SpannParentOps};
 use sptag::Core::{
-    BasicVectorSet, DimensionType, DistCalcMethod, IniReader, MetadataSet, QueryResult, SizeType,
-    Storage, VectorElement, VectorIndex, VectorValueType,
+    BasicVectorSet, DimensionType, DistCalcMethod, IQuantizer, IniReader, MetadataSet, QueryResult,
+    SizeType, Storage, VectorElement, VectorIndex, VectorValueType,
 };
+use sptag::Quantizer::load_quantizer_from_file;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -169,6 +170,7 @@ fn evaluate_batch_recall(
     search_k: usize,
     batch: usize,
     total_batches: usize,
+    id_only_match: bool,
 ) -> f64 {
     let queries = results.len();
     if queries == 0 || top_k == 0 {
@@ -182,7 +184,7 @@ fn evaluate_batch_recall(
         return 0.0;
     }
     let id_slice: &[SizeType] = bytemuck::cast_slice(&truth.data()[..id_bytes]);
-    let dist_slice_opt: Option<&[f32]> = if truth.data().len() >= id_bytes * 2 {
+    let dist_slice_opt: Option<&[f32]> = if !id_only_match && truth.data().len() >= id_bytes * 2 {
         Some(bytemuck::cast_slice(&truth.data()[id_bytes..id_bytes * 2]))
     } else {
         None
@@ -201,7 +203,8 @@ fn evaluate_batch_recall(
             for r in qr.results.iter().take(check_l) {
                 if r.vid >= 0
                     && (r.vid == truth_vid
-                        || (truth_dist - r.dist).abs() <= eps * (truth_dist.abs() + eps))
+                        || (!id_only_match
+                            && (truth_dist - r.dist).abs() <= eps * (truth_dist.abs() + eps)))
                 {
                     hits += 1;
                     break;
@@ -305,11 +308,430 @@ fn generate_phase_truth<T: VectorElement>(
         .map_err(|e| format!("Failed to build truth BasicVectorSet: {e:?}"))
 }
 
+#[cfg(target_os = "linux")]
+#[repr(C, align(4096))]
+#[derive(Clone, Copy)]
+struct Aligned4KPage([u8; 4096]);
+
+#[cfg(target_os = "linux")]
+struct DirectForwardReranker {
+    fd: std::os::unix::io::RawFd,
+    dim: usize,
+    elem_bytes: usize,
+    val_type: VectorValueType,
+    raw_queries: Vec<u8>,
+    num_queries: usize,
+    use_l2: bool,
+}
+
+#[cfg(not(target_os = "linux"))]
+struct DirectForwardReranker;
+
+#[cfg(target_os = "linux")]
+impl Drop for DirectForwardReranker {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe {
+                let _ = libc::close(self.fd);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct ThreadAioRerankScratch {
+    ctx: libc::c_ulong,
+    pages: Vec<Aligned4KPage>,
+    vec_buf: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+impl ThreadAioRerankScratch {
+    fn new(max_pages: usize) -> Self {
+        let mut ctx: libc::c_ulong = 0;
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_io_setup,
+                max_pages as libc::c_uint,
+                &mut ctx as *mut libc::c_ulong,
+            )
+        };
+        if ret < 0 {
+            ctx = 0;
+        }
+        Self {
+            ctx,
+            pages: vec![Aligned4KPage([0u8; 4096]); max_pages],
+            vec_buf: Vec::new(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ThreadAioRerankScratch {
+    fn drop(&mut self) {
+        if self.ctx != 0 {
+            unsafe {
+                let _ = libc::syscall(libc::SYS_io_destroy, self.ctx);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DirectForwardReranker {
+    fn open(
+        forward_path: &str,
+        raw_query_path: &str,
+        expected_dim: usize,
+        max_q: usize,
+        val_type: VectorValueType,
+        use_l2: bool,
+    ) -> Result<Self, String> {
+        use std::ffi::CString;
+        let elem_bytes = match val_type {
+            VectorValueType::Int8 | VectorValueType::UInt8 => 1usize,
+            VectorValueType::Int16 => 2usize,
+            VectorValueType::Float => 4usize,
+            VectorValueType::Undefined => {
+                return Err("Invalid ForwardValueType Undefined".to_string());
+            }
+        };
+        let c_path = CString::new(forward_path).map_err(|e| e.to_string())?;
+        let mut fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_DIRECT) };
+        let used_odirect = fd >= 0;
+        if fd < 0 {
+            fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY) };
+        }
+        if fd < 0 {
+            return Err(format!("Failed to open ForwardVectorPath {forward_path}"));
+        }
+
+        let q_vs = BasicVectorSet::load_range(
+            Path::new(raw_query_path),
+            val_type,
+            0,
+            max_q as SizeType,
+        )
+        .map_err(|e| format!("Failed to load RawQueryPath {raw_query_path}: {e:?}"))?;
+        let q_dim = q_vs.dimension() as usize;
+        if q_dim != expected_dim {
+            unsafe {
+                let _ = libc::close(fd);
+            }
+            return Err(format!("RawQueryPath dim mismatch: {q_dim} != {expected_dim}"));
+        }
+        let q_cnt = q_vs.count().max(0) as usize;
+        let row_bytes = expected_dim * elem_bytes;
+        println!(
+            "[ForwardReranker] Opened {forward_path} (O_DIRECT={used_odirect}, queries={q_cnt}, dim={expected_dim}, type={val_type:?}, use_l2={use_l2})"
+        );
+        Ok(Self {
+            fd,
+            dim: expected_dim,
+            elem_bytes,
+            val_type,
+            raw_queries: q_vs.data()[..q_cnt * row_bytes].to_vec(),
+            num_queries: q_cnt,
+            use_l2,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn rerank_query_into_top_k(
+        &self,
+        q_idx: usize,
+        qr: &mut QueryResult,
+        search_k: usize,
+        top_k: usize,
+        scratch: &mut ThreadAioRerankScratch,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct IoEvent {
+            data: u64,
+            obj: u64,
+            res: i64,
+            res2: i64,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct IoCb {
+            aio_data: u64,
+            aio_key: u32,
+            aio_rw_flags: i32,
+            aio_lio_opcode: u16,
+            aio_reqprio: i16,
+            aio_fildes: u32,
+            aio_buf: u64,
+            aio_nbytes: u64,
+            aio_offset: i64,
+            aio_reserved2: u64,
+            aio_flags: u32,
+            aio_resfd: u32,
+        }
+
+        if q_idx >= self.num_queries {
+            return;
+        }
+        let vec_bytes = self.dim * self.elem_bytes;
+        if vec_bytes == 0 {
+            return;
+        }
+        let q_bytes = &self.raw_queries[q_idx * vec_bytes..(q_idx + 1) * vec_bytes];
+        let take_n = search_k.min(qr.results.len());
+        let mut cands: Vec<i32> = Vec::with_capacity(take_n);
+        for r in &qr.results[..take_n] {
+            if r.vid >= 0 {
+                cands.push(r.vid);
+            }
+        }
+        if cands.is_empty() {
+            return;
+        }
+
+        let pages_per_vec = (vec_bytes / 4096) + 2;
+        let mut page_offsets: Vec<u64> = Vec::with_capacity(cands.len() * pages_per_vec);
+        for &vid in &cands {
+            let start_off = 8u64 + (vid as u64) * (vec_bytes as u64);
+            let end_off = start_off + (vec_bytes as u64);
+            let p0 = start_off & !4095u64;
+            let p1 = (end_off - 1) & !4095u64;
+            let mut p = p0;
+            while p <= p1 {
+                page_offsets.push(p);
+                p += 4096;
+            }
+        }
+        page_offsets.sort_unstable();
+        page_offsets.dedup();
+        if page_offsets.len() > scratch.pages.len() {
+            scratch.pages.resize(page_offsets.len(), Aligned4KPage([0u8; 4096]));
+        }
+
+        let n_pages = page_offsets.len();
+        let mut aio_ok = false;
+        if scratch.ctx != 0 && n_pages <= scratch.pages.len() {
+            let mut cbs: Vec<IoCb> = Vec::with_capacity(n_pages);
+            for (pi, &poff) in page_offsets.iter().enumerate() {
+                cbs.push(IoCb {
+                    aio_data: pi as u64,
+                    aio_key: 0,
+                    aio_rw_flags: 0,
+                    aio_lio_opcode: 0, // IOCB_CMD_PREAD
+                    aio_reqprio: 0,
+                    aio_fildes: self.fd as u32,
+                    aio_buf: scratch.pages[pi].0.as_mut_ptr() as u64,
+                    aio_nbytes: 4096,
+                    aio_offset: poff as i64,
+                    aio_reserved2: 0,
+                    aio_flags: 0,
+                    aio_resfd: 0,
+                });
+            }
+            let mut ptrs: Vec<*mut IoCb> = cbs.iter_mut().map(|c| c as *mut IoCb).collect();
+            let mut submitted = 0usize;
+            while submitted < n_pages {
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_io_submit,
+                        scratch.ctx,
+                        (n_pages - submitted) as libc::c_long,
+                        ptrs[submitted..].as_mut_ptr(),
+                    )
+                };
+                if rc > 0 {
+                    submitted += rc as usize;
+                } else if rc < 0 && unsafe { *libc::__errno_location() } == libc::EINTR {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            let mut events = vec![
+                IoEvent {
+                    data: 0,
+                    obj: 0,
+                    res: 0,
+                    res2: 0
+                };
+                submitted
+            ];
+            let mut done = 0usize;
+            while done < submitted {
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_io_getevents,
+                        scratch.ctx,
+                        (submitted - done) as libc::c_long,
+                        (submitted - done) as libc::c_long,
+                        events[done..].as_mut_ptr(),
+                        std::ptr::null::<libc::timespec>(),
+                    )
+                };
+                if rc >= 0 {
+                    if rc == 0 {
+                        break;
+                    }
+                    done += rc as usize;
+                } else if unsafe { *libc::__errno_location() } == libc::EINTR {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            aio_ok = submitted == n_pages
+                && done == n_pages
+                && events.iter().all(|e| e.res > 0);
+        }
+
+        if !aio_ok {
+            for (pi, &poff) in page_offsets.iter().enumerate() {
+                unsafe {
+                    let _ = libc::pread(
+                        self.fd,
+                        scratch.pages[pi].0.as_mut_ptr() as *mut libc::c_void,
+                        4096,
+                        poff as i64,
+                    );
+                }
+            }
+        }
+
+        let mut scored: Vec<(f32, i32)> = Vec::with_capacity(cands.len());
+        if scratch.vec_buf.len() < vec_bytes {
+            scratch.vec_buf.resize(vec_bytes, 0);
+        }
+        for &vid in &cands {
+            let start_off = 8u64 + (vid as u64) * (vec_bytes as u64);
+            let p0 = start_off & !4095u64;
+            let in_page = (start_off & 4095u64) as usize;
+            let idx0 = page_offsets.binary_search(&p0).unwrap();
+            let v_bytes: &[u8] = if in_page + vec_bytes <= 4096 {
+                &scratch.pages[idx0].0[in_page..in_page + vec_bytes]
+            } else {
+                let mut copied = 0usize;
+                let mut cur_pi = idx0;
+                let mut cur_in = in_page;
+                while copied < vec_bytes {
+                    let take = (4096 - cur_in).min(vec_bytes - copied);
+                    scratch.vec_buf[copied..copied + take]
+                        .copy_from_slice(&scratch.pages[cur_pi].0[cur_in..cur_in + take]);
+                    copied += take;
+                    cur_pi += 1;
+                    cur_in = 0;
+                }
+                &scratch.vec_buf[..vec_bytes]
+            };
+
+            let dist: f32 = match self.val_type {
+                VectorValueType::Int8 => {
+                    let q_s: &[i8] = bytemuck::cast_slice(q_bytes);
+                    let v_s: &[i8] = bytemuck::cast_slice(v_bytes);
+                    if self.use_l2 {
+                        let mut acc: i64 = 0;
+                        for d in 0..self.dim {
+                            let diff = (q_s[d] as i64) - (v_s[d] as i64);
+                            acc += diff * diff;
+                        }
+                        acc as f32
+                    } else {
+                        let mut dot: i64 = 0;
+                        for d in 0..self.dim {
+                            dot += (q_s[d] as i64) * (v_s[d] as i64);
+                        }
+                        16129.0_f32 - (dot as f32)
+                    }
+                }
+                VectorValueType::UInt8 => {
+                    if self.use_l2 {
+                        let mut acc: i64 = 0;
+                        for d in 0..self.dim {
+                            let diff = (q_bytes[d] as i64) - (v_bytes[d] as i64);
+                            acc += diff * diff;
+                        }
+                        acc as f32
+                    } else {
+                        let mut dot: i64 = 0;
+                        for d in 0..self.dim {
+                            dot += (q_bytes[d] as i64) * (v_bytes[d] as i64);
+                        }
+                        65025.0_f32 - (dot as f32)
+                    }
+                }
+                VectorValueType::Int16 => {
+                    let q_s: &[i16] = bytemuck::cast_slice(q_bytes);
+                    let v_s: &[i16] = bytemuck::cast_slice(v_bytes);
+                    if self.use_l2 {
+                        let mut acc: f64 = 0.0;
+                        for d in 0..self.dim {
+                            let diff = (q_s[d] as f64) - (v_s[d] as f64);
+                            acc += diff * diff;
+                        }
+                        acc as f32
+                    } else {
+                        let mut dot: f64 = 0.0;
+                        for d in 0..self.dim {
+                            dot += (q_s[d] as f64) * (v_s[d] as f64);
+                        }
+                        (32767.0_f64 * 32767.0_f64 - dot) as f32
+                    }
+                }
+                _ => {
+                    let q_s: &[f32] = bytemuck::cast_slice(q_bytes);
+                    let v_s: &[f32] = bytemuck::cast_slice(v_bytes);
+                    if self.use_l2 {
+                        let mut acc = 0.0_f32;
+                        for d in 0..self.dim {
+                            let diff = q_s[d] - v_s[d];
+                            acc += diff * diff;
+                        }
+                        acc
+                    } else {
+                        let mut dot = 0.0_f32;
+                        for d in 0..self.dim {
+                            dot += q_s[d] * v_s[d];
+                        }
+                        1.0_f32 - dot
+                    }
+                }
+            };
+            scored.push((dist, vid));
+        }
+
+        scored.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let keep = top_k.min(scored.len()).min(qr.results.len());
+        for i in 0..keep {
+            qr.results[i].vid = scored[i].1;
+            qr.results[i].dist = scored[i].0;
+        }
+        for i in keep..qr.results.len() {
+            qr.results[i].vid = -1;
+            qr.results[i].dist = f32::MAX;
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl DirectForwardReranker {
+    fn open(
+        _forward_path: &str,
+        _raw_query_path: &str,
+        _expected_dim: usize,
+        _max_q: usize,
+        _val_type: VectorValueType,
+        _use_l2: bool,
+    ) -> Result<Self, String> {
+        Err("ForwardVectorPath O_DIRECT+libaio reranker is only supported on Linux".to_string())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn benchmark_query_performance<T: VectorElement>(
     index: &SpannIndex<T>,
     queryset: &BasicVectorSet,
     truth_opt: Option<&BasicVectorSet>,
+    reranker_opt: Option<&DirectForwardReranker>,
     top_k: usize,
     search_k: usize,
     num_threads: usize,
@@ -325,25 +747,46 @@ fn benchmark_query_performance<T: VectorElement>(
         .collect();
     let mut search_stats: Vec<SearchStats> = vec![SearchStats::default(); q_count];
     let mut latencies = vec![0.0_f64; q_count];
+    let mut rerank_latencies = vec![0.0_f64; q_count];
 
     let worker_count = num_threads.max(1).min(q_count.max(1));
     let chunk_sz = q_count.div_ceil(worker_count).max(1);
 
     let batch_start = Instant::now();
     std::thread::scope(|s| {
-        for ((res_chunk, stat_chunk), lat_chunk) in results
+        for (c_idx, (((res_chunk, stat_chunk), lat_chunk), rr_chunk)) in results
             .chunks_mut(chunk_sz)
             .zip(search_stats.chunks_mut(chunk_sz))
             .zip(latencies.chunks_mut(chunk_sz))
+            .zip(rerank_latencies.chunks_mut(chunk_sz))
+            .enumerate()
         {
+            let q_base = c_idx * chunk_sz;
             s.spawn(move || {
-                for ((qr, st), lat) in res_chunk
+                #[cfg(target_os = "linux")]
+                let mut aio_scratch = if reranker_opt.is_some() {
+                    Some(ThreadAioRerankScratch::new((search_k * 2).max(64)))
+                } else {
+                    None
+                };
+                for (lq, (((qr, st), lat), rr_lat)) in res_chunk
                     .iter_mut()
                     .zip(stat_chunk.iter_mut())
                     .zip(lat_chunk.iter_mut())
+                    .zip(rr_chunk.iter_mut())
+                    .enumerate()
                 {
                     let t1 = Instant::now();
                     let _ = index.search_with_stats(qr, Some(st), false);
+                    #[cfg(target_os = "linux")]
+                    if let (Some(reranker), Some(ref mut scr)) = (reranker_opt, aio_scratch.as_mut())
+                    {
+                        let tr = Instant::now();
+                        reranker.rerank_query_into_top_k(q_base + lq, qr, search_k, top_k, scr);
+                        *rr_lat = tr.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = (q_base, lq, rr_lat, reranker_opt);
                     *lat = t1.elapsed().as_secs_f64() * 1000.0;
                 }
             });
@@ -458,23 +901,33 @@ fn benchmark_query_performance<T: VectorElement>(
     } else {
         match truth_opt {
             Some(truth) => {
+                let id_only = index.get_quantizer().is_some();
+                let eval_l = if reranker_opt.is_some() {
+                    top_k
+                } else {
+                    search_k
+                };
                 let r = evaluate_batch_recall(
                     &results,
                     truth,
                     top_k,
-                    search_k,
+                    eval_l,
                     batch_idx,
                     total_batches,
+                    id_only,
                 );
                 json!({
                     "recallAtK": r,
                     "k": top_k,
+                    "searchK": search_k,
+                    "reranked": reranker_opt.is_some(),
                     "numQueries": q_count,
                 })
             }
             None => Value::Null,
         }
     };
+    let rerank_summary = summarize_values(&rerank_latencies);
 
     json!({
         "numQueries": q_count,
@@ -491,6 +944,7 @@ fn benchmark_query_performance<T: VectorElement>(
             "versionMapMs": stat_summary_json(version_map_summary),
             "compMs": stat_summary_json(comp_summary),
             "setupMs": stat_summary_json(setup_summary),
+            "rerankMs": stat_summary_json(rerank_summary),
             "layers": Value::Object(layers_obj),
         },
         "recall": recall_val,
@@ -506,8 +960,25 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         if ty.is_dir() {
             copy_dir_recursive(&entry.path(), &dst_path)?;
         } else {
-            fs::copy(entry.path(), &dst_path)
+            let copied_bytes = fs::copy(entry.path(), &dst_path)
                 .map_err(|e| format!("copy {:?} -> {:?}: {e}", entry.path(), dst_path))?;
+            if copied_bytes >= (1 << 20) {
+                if let Ok(f) = File::open(&dst_path) {
+                    let _ = f.sync_data();
+                    #[cfg(target_os = "linux")]
+                    if copied_bytes >= (128 << 20) {
+                        unsafe {
+                            use std::os::unix::io::AsRawFd;
+                            let _ = libc::posix_fadvise(
+                                f.as_raw_fd(),
+                                0,
+                                0,
+                                libc::POSIX_FADV_DONTNEED,
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -595,6 +1066,70 @@ fn load_or_generate_dataset<T: VectorElement>(
     Ok((all_vecs, queries))
 }
 
+fn log_benchmark_search_summary(label: &str, res: &Value) {
+    let recall_str = res
+        .get("recall")
+        .and_then(|r| r.get("recallAtK"))
+        .and_then(|v| v.as_f64())
+        .map(|v| format!("{v:.4}"))
+        .unwrap_or_else(|| "n/a".to_string());
+    let mean = res.get("meanLatency").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let p50 = res.get("p50").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let p95 = res.get("p95").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let p99 = res.get("p99").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let qps = res.get("qps").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    println!(
+        "[Benchmark] {label}: Recall={recall_str} | Mean={mean:.2}ms P50={p50:.2}ms P95={p95:.2}ms P99={p99:.2}ms | QPS={qps:.1}"
+    );
+    let _ = std::io::stdout().flush();
+}
+
+fn write_benchmark_json_incremental(
+    output_file: &str,
+    config_json: &Value,
+    build_seconds: f64,
+    b0_r1: &Value,
+    b0_r2: &Value,
+    insert_batches_json: &Map<String, Value>,
+) -> Result<(), String> {
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let root_json = json!({
+        "timestamp": format!("{unix_secs}"),
+        "config": config_json,
+        "results": {
+            "build timeSeconds": build_seconds,
+            "benchmark0_query_before_insert": b0_r1,
+            "benchmark0b_query_before_insert_round2": b0_r2,
+            "benchmark1_insert": Value::Object(insert_batches_json.clone()),
+        }
+    });
+
+    let tmp_path = format!("{output_file}.tmp");
+    {
+        let mut out = BufWriter::new(
+            File::create(&tmp_path)
+                .map_err(|e| format!("Failed to create temp output JSON {tmp_path}: {e}"))?,
+        );
+        serde_json::to_writer_pretty(&mut out, &root_json).map_err(|e| e.to_string())?;
+        writeln!(&mut out).map_err(|e| e.to_string())?;
+        out.flush().map_err(|e| e.to_string())?;
+        if let Ok(inner) = out.into_inner() {
+            let _ = inner.sync_all();
+        }
+    }
+    if let Err(rename_err) = fs::rename(&tmp_path, output_file) {
+        fs::copy(&tmp_path, output_file).map_err(|e| {
+            format!("Failed to write output JSON {output_file} (rename err: {rename_err}): {e}")
+        })?;
+        let _ = fs::remove_file(&tmp_path);
+    }
+    Ok(())
+}
+
 fn run_benchmark_typed<T: VectorElement>(
     ini: &IniReader,
     output_file: &str,
@@ -612,6 +1147,46 @@ fn run_benchmark_typed<T: VectorElement>(
     let delete_vector_count = ini.get_parameter::<usize>("Benchmark", "DeleteVectorCount", 0);
     let batches = ini.get_parameter::<usize>("Benchmark", "BatchNum", 10).max(1);
     let top_k = ini.get_parameter::<usize>("Benchmark", "TopK", 5).max(1);
+    let quantizer_opt: Option<Arc<dyn IQuantizer>> = if !quantizer_path.is_empty() {
+        Some(
+            load_quantizer_from_file(Path::new(&quantizer_path))
+                .map_err(|e| format!("Failed to load QuantizerFilePath {quantizer_path}: {e:?}"))?
+                .ok_or_else(|| format!("Empty quantizer in {quantizer_path}"))?,
+        )
+    } else {
+        None
+    };
+    let default_search_k = if quantizer_opt.is_some() {
+        top_k * 4
+    } else {
+        top_k
+    };
+    let search_k = ini
+        .get_parameter::<usize>("Benchmark", "SearchK", default_search_k)
+        .max(top_k);
+    let vec_load_type = if quantizer_opt.is_some() {
+        // Probe header cols: if equal to quantizer.num_subvectors(), VectorPath holds pre-encoded UInt8 codes!
+        let mut is_encoded = false;
+        if let Ok(mut f) = File::open(&vector_path) {
+            use std::io::Read;
+            let mut hdr = [0u8; 8];
+            if f.read_exact(&mut hdr).is_ok() {
+                let cols = i32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                if let Some(ref q) = quantizer_opt {
+                    if cols == q.num_subvectors() && cols != dimension {
+                        is_encoded = true;
+                    }
+                }
+            }
+        }
+        if is_encoded {
+            VectorValueType::UInt8
+        } else {
+            T::VALUE_TYPE
+        }
+    } else {
+        T::VALUE_TYPE
+    };
     let default_threads = ini.get_parameter::<usize>("Benchmark", "NumThreads", 8);
     let num_search_threads =
         ini.get_parameter::<usize>("Benchmark", "NumSearchThreads", default_threads).max(1);
@@ -631,21 +1206,74 @@ fn run_benchmark_typed<T: VectorElement>(
     let layers = ini.get_parameter::<usize>("Benchmark", "Layers", 1).max(1);
     let dist_str = ini.get_parameter::<String>("Benchmark", "DistMethod", "L2".to_string());
     let dist_method = DistCalcMethod::from_str(&dist_str).unwrap_or(DistCalcMethod::L2);
-    let rebuild = ini.get_parameter::<bool>("Benchmark", "Rebuild", true)
-        || ini.get_parameter::<bool>("Benchmark", "RebuildSSDOnly", false);
+    let rebuild_full = ini.get_parameter::<bool>("Benchmark", "Rebuild", true);
+    let rebuild_ssd_only =
+        !rebuild_full && ini.get_parameter::<bool>("Benchmark", "RebuildSSDOnly", false);
+    let rebuild = rebuild_full || rebuild_ssd_only;
     let resume = ini.get_parameter::<i32>("Benchmark", "Resume", -1);
+    let forward_vector_path =
+        ini.get_parameter::<String>("Benchmark", "ForwardVectorPath", String::new());
+    let raw_query_path =
+        ini.get_parameter::<String>("Benchmark", "RawQueryPath", String::new());
+    let forward_vt_str =
+        ini.get_parameter::<String>("Benchmark", "ForwardValueType", "Int8".to_string());
+    let forward_val_type =
+        VectorValueType::from_str(&forward_vt_str).unwrap_or(VectorValueType::Int8);
+    let rerank_dist_str =
+        ini.get_parameter::<String>("Benchmark", "RerankDistMethod", dist_str.clone());
+    let rerank_use_l2 =
+        DistCalcMethod::from_str(&rerank_dist_str).unwrap_or(dist_method) == DistCalcMethod::L2;
+    let reranker_holder: Option<DirectForwardReranker> =
+        if !forward_vector_path.is_empty() && !raw_query_path.is_empty() {
+            Some(DirectForwardReranker::open(
+                &forward_vector_path,
+                &raw_query_path,
+                dimension as usize,
+                num_queries,
+                forward_val_type,
+                rerank_use_l2,
+            )?)
+        } else {
+            None
+        };
 
     let insert_batch_size = insert_vector_count / batches;
     let total_vecs = base_vector_count + insert_vector_count;
-    let (all_vecs, queryset) = load_or_generate_dataset::<T>(
-        &vector_path,
-        &query_path,
-        dimension,
-        total_vecs,
-        num_queries,
-    )?;
-
     let want_truth = !truth_path.is_empty() && !truth_path.eq_ignore_ascii_case("none");
+    let has_precomputed_truth = !want_truth || Path::new(&truth_path).is_file();
+    let can_stream_slices = !vector_path.is_empty()
+        && Path::new(&vector_path).is_file()
+        && !query_path.is_empty()
+        && Path::new(&query_path).is_file()
+        && has_precomputed_truth;
+
+    let (all_vecs_opt, queryset) = if can_stream_slices {
+        let queries = BasicVectorSet::load_range(
+            Path::new(&query_path),
+            T::VALUE_TYPE,
+            0,
+            num_queries as SizeType,
+        )
+        .map_err(|e| format!("Failed to load QueryPath {query_path}: {e:?}"))?;
+        if (queries.count() as usize) < num_queries {
+            return Err(format!(
+                "Query dataset smaller than requested count ({} < {})",
+                queries.count(),
+                num_queries
+            ));
+        }
+        (None, queries)
+    } else {
+        let (all_vecs, queries) = load_or_generate_dataset::<T>(
+            &vector_path,
+            &query_path,
+            dimension,
+            total_vecs,
+            num_queries,
+        )?;
+        (Some(all_vecs), queries)
+    };
+
     let truth_opt: Option<BasicVectorSet> = if want_truth {
         if Path::new(&truth_path).is_file() {
             Some(
@@ -653,8 +1281,11 @@ fn run_benchmark_typed<T: VectorElement>(
                     .map_err(|e| format!("Failed to load TruthPath {truth_path}: {e:?}"))?,
             )
         } else {
+            let all_vecs = all_vecs_opt
+                .as_ref()
+                .ok_or_else(|| "Missing base vectors for truth generation".to_string())?;
             let generated = generate_phase_truth::<T>(
-                &all_vecs,
+                all_vecs,
                 &queryset,
                 base_vector_count,
                 insert_batch_size,
@@ -671,14 +1302,115 @@ fn run_benchmark_typed<T: VectorElement>(
     };
 
     let index_path = PathBuf::from(&index_path_str);
-    let build_seconds: f64;
+    let checkpoint_file = index_path.join("checkpoint.txt");
 
-    let index = if rebuild || !index_path.is_dir() {
-        if index_path.exists() {
-            let _ = fs::remove_dir_all(&index_path);
+    let mut effective_resume = resume;
+    if !rebuild && effective_resume < 0 && checkpoint_file.is_file() {
+        if let Ok(txt) = fs::read_to_string(&checkpoint_file) {
+            if let Ok(last_batch) = txt.trim().parse::<i32>() {
+                let saved_dir = PathBuf::from(format!("{index_path_str}_{last_batch}"));
+                if last_batch >= 0 && saved_dir.is_dir() {
+                    effective_resume = last_batch;
+                }
+            }
         }
-        fs::create_dir_all(&index_path)
-            .map_err(|e| format!("Failed to create {index_path_str}: {e}"))?;
+    }
+
+    let existing_results = if !rebuild && Path::new(output_file).is_file() {
+        fs::read_to_string(output_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.get("results").cloned())
+    } else {
+        None
+    };
+
+    let value_type_str = match T::VALUE_TYPE {
+        VectorValueType::Float => "Float",
+        VectorValueType::Int8 => "Int8",
+        VectorValueType::UInt8 => "UInt8",
+        VectorValueType::Int16 => "Int16",
+        VectorValueType::Undefined => "Undefined",
+    };
+
+    let config_json = json!({
+        "vectorPath": vector_path,
+        "queryPath": query_path,
+        "truthPath": truth_path,
+        "indexPath": index_path_str,
+        "quantizerPath": quantizer_path,
+        "ValueType": value_type_str,
+        "dimension": dimension,
+        "baseVectorCount": base_vector_count,
+        "insertVectorCount": insert_vector_count,
+        "DeleteVectorCount": delete_vector_count,
+        "BatchNum": batches,
+        "topK": top_k,
+        "numQueries": num_queries,
+        "numSearchThreads": num_search_threads,
+        "numInsertThreads": num_insert_threads,
+        "layers": layers,
+        "DistMethod": dist_str,
+    });
+
+    let mut insert_batches_json = Map::new();
+    if let Some(prev_batches) = existing_results
+        .as_ref()
+        .and_then(|r| r.get("benchmark1_insert"))
+        .and_then(|b| b.as_object())
+    {
+        for (k, v) in prev_batches {
+            insert_batches_json.insert(k.clone(), v.clone());
+        }
+    }
+
+    let can_skip_b0 = !rebuild
+        && effective_resume >= 0
+        && PathBuf::from(format!("{index_path_str}_{effective_resume}")).is_dir()
+        && existing_results
+            .as_ref()
+            .and_then(|r| r.get("benchmark0_query_before_insert"))
+            .is_some();
+
+    let (build_seconds, b0_r1, b0_r2) = if can_skip_b0 {
+        let r = existing_results.as_ref().unwrap();
+        let bs = r
+            .get("build timeSeconds")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1e-4);
+        let r1 = r
+            .get("benchmark0_query_before_insert")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let r2 = r
+            .get("benchmark0b_query_before_insert_round2")
+            .cloned()
+            .unwrap_or_else(|| r1.clone());
+        println!(
+            "[Benchmark] Resuming after batch {}/{}; reusing initial results from {}",
+            effective_resume + 1,
+            batches,
+            output_file
+        );
+        let _ = std::io::stdout().flush();
+        (bs, r1, r2)
+    } else {
+        let built_seconds: f64;
+        let index = if rebuild || !index_path.is_dir() {
+            if rebuild_ssd_only && index_path.is_dir() {
+                if let Ok(entries) = fs::read_dir(&index_path) {
+                    for ent in entries.flatten() {
+                        let fname = ent.file_name().to_string_lossy().to_string();
+                        if fname.starts_with("ssdmapping_") || fname == "indexloader.ini" {
+                            let _ = fs::remove_file(ent.path());
+                        }
+                    }
+                }
+            } else if index_path.exists() {
+                let _ = fs::remove_dir_all(&index_path);
+            }
+            fs::create_dir_all(&index_path)
+                .map_err(|e| format!("Failed to create {index_path_str}: {e}"))?;
 
         let build_start = Instant::now();
         let posting_limit = (4 * std::mem::size_of::<T>()).to_string();
@@ -692,8 +1424,12 @@ fn run_benchmark_typed<T: VectorElement>(
         idx.set_parameter("IndexDirectory", &index_path_str, Some("Base"))
             .unwrap();
 
-        idx.set_parameter("isExecute", "true", Some("SelectHead"))
-            .unwrap();
+        idx.set_parameter(
+            "isExecute",
+            if rebuild_ssd_only { "false" } else { "true" },
+            Some("SelectHead"),
+        )
+        .unwrap();
         idx.set_parameter("SelectHeadType", "BKT", Some("SelectHead"))
             .unwrap();
         idx.set_parameter("SelectThreshold", "0", Some("SelectHead"))
@@ -713,8 +1449,12 @@ fn run_benchmark_typed<T: VectorElement>(
         )
         .unwrap();
 
-        idx.set_parameter("isExecute", "true", Some("BuildHead"))
-            .unwrap();
+        idx.set_parameter(
+            "isExecute",
+            if rebuild_ssd_only { "false" } else { "true" },
+            Some("BuildHead"),
+        )
+        .unwrap();
         idx.set_parameter("AddCountForRebuild", "10000", Some("BuildHead"))
             .unwrap();
         idx.set_parameter("RefineIterations", "2", Some("BuildHead"))
@@ -764,8 +1504,13 @@ fn run_benchmark_typed<T: VectorElement>(
             .unwrap();
         idx.set_parameter("ExcludeHead", "false", Some("BuildSSDIndex"))
             .unwrap();
-        idx.set_parameter("ResultNum", "10", Some("BuildSSDIndex"))
+        idx.set_parameter("ResultNum", &search_k.to_string(), Some("BuildSSDIndex"))
             .unwrap();
+        if let Some(ref q) = quantizer_opt {
+            let _ = idx.set_parameter("QuantizerFilePath", &quantizer_path, Some("Base"));
+            let _ = idx.set_parameter("EnableADC", "true", Some("BuildSSDIndex"));
+            idx.set_quantizer(Some(Arc::clone(q)));
+        }
         idx.set_parameter(
             "SearchThreadNum",
             &num_search_threads.to_string(),
@@ -835,104 +1580,164 @@ fn run_benchmark_typed<T: VectorElement>(
             }
         }
 
-        let base_vs = all_vecs.slice_range(0, base_vector_count as SizeType);
-        let base_meta = Arc::new(MemMetadataSet::new());
-        for vid in 0..base_vector_count {
-            base_meta.add(vid.to_string().as_bytes());
+        let direct_file_build = if all_vecs_opt.is_none()
+            && insert_vector_count == 0
+            && delete_vector_count == 0
+            && !vector_path.is_empty()
+        {
+            if let Ok(mut f) = File::open(&vector_path) {
+                use std::io::Read;
+                let mut hdr = [0u8; 8];
+                if f.read_exact(&mut hdr).is_ok() {
+                    let file_rows = i32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                    file_rows > 0 && (file_rows as usize) == base_vector_count
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if direct_file_build {
+            let _ = idx.set_parameter("VectorPath", &vector_path, Some("Base"));
+            let _ = idx.set_parameter("VectorType", "DEFAULT", Some("Base"));
+            let _ = idx.set_parameter("VectorSize", &base_vector_count.to_string(), Some("Base"));
+            idx.build_index_from_options(false)
+                .map_err(|e| format!("BuildIndexFromOptions failed: {e:?}"))?;
+        } else {
+            let base_vs = if let Some(ref all_vecs) = all_vecs_opt {
+                all_vecs.slice_range(0, base_vector_count as SizeType)
+            } else {
+                let vs = BasicVectorSet::load_range(
+                    Path::new(&vector_path),
+                    vec_load_type,
+                    0,
+                    base_vector_count as SizeType,
+                )
+                .map_err(|e| format!("Failed to load base slice from {vector_path}: {e:?}"))?;
+                if (vs.count() as usize) < base_vector_count {
+                    return Err(format!(
+                        "Base slice smaller than requested ({} < {})",
+                        vs.count(),
+                        base_vector_count
+                    ));
+                }
+                vs
+            };
+            let base_meta = Arc::new(MemMetadataSet::new());
+            for vid in 0..base_vector_count {
+                base_meta.add(vid.to_string().as_bytes());
+            }
+            idx.set_metadata(Some(base_meta));
+            idx.build_index(
+                base_vs.data(),
+                base_vector_count as SizeType,
+                dimension,
+                false,
+            )
+            .map_err(|e| format!("BuildIndex failed: {e:?}"))?;
+            drop(base_vs);
         }
-        idx.set_metadata(Some(base_meta));
-        idx.build_index(
-            base_vs.data(),
-            base_vector_count as SizeType,
-            dimension,
-            false,
-        )
-        .map_err(|e| format!("BuildIndex failed: {e:?}"))?;
 
-        println!("SPFresh: initialize p_localToGlobal(0) and versionMap ({base_vector_count})");
-        build_seconds = build_start.elapsed().as_secs_f64().max(1e-6);
-        idx
-    } else {
-        build_seconds = 1e-4;
-        SpannIndex::<T>::load_index_from_folder(&index_path)
-            .map_err(|e| format!("LoadIndex({index_path_str}) failed: {e:?}"))?
-    };
-
-    let _ = benchmark_query_performance(
-        &index,
-        &queryset,
-        None,
-        top_k,
-        top_k,
-        num_search_threads,
-        num_queries,
-        0,
-        batches,
-        layers,
-        false,
-    );
-    let b0_r1 = benchmark_query_performance(
-        &index,
-        &queryset,
-        truth_opt.as_ref(),
-        top_k,
-        top_k,
-        num_search_threads,
-        num_queries,
-        0,
-        batches,
-        layers,
-        true,
-    );
-    let _ = benchmark_query_performance(
-        &index,
-        &queryset,
-        None,
-        top_k,
-        top_k,
-        num_search_threads,
-        num_queries,
-        0,
-        batches,
-        layers,
-        false,
-    );
-    let b0_r2 = benchmark_query_performance(
-        &index,
-        &queryset,
-        truth_opt.as_ref(),
-        top_k,
-        top_k,
-        num_search_threads,
-        num_queries,
-        0,
-        batches,
-        layers,
-        true,
-    );
-
-    index
-        .save_index_to_folder(&index_path)
-        .map_err(|e| format!("SaveIndex({index_path_str}) failed: {e:?}"))?;
-    println!("Save MetaIndex({})", index.get_num_samples());
-    drop(index);
-
-    let mut insert_batches_json = Map::new();
-    let checkpoint_file = index_path.join("checkpoint.txt");
-
-    if insert_batch_size > 0 {
-        let mut effective_resume = resume;
-        if effective_resume < 0 && checkpoint_file.is_file() {
-            if let Ok(txt) = fs::read_to_string(&checkpoint_file) {
-                if let Ok(last_batch) = txt.trim().parse::<i32>() {
-                    let saved_dir = PathBuf::from(format!("{index_path_str}_{last_batch}"));
-                    if last_batch >= 0 && saved_dir.is_dir() {
-                        effective_resume = last_batch;
-                    }
+            println!("SPFresh: initialize p_localToGlobal(0) and versionMap ({base_vector_count})");
+            built_seconds = build_start.elapsed().as_secs_f64().max(1e-6);
+            idx
+        } else {
+            built_seconds = existing_results
+                .as_ref()
+                .and_then(|r| r.get("build timeSeconds"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1e-4);
+            let loaded = SpannIndex::<T>::load_index_from_folder(&index_path)
+                .map_err(|e| format!("LoadIndex({index_path_str}) failed: {e:?}"))?;
+            for sec in ["SelectHead", "BuildHead", "BuildSSDIndex"] {
+                for (k, v) in ini.get_parameters(sec) {
+                    let _ = loaded.set_parameter(&k, &v, Some(sec));
                 }
             }
-        }
+            loaded
+        };
 
+        let _ = benchmark_query_performance(
+            &index,
+            &queryset,
+            None,
+            reranker_holder.as_ref(),
+            top_k,
+            search_k,
+            num_search_threads,
+            num_queries,
+            0,
+            batches,
+            layers,
+            false,
+        );
+        let r1 = benchmark_query_performance(
+            &index,
+            &queryset,
+            truth_opt.as_ref(),
+            reranker_holder.as_ref(),
+            top_k,
+            search_k,
+            num_search_threads,
+            num_queries,
+            0,
+            batches,
+            layers,
+            true,
+        );
+        let _ = benchmark_query_performance(
+            &index,
+            &queryset,
+            None,
+            reranker_holder.as_ref(),
+            top_k,
+            search_k,
+            num_search_threads,
+            num_queries,
+            0,
+            batches,
+            layers,
+            false,
+        );
+        let r2 = benchmark_query_performance(
+            &index,
+            &queryset,
+            truth_opt.as_ref(),
+            reranker_holder.as_ref(),
+            top_k,
+            search_k,
+            num_search_threads,
+            num_queries,
+            0,
+            batches,
+            layers,
+            true,
+        );
+
+        index
+            .save_index_to_folder(&index_path)
+            .map_err(|e| format!("SaveIndex({index_path_str}) failed: {e:?}"))?;
+        println!("Save MetaIndex({})", index.get_num_samples());
+        drop(index);
+
+        log_benchmark_search_summary("Initial R1", &r1);
+        log_benchmark_search_summary("Initial R2", &r2);
+        write_benchmark_json_incremental(
+            output_file,
+            &config_json,
+            built_seconds,
+            &r1,
+            &r2,
+            &insert_batches_json,
+        )?;
+        (built_seconds, r1, r2)
+    };
+
+    if insert_batch_size > 0 {
         let mut prev_path = if effective_resume >= 0 {
             PathBuf::from(format!("{index_path_str}_{effective_resume}"))
         } else {
@@ -940,6 +1745,9 @@ fn run_benchmark_typed<T: VectorElement>(
         };
 
         let start_iter = (effective_resume + 1).max(0) as usize;
+        let inplace_batches = std::env::var("BENCHMARK_INPLACE_BATCHES")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
         for iter in start_iter..batches {
             let clone_path = PathBuf::from(format!("{index_path_str}_{iter}"));
             if clone_path.exists() {
@@ -957,7 +1765,15 @@ fn run_benchmark_typed<T: VectorElement>(
 
             let t_clone = Instant::now();
             drop(prev_index);
-            copy_dir_recursive(&prev_path, &clone_path)?;
+            if inplace_batches {
+                if prev_path != clone_path {
+                    fs::rename(&prev_path, &clone_path)
+                        .map_err(|e| format!("rename {:?} -> {:?}: {e}", prev_path, clone_path))?;
+                    let _ = fs::create_dir_all(&index_path);
+                }
+            } else {
+                copy_dir_recursive(&prev_path, &clone_path)?;
+            }
             let clone_index = SpannIndex::<T>::load_index_from_folder(&clone_path)
                 .map_err(|e| format!("Clone load {:?} failed: {e:?}", clone_path))?;
             let _ = clone_index.set_parameter(
@@ -971,10 +1787,31 @@ fn run_benchmark_typed<T: VectorElement>(
             let clone_sec = t_clone.elapsed().as_secs_f64();
 
             let batch_vec_start = base_vector_count + iter * insert_batch_size;
-            let batch_vs = all_vecs.slice_range(
-                batch_vec_start as SizeType,
-                (batch_vec_start + insert_batch_size) as SizeType,
-            );
+            let batch_vs = if let Some(ref all_vecs) = all_vecs_opt {
+                all_vecs.slice_range(
+                    batch_vec_start as SizeType,
+                    (batch_vec_start + insert_batch_size) as SizeType,
+                )
+            } else {
+                let vs = BasicVectorSet::load_range(
+                    Path::new(&vector_path),
+                    vec_load_type,
+                    batch_vec_start as SizeType,
+                    (batch_vec_start + insert_batch_size) as SizeType,
+                )
+                .map_err(|e| {
+                    format!("Failed to load batch {} slice from {vector_path}: {e:?}", iter + 1)
+                })?;
+                if (vs.count() as usize) < insert_batch_size {
+                    return Err(format!(
+                        "Batch {} slice smaller than requested ({} < {})",
+                        iter + 1,
+                        vs.count(),
+                        insert_batch_size
+                    ));
+                }
+                vs
+            };
 
             let sent = AtomicUsize::new(0);
             let add_failed = AtomicUsize::new(0);
@@ -998,7 +1835,7 @@ fn run_benchmark_typed<T: VectorElement>(
                         while !stop_ref.load(Ordering::Relaxed) {
                             let qi = qcur_ref.fetch_add(1, Ordering::Relaxed) % q_cnt;
                             let q_bytes = qset_ref.get_vector(qi as SizeType).unwrap();
-                            let mut qr = QueryResult::new(q_bytes, top_k, false);
+                            let mut qr = QueryResult::new(q_bytes, search_k, false);
                             let t0 = Instant::now();
                             if idx_ref.search_index(&mut qr, false).is_ok() {
                                 local_lats.push(t0.elapsed().as_secs_f64() * 1000.0);
@@ -1065,8 +1902,9 @@ fn run_benchmark_typed<T: VectorElement>(
                 &clone_index,
                 &queryset,
                 None,
+                reranker_holder.as_ref(),
                 top_k,
-                top_k,
+                search_k,
                 num_search_threads,
                 num_queries,
                 iter + 1,
@@ -1078,8 +1916,9 @@ fn run_benchmark_typed<T: VectorElement>(
                 &clone_index,
                 &queryset,
                 truth_opt.as_ref(),
+                reranker_holder.as_ref(),
                 top_k,
-                top_k,
+                search_k,
                 num_search_threads,
                 num_queries,
                 iter + 1,
@@ -1091,8 +1930,9 @@ fn run_benchmark_typed<T: VectorElement>(
                 &clone_index,
                 &queryset,
                 None,
+                reranker_holder.as_ref(),
                 top_k,
-                top_k,
+                search_k,
                 num_search_threads,
                 num_queries,
                 iter + 1,
@@ -1104,8 +1944,9 @@ fn run_benchmark_typed<T: VectorElement>(
                 &clone_index,
                 &queryset,
                 truth_opt.as_ref(),
+                reranker_holder.as_ref(),
                 top_k,
-                top_k,
+                search_k,
                 num_search_threads,
                 num_queries,
                 iter + 1,
@@ -1143,6 +1984,25 @@ fn run_benchmark_typed<T: VectorElement>(
             }
             insert_batches_json.insert(format!("batch_{}", iter + 1), batch_entry);
 
+            println!(
+                "[Benchmark] Batch {}/{}: inserted={} in {:.1}s ({:.1} vec/s)",
+                iter + 1,
+                batches,
+                insert_batch_size,
+                ins_sec,
+                ins_tput
+            );
+            log_benchmark_search_summary(&format!("Batch {}/{} R1", iter + 1, batches), &search_r1);
+            log_benchmark_search_summary(&format!("Batch {}/{} R2", iter + 1, batches), &search_r2);
+            write_benchmark_json_incremental(
+                output_file,
+                &config_json,
+                build_seconds,
+                &b0_r1,
+                &b0_r2,
+                &insert_batches_json,
+            )?;
+
             drop(clone_index);
             prev_path = clone_path;
             if iter > 0 {
@@ -1152,55 +2012,14 @@ fn run_benchmark_typed<T: VectorElement>(
         }
     }
 
-    let value_type_str = match T::VALUE_TYPE {
-        VectorValueType::Float => "Float",
-        VectorValueType::Int8 => "Int8",
-        VectorValueType::UInt8 => "UInt8",
-        VectorValueType::Int16 => "Int16",
-        VectorValueType::Undefined => "Undefined",
-    };
-
-    let unix_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
-    let root_json = json!({
-        "timestamp": format!("{unix_secs}"),
-        "config": {
-            "vectorPath": vector_path,
-            "queryPath": query_path,
-            "truthPath": truth_path,
-            "indexPath": index_path_str,
-            "quantizerPath": quantizer_path,
-            "ValueType": value_type_str,
-            "dimension": dimension,
-            "baseVectorCount": base_vector_count,
-            "insertVectorCount": insert_vector_count,
-            "DeleteVectorCount": delete_vector_count,
-            "BatchNum": batches,
-            "topK": top_k,
-            "numQueries": num_queries,
-            "numSearchThreads": num_search_threads,
-            "numInsertThreads": num_insert_threads,
-            "layers": layers,
-            "DistMethod": dist_str,
-        },
-        "results": {
-            "build timeSeconds": build_seconds,
-            "benchmark0_query_before_insert": b0_r1,
-            "benchmark0b_query_before_insert_round2": b0_r2,
-            "benchmark1_insert": Value::Object(insert_batches_json),
-        }
-    });
-
-    let mut out = BufWriter::new(
-        File::create(output_file)
-            .map_err(|e| format!("Failed to create output JSON {output_file}: {e}"))?,
-    );
-    serde_json::to_writer_pretty(&mut out, &root_json).map_err(|e| e.to_string())?;
-    writeln!(&mut out).map_err(|e| e.to_string())?;
-    out.flush().map_err(|e| e.to_string())?;
+    write_benchmark_json_incremental(
+        output_file,
+        &config_json,
+        build_seconds,
+        &b0_r1,
+        &b0_r2,
+        &insert_batches_json,
+    )?;
     Ok(())
 }
 

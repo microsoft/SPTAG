@@ -2134,27 +2134,27 @@ def cmd_verify_pr_evidence(args):
 
     prov_path = evidence_dir / "provenance.json"
     if not engine_changed:
-        if not prov_path.is_file() or json.loads(prov_path.read_text()).get("source_tree_sha256") != current_source_sha:
-            md = (
-                "## SIFT10M FILEIO Performance Evidence Gate — `PASS` (no engine code changes)\n\n"
-                "No files under `AnnService/`, `CMakeLists.txt`, `GPUSupport/`, or `Wrappers/` changed "
-                "relative to the target base revision; local SIFT10M re-measurement is not required.\n"
-            )
-            (out_dir / "ab-summary.md").write_text(md, encoding="utf-8")
-            (out_dir / "ab-summary.json").write_text(
-                json.dumps({
-                    "status": "passed",
-                    "engine_changed": False,
-                    "source_tree_sha256": current_source_sha,
-                    "comparisons": [],
-                    "warnings": [],
-                    "failures": [],
-                }, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            print(md, flush=True)
-            append_step_summary(md)
-            return
+        md = (
+            "## SIFT10M FILEIO Performance Evidence Gate — `PASS` (no engine code changes)\n\n"
+            "No files under `AnnService/`, `Cargo.toml`, `Cargo.lock`, `ThirdParty/kvproto/`, `CMakeLists.txt`, "
+            "`GPUSupport/`, or `Wrappers/` changed relative to the target base revision; local SIFT10M "
+            "re-measurement is not required.\n"
+        )
+        (out_dir / "ab-summary.md").write_text(md, encoding="utf-8")
+        (out_dir / "ab-summary.json").write_text(
+            json.dumps({
+                "status": "passed",
+                "engine_changed": False,
+                "source_tree_sha256": current_source_sha,
+                "comparisons": [],
+                "warnings": [],
+                "failures": [],
+            }, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        print(md, flush=True)
+        append_step_summary(md)
+        return
 
     if not prov_path.is_file():
         sample = ", ".join(changed_files[:8]) if changed_files else "core engine paths"

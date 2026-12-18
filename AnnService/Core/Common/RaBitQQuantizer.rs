@@ -417,98 +417,10 @@ fn ex_bits_code(
 }
 
 /// Packs `dim` codes (`dim % 64 == 0`) into the exact `rabitqlib::packing_rabitqplus_code` layout.
+#[inline]
 pub fn pack_rabitqplus_code(raw: &[u8], compact: &mut [u8], dim: usize, bits: usize) {
     debug_assert_eq!(dim % 64, 0);
-    let packed_len = dim * bits / 8;
-    compact[..packed_len].fill(0);
-
-    match bits {
-        1 => {
-            for (i, &c) in raw.iter().take(dim).enumerate() {
-                compact[i / 8] |= (c & 1) << (i % 8);
-            }
-        }
-        2 => {
-            for block in (0..dim).step_by(64) {
-                let src = &raw[block..block + 64];
-                let dst = &mut compact[block * 2 / 8..block * 2 / 8 + 16];
-                for lane in 0..16 {
-                    dst[lane] = (src[lane] & 0x3)
-                        | ((src[16 + lane] & 0x3) << 2)
-                        | ((src[32 + lane] & 0x3) << 4)
-                        | ((src[48 + lane] & 0x3) << 6);
-                }
-            }
-        }
-        3 => {
-            for block in (0..dim).step_by(64) {
-                let src = &raw[block..block + 64];
-                let dst = &mut compact[block * 3 / 8..block * 3 / 8 + 24];
-                for lane in 0..16 {
-                    dst[lane] = (src[lane] & 0x3)
-                        | ((src[16 + lane] & 0x3) << 2)
-                        | ((src[32 + lane] & 0x3) << 4)
-                        | ((src[48 + lane] & 0x3) << 6);
-                }
-                for (i, &c) in src.iter().enumerate() {
-                    dst[16 + (i % 8)] |= ((c >> 2) & 1) << (i / 8);
-                }
-            }
-        }
-        4 => {
-            for group_base in (0..dim).step_by(16) {
-                let src = &raw[group_base..group_base + 16];
-                let dst = &mut compact[group_base / 2..group_base / 2 + 8];
-                for lane in 0..8 {
-                    dst[lane] = (src[lane] & 0xF) | ((src[8 + lane] & 0xF) << 4);
-                }
-            }
-        }
-        5 => {
-            for block in (0..dim).step_by(64) {
-                let src = &raw[block..block + 64];
-                let dst = &mut compact[block * 5 / 8..block * 5 / 8 + 40];
-                for lane in 0..16 {
-                    dst[lane] = (src[lane] & 0xF) | ((src[16 + lane] & 0xF) << 4);
-                    dst[16 + lane] = (src[32 + lane] & 0xF) | ((src[48 + lane] & 0xF) << 4);
-                }
-                for (i, &c) in src.iter().enumerate() {
-                    dst[32 + (i % 8)] |= ((c >> 4) & 1) << (i / 8);
-                }
-            }
-        }
-        6 => {
-            for block in (0..dim).step_by(64) {
-                let src = &raw[block..block + 64];
-                let dst = &mut compact[block * 6 / 8..block * 6 / 8 + 48];
-                for lane in 0..16 {
-                    let hi = src[48 + lane];
-                    dst[lane] = (src[lane] & 0x3F) | ((hi & 0x3) << 6);
-                    dst[16 + lane] = (src[16 + lane] & 0x3F) | (((hi >> 2) & 0x3) << 6);
-                    dst[32 + lane] = (src[32 + lane] & 0x3F) | (((hi >> 4) & 0x3) << 6);
-                }
-            }
-        }
-        7 => {
-            for block in (0..dim).step_by(64) {
-                let src = &raw[block..block + 64];
-                let dst = &mut compact[block * 7 / 8..block * 7 / 8 + 56];
-                for lane in 0..16 {
-                    let hi = src[48 + lane];
-                    dst[lane] = (src[lane] & 0x3F) | ((hi & 0x3) << 6);
-                    dst[16 + lane] = (src[16 + lane] & 0x3F) | (((hi >> 2) & 0x3) << 6);
-                    dst[32 + lane] = (src[32 + lane] & 0x3F) | (((hi >> 4) & 0x3) << 6);
-                }
-                for (i, &c) in src.iter().enumerate() {
-                    dst[48 + (i % 8)] |= ((c >> 6) & 1) << (i / 8);
-                }
-            }
-        }
-        8 => {
-            compact[..dim].copy_from_slice(&raw[..dim]);
-        }
-        _ => unreachable!("bits validated in 1..=8"),
-    }
+    crate::Core::Common::rabitq_simd::packing_rabitqplus_code(raw, compact, dim, bits);
 }
 
 #[inline]
@@ -523,22 +435,20 @@ fn unpack_block_64(packed: &[u8], bits: usize, out: &mut [u8; 64]) {
             }
         }
         2 => {
-            for lane in 0..16 {
-                let p = packed[lane];
-                out[lane] = p & 0x3;
-                out[16 + lane] = (p >> 2) & 0x3;
-                out[32 + lane] = (p >> 4) & 0x3;
-                out[48 + lane] = (p >> 6) & 0x3;
-            }
+            let w = u128::from_le_bytes(packed[..16].try_into().unwrap());
+            let m: u128 = 0x0303_0303_0303_0303_0303_0303_0303_0303;
+            out[0..16].copy_from_slice(&(w & m).to_le_bytes());
+            out[16..32].copy_from_slice(&((w >> 2) & m).to_le_bytes());
+            out[32..48].copy_from_slice(&((w >> 4) & m).to_le_bytes());
+            out[48..64].copy_from_slice(&((w >> 6) & m).to_le_bytes());
         }
         3 => {
-            for lane in 0..16 {
-                let p = packed[lane];
-                out[lane] = p & 0x3;
-                out[16 + lane] = (p >> 2) & 0x3;
-                out[32 + lane] = (p >> 4) & 0x3;
-                out[48 + lane] = (p >> 6) & 0x3;
-            }
+            let w = u128::from_le_bytes(packed[..16].try_into().unwrap());
+            let m: u128 = 0x0303_0303_0303_0303_0303_0303_0303_0303;
+            out[0..16].copy_from_slice(&(w & m).to_le_bytes());
+            out[16..32].copy_from_slice(&((w >> 2) & m).to_le_bytes());
+            out[32..48].copy_from_slice(&((w >> 4) & m).to_le_bytes());
+            out[48..64].copy_from_slice(&((w >> 6) & m).to_le_bytes());
             for b in 0..8 {
                 let top = packed[16 + b];
                 for g in 0..8 {
@@ -547,14 +457,13 @@ fn unpack_block_64(packed: &[u8], bits: usize, out: &mut [u8; 64]) {
             }
         }
         4 => {
+            const MASK4: u64 = 0x0F0F_0F0F_0F0F_0F0F;
             for group in 0..4 {
                 let p_base = group * 8;
                 let o_base = group * 16;
-                for lane in 0..8 {
-                    let p = packed[p_base + lane];
-                    out[o_base + lane] = p & 0xF;
-                    out[o_base + 8 + lane] = (p >> 4) & 0xF;
-                }
+                let w = u64::from_le_bytes(packed[p_base..p_base + 8].try_into().unwrap());
+                out[o_base..o_base + 8].copy_from_slice(&(w & MASK4).to_le_bytes());
+                out[o_base + 8..o_base + 16].copy_from_slice(&((w >> 4) & MASK4).to_le_bytes());
             }
         }
         5 => {
@@ -1193,11 +1102,64 @@ impl RaBitQQuantizer {
 
         unpack_rabitqplus_code(code, &mut unpacked[..p], p, self.bits as usize);
 
-        for i in 0..p {
-            out[i] = (unpacked[i] as f32) * delta + lower_value + center[i];
+        for ((dst, &u), &c) in out[..p]
+            .iter_mut()
+            .zip(unpacked[..p].iter())
+            .zip(center[..p].iter())
+        {
+            *dst = (u as f32) * delta + lower_value + c;
         }
         if self.rotation.is_empty() && d < p {
             out[d..p].fill(0.0);
+        }
+    }
+
+    #[inline]
+    pub fn adc_buffer_bytes(&self) -> usize {
+        let p = self.padded_dimension as usize;
+        let local_count = self.local_centroid_count();
+        let ip_extra = if self.has_ip_factor() {
+            IP_QUERY_FACTOR_COUNT + local_count
+        } else {
+            0
+        };
+        std::mem::size_of::<f32>() * (p + QUERY_FACTOR_COUNT + local_count + ip_extra)
+    }
+
+    fn write_adc_buffer_from_prepared(&self, prepared: &[f32], vec_out: &mut [u8]) {
+        let p = self.padded_dimension as usize;
+        let local_count = self.local_centroid_count();
+        let expected_bytes = self.adc_buffer_bytes();
+        assert!(
+            vec_out.len() >= expected_bytes,
+            "RaBitQ ADC vec_out buffer too small"
+        );
+        let query_bytes = p * std::mem::size_of::<f32>();
+        write_elements_to_bytes(&prepared[..p], &mut vec_out[..query_bytes]);
+
+        let g_add = euclidean_sqr_f32(&prepared[..p], &self.centroid);
+        let sum_q: f32 = prepared[..p].iter().sum();
+        let k1xsumq = -0.5_f32 * sum_q;
+
+        vec_out[query_bytes..query_bytes + 4].copy_from_slice(&g_add.to_le_bytes());
+        vec_out[query_bytes + 4..query_bytes + 8].copy_from_slice(&k1xsumq.to_le_bytes());
+
+        let dot_base = query_bytes + (QUERY_FACTOR_COUNT + local_count) * 4;
+        if self.has_ip_factor() {
+            let centroid_dot = dot_f32(&prepared[..p], &self.centroid);
+            vec_out[dot_base..dot_base + 4].copy_from_slice(&centroid_dot.to_le_bytes());
+        }
+
+        for id in 0..local_count {
+            let c_vec = self.centroid_for_id(id);
+            let local_norm = euclidean_sqr_f32(&prepared[..p], c_vec);
+            let off = query_bytes + (QUERY_FACTOR_COUNT + id) * 4;
+            vec_out[off..off + 4].copy_from_slice(&local_norm.to_le_bytes());
+            if self.has_ip_factor() {
+                let local_dot = dot_f32(&prepared[..p], c_vec);
+                let d_off = dot_base + (IP_QUERY_FACTOR_COUNT + id) * 4;
+                vec_out[d_off..d_off + 4].copy_from_slice(&local_dot.to_le_bytes());
+            }
         }
     }
 
@@ -1368,7 +1330,9 @@ impl IQuantizer for RaBitQQuantizer {
 
     #[inline]
     fn l2_distance(&self, p_query_or_code: &[u8], p_stored_code: &[u8]) -> f32 {
-        self.compute_l2_distance(p_query_or_code, p_stored_code, self.get_enable_adc())
+        let use_adc =
+            self.get_enable_adc() || p_query_or_code.len() == self.adc_buffer_bytes();
+        self.compute_l2_distance(p_query_or_code, p_stored_code, use_adc)
     }
 
     #[inline]
@@ -1378,7 +1342,9 @@ impl IQuantizer for RaBitQQuantizer {
 
     #[inline]
     fn cosine_distance(&self, p_query_or_code: &[u8], p_stored_code: &[u8]) -> f32 {
-        self.compute_inner_product_distance(p_query_or_code, p_stored_code, self.get_enable_adc())
+        let use_adc =
+            self.get_enable_adc() || p_query_or_code.len() == self.adc_buffer_bytes();
+        self.compute_inner_product_distance(p_query_or_code, p_stored_code, use_adc)
     }
 
     fn quantize_vector(&self, raw_vec: &[u8], vec_out: &mut [u8], adc: bool) {
@@ -1391,48 +1357,18 @@ impl IQuantizer for RaBitQQuantizer {
         );
         let raw_floats = slice_as_elements::<f32>(raw_vec, d);
 
-        let mut prepared = vec![0.0_f32; p];
-        self.prepare_input(&raw_floats, &mut prepared);
+        let mut prepared_stack = [0.0_f32; 1024];
+        let mut prepared_heap: Vec<f32>;
+        let prepared: &mut [f32] = if p <= 1024 {
+            &mut prepared_stack[..p]
+        } else {
+            prepared_heap = vec![0.0_f32; p];
+            &mut prepared_heap[..p]
+        };
+        self.prepare_input(&raw_floats, prepared);
 
         if adc && self.get_enable_adc() {
-            let local_count = self.local_centroid_count();
-            let ip_extra = if self.has_ip_factor() {
-                IP_QUERY_FACTOR_COUNT + local_count
-            } else {
-                0
-            };
-            let total_floats = p + QUERY_FACTOR_COUNT + local_count + ip_extra;
-            assert!(
-                vec_out.len() >= total_floats * std::mem::size_of::<f32>(),
-                "RaBitQ ADC vec_out buffer too small"
-            );
-            let query_bytes = p * std::mem::size_of::<f32>();
-            write_elements_to_bytes(&prepared, &mut vec_out[..query_bytes]);
-
-            let g_add = euclidean_sqr_f32(&prepared, &self.centroid);
-            let sum_q: f32 = prepared.iter().sum();
-            let k1xsumq = -0.5_f32 * sum_q;
-
-            vec_out[query_bytes..query_bytes + 4].copy_from_slice(&g_add.to_le_bytes());
-            vec_out[query_bytes + 4..query_bytes + 8].copy_from_slice(&k1xsumq.to_le_bytes());
-
-            let dot_base = query_bytes + (QUERY_FACTOR_COUNT + local_count) * 4;
-            if self.has_ip_factor() {
-                let centroid_dot = dot_f32(&prepared, &self.centroid);
-                vec_out[dot_base..dot_base + 4].copy_from_slice(&centroid_dot.to_le_bytes());
-            }
-
-            for id in 0..local_count {
-                let c_vec = self.centroid_for_id(id);
-                let local_norm = euclidean_sqr_f32(&prepared, c_vec);
-                let off = query_bytes + (QUERY_FACTOR_COUNT + id) * 4;
-                vec_out[off..off + 4].copy_from_slice(&local_norm.to_le_bytes());
-                if self.has_ip_factor() {
-                    let local_dot = dot_f32(&prepared, c_vec);
-                    let d_off = dot_base + (IP_QUERY_FACTOR_COUNT + id) * 4;
-                    vec_out[d_off..d_off + 4].copy_from_slice(&local_dot.to_le_bytes());
-                }
-            }
+            self.write_adc_buffer_from_prepared(prepared, vec_out);
             return;
         }
 
@@ -1578,17 +1514,57 @@ impl IQuantizer for RaBitQQuantizer {
     #[inline]
     fn quantize_size(&self) -> usize {
         if self.get_enable_adc() {
-            let local_count = self.local_centroid_count();
-            let ip_extra = if self.has_ip_factor() {
-                IP_QUERY_FACTOR_COUNT + local_count
-            } else {
-                0
-            };
-            std::mem::size_of::<f32>()
-                * ((self.padded_dimension as usize) + QUERY_FACTOR_COUNT + local_count + ip_extra)
+            self.adc_buffer_bytes()
         } else {
             self.code_bytes()
         }
+    }
+
+    #[inline]
+    fn is_valid_query_target_len(&self, len: usize) -> bool {
+        len == self.quantize_size() || len == self.adc_buffer_bytes()
+    }
+
+    fn prepare_stored_code_query(&self, stored_code: &[u8]) -> Option<Vec<u8>> {
+        if stored_code.len() < self.code_bytes() {
+            return None;
+        }
+        let d = self.dimension as usize;
+        let p = self.padded_dimension as usize;
+        let mut adc_out = vec![0u8; self.adc_buffer_bytes()];
+
+        if d == p && !self.normalize {
+            // Exact orthogonal rotation (`R^T * R = I_d`) without re-normalization:
+            // `decode_padded(stored_code)` already produces the exact rotated query vector!
+            if p <= 1024 {
+                let mut rq = [0.0_f32; 1024];
+                self.decode_padded(stored_code, &mut rq[..p]);
+                self.write_adc_buffer_from_prepared(&rq[..p], &mut adc_out);
+            } else {
+                let mut rq = vec![0.0_f32; p];
+                self.decode_padded(stored_code, &mut rq);
+                self.write_adc_buffer_from_prepared(&rq, &mut adc_out);
+            }
+        } else {
+            // General fallback for non-64-multiple `d < p` or `normalize == true`:
+            // execute `reconstruct_vector` + `prepare_input` / `quantize_vector` ONCE per search
+            // instead of re-decoding on all 8,192 graph candidates!
+            let mut rec_bytes = vec![0u8; self.reconstruct_size()];
+            self.reconstruct_vector(stored_code, &mut rec_bytes);
+            if self.get_enable_adc() {
+                let rec_floats = slice_as_elements::<f32>(&rec_bytes, d);
+                let mut prepared = vec![0.0_f32; p];
+                self.prepare_input(&rec_floats, &mut prepared);
+                self.write_adc_buffer_from_prepared(&prepared, &mut adc_out);
+            } else {
+                let mut re_code = vec![0u8; self.code_bytes()];
+                self.quantize_vector(&rec_bytes, &mut re_code, false);
+                let mut rq = vec![0.0_f32; p];
+                self.decode_padded(&re_code, &mut rq);
+                self.write_adc_buffer_from_prepared(&rq, &mut adc_out);
+            }
+        }
+        Some(adc_out)
     }
 
     fn reconstruct_vector(&self, qvec: &[u8], vec_out: &mut [u8]) {
@@ -1600,18 +1576,31 @@ impl IQuantizer for RaBitQQuantizer {
             "RaBitQ reconstruct_vector buffer too small"
         );
 
-        let mut decoded = vec![0.0_f32; p];
-        self.decode_padded(qvec, &mut decoded);
+        let mut decoded_stack = [0.0_f32; 1024];
+        let mut decoded_heap: Vec<f32>;
+        let decoded: &mut [f32] = if p <= 1024 {
+            &mut decoded_stack[..p]
+        } else {
+            decoded_heap = vec![0.0_f32; p];
+            &mut decoded_heap[..p]
+        };
+        self.decode_padded(qvec, decoded);
 
         if self.rotation.is_empty() {
             write_elements_to_bytes(&decoded[..d], vec_out);
+        } else if d <= 1024 {
+            let mut out_stack = [0.0_f32; 1024];
+            crate::Core::Common::rotate_vec_transpose(
+                decoded,
+                &self.rotation,
+                d,
+                p,
+                &mut out_stack[..d],
+            );
+            write_elements_to_bytes(&out_stack[..d], vec_out);
         } else {
-            // output (1 x d) = decoded (1 x p) * rotation^T (p x d)
             let mut out_f32 = vec![0.0_f32; d];
-            for (i, dst) in out_f32.iter_mut().enumerate() {
-                let rot_row = &self.rotation[i * p..(i + 1) * p];
-                *dst = dot_f32(&decoded, rot_row);
-            }
+            crate::Core::Common::rotate_vec_transpose(decoded, &self.rotation, d, p, &mut out_f32);
             write_elements_to_bytes(&out_f32, vec_out);
         }
     }
@@ -1706,5 +1695,14 @@ impl IQuantizer for RaBitQQuantizer {
     #[inline]
     fn trained(&self) -> bool {
         self.trained
+    }
+
+    #[inline]
+    fn rabitq_global_ip_adc_params(&self) -> Option<(usize, u8)> {
+        if self.has_ip_factor() && self.local_centroid_count() == 0 && self.get_enable_adc() {
+            Some((self.padded_dimension as usize, self.bits))
+        } else {
+            None
+        }
     }
 }

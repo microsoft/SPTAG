@@ -257,7 +257,8 @@ impl<T: VectorElement> SharedIndexState<T> {
             }
         };
 
-        let mut local_results = QueryResult::new(&query.target, internal_num, query.with_meta);
+        let result_cap = internal_num.max(query.result_num);
+        let mut local_results = QueryResult::new(&query.target, result_cap, query.with_meta);
         local_results.quantized_target = query.quantized_target.clone();
         if let Some(ref q) = quantizer {
             prepare_query_quantized_target(&mut local_results, q);
@@ -308,6 +309,9 @@ impl<T: VectorElement> SharedIndexState<T> {
                 }
                 return Err(err);
             }
+            if !is_target_layer && result_cap > internal_num {
+                query_sort_result(&mut local_results);
+            }
 
             if let Some(st) = stats.as_deref_mut() {
                 st.ex_set_up_latency += setup_latency_ms;
@@ -320,16 +324,25 @@ impl<T: VectorElement> SharedIndexState<T> {
         // Re-insert head candidates that are still alive in `to_layer` only if not already
         // evaluated inside `to_layer` postings (`ex_ws.deduper`), eliminating a 2 MB per-query `OptHashPosVector` alloc!
         if !head_candidates.is_empty() {
+            let cap_n = result_cap.min(local_results.results.len());
             if storage == Storage::STATIC {
                 for head in &head_candidates {
-                    if !ex_ws.deduper.check_and_set(head.vid) {
+                    let worst = local_results.results.first().map(|r| r.dist).unwrap_or(f32::MAX);
+                    if head.dist <= worst
+                        && !ex_ws.deduper.check_and_set(head.vid)
+                        && !local_results.results[..cap_n].iter().any(|r| r.vid == head.vid)
+                    {
                         query_add_point(&mut local_results, head.vid, head.dist);
                     }
                 }
             } else {
+                let worst = local_results.results.first().map(|r| r.dist).unwrap_or(f32::MAX);
                 let mut unchecked_heads: Vec<BasicResult> = Vec::new();
                 for head in &head_candidates {
-                    if !ex_ws.deduper.check_and_set(head.vid) {
+                    if head.dist <= worst
+                        && !ex_ws.deduper.check_and_set(head.vid)
+                        && !local_results.results[..cap_n].iter().any(|r| r.vid == head.vid)
+                    {
                         unchecked_heads.push(head.clone());
                     }
                 }
@@ -350,7 +363,7 @@ impl<T: VectorElement> SharedIndexState<T> {
             self.return_extra_workspace(rented);
         }
 
-        for i in 0..internal_num.min(local_results.results.len()) {
+        for i in 0..result_cap.min(local_results.results.len()) {
             let res = &local_results.results[i];
             if res.vid == -1 {
                 continue;
@@ -373,15 +386,15 @@ impl<T: VectorElement> SharedIndexState<T> {
             .load()
             .as_ref()
             .ok_or(ErrorCode::EmptyIndex)?;
-        let internal_num = self.options.load().search_internal_result_num.max(1) as usize;
+        let opts_load = self.options.load();
+        let internal_num = opts_load.search_internal_result_num.max(1) as usize;
+        let head_beam = internal_num.max(opts_load.head_search_beam.max(0) as usize);
+        let mixed_scale = opts_load.mixed_query_scale;
         let quantizer = self.quantizer.load();
         let num_extra_layers = self.extra_searchers.load().len();
 
         if query.result_num >= internal_num {
-            if let Some(ref q) = quantizer {
-                prepare_query_quantized_target(query, q);
-            }
-            top.search_index(query, false)?;
+            search_top_index_mixed(top.as_ref(), query, &quantizer, head_beam, mixed_scale)?;
             {
                 let n = query.result_num.min(query.results.len());
                 for res in &mut query.results[..n] {
@@ -400,10 +413,13 @@ impl<T: VectorElement> SharedIndexState<T> {
         } else {
             let mut internal_qr = QueryResult::new(&query.target, internal_num, query.with_meta);
             internal_qr.quantized_target = query.quantized_target.clone();
-            if let Some(ref q) = quantizer {
-                prepare_query_quantized_target(&mut internal_qr, q);
-            }
-            top.search_index(&mut internal_qr, false)?;
+            search_top_index_mixed(
+                top.as_ref(),
+                &mut internal_qr,
+                &quantizer,
+                head_beam,
+                mixed_scale,
+            )?;
             {
                 for res in &mut internal_qr.results[..internal_num] {
                     if res.vid == -1 {
@@ -425,6 +441,132 @@ impl<T: VectorElement> SharedIndexState<T> {
             query.results[..copy_n].clone_from_slice(&internal_qr.results[..copy_n]);
         }
         Ok(())
+    }
+}
+
+/// Searches `top` (`HeadIndex`), transparently handling mixed-precision SPANN where `top` is
+/// unquantized (`Int8` or `Float`) while lower SSD posting layers use a `RaBitQ` quantizer.
+pub(crate) fn search_top_index_mixed(
+    top: &dyn VectorIndex,
+    query: &mut QueryResult,
+    quantizer: &Option<Arc<dyn IQuantizer>>,
+    head_beam: usize,
+    mixed_query_scale: f32,
+) -> SptagResult<()> {
+    let dim = top.get_feature_dim().max(0) as usize;
+    if top.get_quantizer().is_none() && top.get_vector_value_type() == VectorValueType::Int8 && dim > 0 {
+        if query.target.len() == dim * std::mem::size_of::<f32>() {
+            let f_slice: &[f32] = bytemuck::cast_slice(&query.target);
+            let is_l2 = top.get_dist_calc_method() == DistCalcMethod::L2;
+            let scale = if !is_l2 && mixed_query_scale > 0.0 {
+                mixed_query_scale
+            } else {
+                127.0
+            };
+            let mut stack_i8 = [0i8; 1024];
+            let mut heap_i8: Vec<i8>;
+            let i8_slice: &mut [i8] = if dim <= 1024 {
+                &mut stack_i8[..dim]
+            } else {
+                heap_i8 = vec![0i8; dim];
+                &mut heap_i8[..]
+            };
+            for i in 0..dim {
+                i8_slice[i] = (f_slice[i] * scale).round().clamp(-128.0, 127.0) as i8;
+            }
+            let beam = query.result_num.max(head_beam);
+            let mut i8_qr = QueryResult::new(bytemuck::cast_slice(i8_slice), beam, false);
+            top.search_index(&mut i8_qr, false)?;
+            let ip_denom = scale * 127.0;
+            let has_q = quantizer.is_some();
+            let copy_n = query
+                .result_num
+                .min(query.results.len())
+                .min(i8_qr.results.len());
+            let prior_qt = query.quantized_target.take();
+            query.reset();
+            query.quantized_target = prior_qt;
+            for i in 0..copy_n {
+                let mut r = i8_qr.results[i].clone();
+                if r.vid != -1 && has_q {
+                    if is_l2 || (scale - 127.0).abs() <= f32::EPSILON {
+                        r.dist /= 16129.0;
+                    } else {
+                        r.dist = 1.0 - (16129.0 - r.dist) / ip_denom;
+                    }
+                }
+                query.results[i] = r;
+            }
+            if query.quantized_target.is_none() {
+                if let Some(ref q) = quantizer {
+                    prepare_query_quantized_target(query, q);
+                }
+            }
+            return Ok(());
+        } else if query.target.len() == dim {
+            let beam = query.result_num.max(head_beam);
+            let mut i8_qr = QueryResult::new(&query.target, beam, false);
+            top.search_index(&mut i8_qr, false)?;
+            let has_q = quantizer.is_some();
+            let copy_n = query
+                .result_num
+                .min(query.results.len())
+                .min(i8_qr.results.len());
+            let prior_qt = query.quantized_target.take();
+            query.reset();
+            query.quantized_target = prior_qt;
+            for i in 0..copy_n {
+                let mut r = i8_qr.results[i].clone();
+                if r.vid != -1 && has_q {
+                    r.dist /= 16129.0;
+                }
+                query.results[i] = r;
+            }
+            if query.quantized_target.is_none() {
+                if let Some(ref q) = quantizer {
+                    let mut f_tmp = vec![0.0_f32; dim];
+                    for (dst, &src) in f_tmp.iter_mut().zip(query.target.iter()) {
+                        *dst = ((src as i8) as f32) / 127.0;
+                    }
+                    let mut tmp_qr = QueryResult::new(bytemuck::cast_slice(&f_tmp), 1, false);
+                    prepare_query_quantized_target(&mut tmp_qr, q);
+                    query.quantized_target = tmp_qr.quantized_target;
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    if top.get_quantizer().is_none() && query.target.is_empty() {
+        return Err(ErrorCode::DimensionSizeMismatch);
+    }
+    if let Some(ref q) = quantizer {
+        if !query.target.is_empty() {
+            prepare_query_quantized_target(query, q);
+        }
+    }
+    if query.result_num < head_beam {
+        let mut beam_qr = QueryResult::new(&query.target, head_beam, false);
+        if top.get_quantizer().is_some() {
+            beam_qr.quantized_target = query.quantized_target.clone();
+        }
+        top.search_index(&mut beam_qr, false)?;
+        let copy_n = query
+            .result_num
+            .min(query.results.len())
+            .min(beam_qr.results.len());
+        query.results[..copy_n].clone_from_slice(&beam_qr.results[..copy_n]);
+        if query.quantized_target.is_none() {
+            query.quantized_target = beam_qr.quantized_target;
+        }
+        Ok(())
+    } else if top.get_quantizer().is_none() && query.quantized_target.is_some() {
+        let saved_qt = query.quantized_target.take();
+        let res = top.search_index(query, false);
+        query.quantized_target = saved_qt;
+        res
+    } else {
+        top.search_index(query, false)
     }
 }
 
@@ -543,9 +685,14 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
                 g.enable_data_compression,
             );
         } else {
+            let (dedup_mc, dedup_exp) = if self.quantizer.load().is_some() {
+                (2048, 2)
+            } else {
+                (g.max_check.max(16), g.hash_exp)
+            };
             ws.initialize(
-                g.max_check.max(16),
-                g.hash_exp,
+                dedup_mc,
+                dedup_exp,
                 g.search_internal_result_num.max(g.reassign_k).max(1) as usize,
                 max_page_bytes,
                 block_io,
@@ -593,6 +740,18 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
                     .with_block_pool(start_blocks, growth_blocks, max_blocks)
                     .with_disable_checkpoint(opts.disable_checkpoint);
                 fio_opts.search_posting_page_limit = search_posting_page_limit;
+                fio_opts.spdk_batch_size = opts.spdk_batch_size.max(1) as usize;
+                let cpp_aio_contexts = opts
+                    .io_threads
+                    .max(
+                        2 * opts.search_thread_num.max(opts.ssd_number_of_threads)
+                            + (opts.layers + 1)
+                                * (opts.insert_thread_num
+                                    + opts.reassign_thread_num
+                                    + opts.append_thread_num),
+                    )
+                    .clamp(64, 256) as usize;
+                fio_opts.aio_context_count = cpp_aio_contexts;
                 fio_opts.growth_threshold = opts.grow_threshold;
                 fio_opts.enable_checksum = opts.checksum_check;
                 fio_opts.checksum_in_multiget = opts.checksum_in_read;
@@ -634,6 +793,7 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
                     .with_block_pool(512, 2048, 1 << 22)
                     .with_disable_checkpoint(opts.disable_checkpoint);
                 fio_opts.search_posting_page_limit = search_posting_page_limit;
+                fio_opts.spdk_batch_size = opts.spdk_batch_size.max(1) as usize;
                 if opts.recovery && !opts.persistent_buffer_path.is_empty() {
                     fio_opts = fio_opts.with_recovery(&opts.persistent_buffer_path);
                 }
@@ -669,6 +829,10 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
 
     fn set_top_index(&self, idx: Option<Arc<dyn VectorIndex>>) {
         self.top_index.store(idx);
+    }
+
+    fn extra_layer_count(&self) -> usize {
+        self.extra_searchers.load().len()
     }
 
     fn get_top_sample_bytes(
@@ -791,16 +955,55 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
             return Ok(());
         }
 
-        let stored_dim = if let Some(q) = self.quantizer.load().as_ref() {
-            q.num_subvectors()
+        let converted_buf: Vec<u8>;
+        let (head_bytes, stored_dim): (&[u8], DimensionType) = if top.get_quantizer().is_some() {
+            let sub = self
+                .quantizer
+                .load()
+                .as_ref()
+                .map(|q| q.num_subvectors())
+                .unwrap_or(dim);
+            (vector_bytes, sub)
+        } else if let Some(q) = self.quantizer.load().as_ref() {
+            let feat_dim = top.get_feature_dim().max(dim).max(1) as usize;
+            if vector_bytes.len() == q.num_subvectors().max(1) as usize {
+                let mut rec_f32 = vec![0.0_f32; feat_dim];
+                q.reconstruct_vector(vector_bytes, bytemuck::cast_slice_mut(&mut rec_f32));
+                converted_buf = match top.get_vector_value_type() {
+                    VectorValueType::Int8 => {
+                        let v: Vec<i8> = rec_f32
+                            .iter()
+                            .map(|&x| (x * 127.0).round().clamp(-128.0, 127.0) as i8)
+                            .collect();
+                        bytemuck::cast_slice(&v).to_vec()
+                    }
+                    VectorValueType::Int16 => {
+                        let v: Vec<i16> = rec_f32
+                            .iter()
+                            .map(|&x| x.round().clamp(-32768.0, 32767.0) as i16)
+                            .collect();
+                        bytemuck::cast_slice(&v).to_vec()
+                    }
+                    VectorValueType::UInt8 => rec_f32
+                        .iter()
+                        .map(|&x| x.round().clamp(0.0, 255.0) as u8)
+                        .collect(),
+                    _ => bytemuck::cast_slice(&rec_f32).to_vec(),
+                };
+                (&converted_buf, feat_dim as DimensionType)
+            } else {
+                (vector_bytes, feat_dim as DimensionType)
+            }
         } else {
-            dim
+            (vector_bytes, dim)
         };
-        let (begin, end) = top.add_index_id(vector_bytes, 1, stored_dim)?;
-        {
-            // Publish `top_local_to_global_id[begin] = vid` BEFORE `top.add_index_idx` links `begin`
-            // into the navigable BKT graph so lock-free readers always see a valid global VID.
+        let (begin, end) = {
             let _wg = self.top_local_to_global_write_lock.lock();
+            if let Some(local_id) = self.top_global_to_local_id.get(&vid).map(|v| *v) {
+                let _ = top.reset_index_by_id(local_id);
+                return Ok(());
+            }
+            let (b, e) = top.add_index_id(head_bytes, 1, stored_dim)?;
             let cur_rows = self.top_local_to_global_id.rows();
             if cur_rows == 0 {
                 let blk = self.data_block_size();
@@ -809,13 +1012,14 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
                     .initialize(0, 1, blk, cap, None);
             }
             let cur_rows = self.top_local_to_global_id.rows();
-            if begin >= cur_rows {
-                let needed = begin - cur_rows + 1;
+            if b >= cur_rows {
+                let needed = b - cur_rows + 1;
                 self.top_local_to_global_id.add_batch(needed, None)?;
             }
-            self.top_local_to_global_id.set_row(begin, &[vid])?;
-            self.top_global_to_local_id.insert(vid, begin);
-        }
+            self.top_local_to_global_id.set_row(b, &[vid])?;
+            self.top_global_to_local_id.insert(vid, b);
+            (b, e)
+        };
         top.add_index_idx(begin, end)
     }
 
@@ -961,9 +1165,14 @@ impl<T: VectorElement> SpannParentOps for WeakParentOps<T> {
                 g.enable_data_compression,
             );
         } else {
+            let (dedup_mc, dedup_exp) = if self.quantizer.load().is_some() {
+                (2048, 2)
+            } else {
+                (g.max_check.max(16), g.hash_exp)
+            };
             ws.initialize(
-                g.max_check.max(16),
-                g.hash_exp,
+                dedup_mc,
+                dedup_exp,
                 g.search_internal_result_num.max(g.reassign_k).max(1) as usize,
                 max_page_bytes,
                 block_io,
@@ -985,6 +1194,12 @@ impl<T: VectorElement> SpannParentOps for WeakParentOps<T> {
 
     fn set_top_index(&self, idx: Option<Arc<dyn VectorIndex>>) {
         self.top_index.store(idx);
+    }
+
+    fn extra_layer_count(&self) -> usize {
+        self.upgrade()
+            .map(|s| s.extra_layer_count())
+            .unwrap_or(1)
     }
 
     fn get_top_sample_bytes(
@@ -1050,4 +1265,3 @@ impl<T: VectorElement> SpannParentOps for WeakParentOps<T> {
             .search_head_index(query, to_layer, ws)
     }
 }
-

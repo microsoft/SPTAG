@@ -649,15 +649,44 @@ fn query_heapify(results: &mut [BasicResult], count: usize) {
 }
 
 pub fn prepare_query_quantized_target(query: &mut QueryResult, quantizer: &Arc<dyn IQuantizer>) {
-    let qsize = quantizer.quantize_size();
     let need_quantize = match &query.quantized_target {
-        Some(buf) => buf.len() != qsize,
+        Some(buf) => !quantizer.is_valid_query_target_len(buf.len()),
         None => true,
     };
     if need_quantize {
+        let qsize = quantizer.quantize_size();
         let mut buf = vec![0u8; qsize];
         quantizer.quantize_vector(&query.target, &mut buf, quantizer.get_enable_adc());
         query.quantized_target = Some(buf);
+    }
+}
+
+/// Builds a `QueryResult` from a stored quantized codeword `stored_code`.
+/// When `needs_raw_target` is false (e.g. `BKTIndex`), skips `reconstruct_vector` (`O(D^2)` rotation)
+/// whenever the quantizer supports `prepare_stored_code_query`.
+pub fn make_query_from_stored_code(
+    stored_code: &[u8],
+    result_num: usize,
+    with_meta: bool,
+    quantizer: &Arc<dyn IQuantizer>,
+    needs_raw_target: bool,
+) -> QueryResult {
+    if let Some(qbuf) = quantizer.prepare_stored_code_query(stored_code) {
+        let mut qr = if needs_raw_target {
+            let mut rec = vec![0u8; quantizer.reconstruct_size()];
+            quantizer.reconstruct_vector(stored_code, &mut rec);
+            QueryResult::new(&rec, result_num, with_meta)
+        } else {
+            QueryResult::new(&[], result_num, with_meta)
+        };
+        qr.quantized_target = Some(qbuf);
+        qr
+    } else {
+        let mut rec = vec![0u8; quantizer.reconstruct_size()];
+        quantizer.reconstruct_vector(stored_code, &mut rec);
+        let mut qr = QueryResult::new(&rec, result_num, with_meta);
+        prepare_query_quantized_target(&mut qr, quantizer);
+        qr
     }
 }
 

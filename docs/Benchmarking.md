@@ -70,6 +70,15 @@ Before running, verify the configured input files really exist. Do not infer
 that a successful process used the intended dataset. The generator's fallback
 behavior is not an acceptable substitute for a named benchmark corpus.
 
+For `Int8` embedding corpora with non-zero mean bias (`||mean(base)||_2`
+non-trivial relative to vector norm), shift only the base vectors by the plain
+corpus mean using [`Tools/preprocessing/center_vectors.py`](../Tools/preprocessing/README.md)
+(without `--norm_center` or `--norm`) and index/query with
+`DistCalcMethod=InnerProduct`. Under `InnerProduct`, subtracting a constant
+center `c` from base vectors preserves the exact unshifted Ground-Truth ranking
+(`<q, x - c> = <q, x> - <q, c>`) without modifying queries while significantly
+improving `RNG` recall; do **not** pair base-only centroid shift with `L2`.
+
 ### Extract a SIFT1B prefix safely
 
 For `bigann_base.u8bin`, a DEFAULT UInt8 file with two little-endian 32-bit

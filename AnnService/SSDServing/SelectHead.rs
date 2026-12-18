@@ -238,6 +238,20 @@ pub fn select_head_internal<InternalT: VectorElement>(
     reader: &dyn VectorSetReader,
     quantizer: Option<Arc<dyn IQuantizer>>,
 ) -> SptagResult<Vec<SizeType>> {
+    if opts.select_type.trim().eq_ignore_ascii_case("Random")
+        && quantizer.is_none()
+        && (opts.dist_calc_method != DistCalcMethod::Cosine || reader.is_normalized())
+    {
+        if let Some(rpath) = reader.default_file_path() {
+            if rpath.is_file() {
+                if let Some(res) = try_select_head_random_streaming_default::<InternalT>(opts, rpath)
+                {
+                    return res;
+                }
+            }
+        }
+    }
+
     let (typed_data, count, dim) = prepare_internal_vectors::<InternalT>(opts, reader, quantizer.as_ref())?;
     let data = Dataset::<InternalT>::with_shape(
         count,
@@ -246,6 +260,7 @@ pub fn select_head_internal<InternalT: VectorElement>(
         count + 1,
         Some(&typed_data),
     );
+    drop(typed_data);
 
     select_head_adjust_options(opts, data.rows() as i32);
 
@@ -340,4 +355,106 @@ pub fn select_head_internal<InternalT: VectorElement>(
     }
 
     Ok(selected)
+}
+
+fn try_select_head_random_streaming_default<InternalT: VectorElement>(
+    opts: &mut Options,
+    src_path: &Path,
+) -> Option<SptagResult<Vec<SizeType>>> {
+    use std::io::{BufReader, Read};
+
+    let elem_size = std::mem::size_of::<InternalT>();
+    if elem_size == 0 {
+        return None;
+    }
+
+    let mut src_file = File::open(src_path).ok()?;
+    let file_len = src_file.metadata().ok()?.len();
+    let header_len = std::mem::size_of::<SizeType>() + std::mem::size_of::<DimensionType>();
+    if file_len < header_len as u64 {
+        return None;
+    }
+
+    let mut hdr = [0u8; 8];
+    src_file.read_exact(&mut hdr).ok()?;
+    let n_rows = i32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as SizeType;
+    let dt = i32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as DimensionType;
+    if n_rows <= 0 || dt <= 0 {
+        return None;
+    }
+    let row_bytes = (dt as usize).checked_mul(elem_size)?;
+    let total_payload = (n_rows as u64).checked_mul(row_bytes as u64)?;
+    if file_len < (header_len as u64).checked_add(total_payload)? {
+        return None;
+    }
+
+    let run = || -> SptagResult<Vec<SizeType>> {
+        select_head_adjust_options(opts, n_rows as i32);
+
+        let mut selected: Vec<SizeType> = if n_rows == 1 {
+            vec![0]
+        } else {
+            let mut v: Vec<SizeType> = (0..n_rows).collect();
+            let mut rng = ChaCha8Rng::seed_from_u64(5489);
+            v.shuffle(&mut rng);
+            let head_cnt = ((opts.ratio * (n_rows as f64)).round() as usize).min(v.len());
+            v.truncate(head_cnt);
+            v
+        };
+
+        let is_mem_dir = opts.index_directory.is_empty() || opts.index_directory == ":memory:";
+        if !opts.no_output && !is_mem_dir {
+            selected.sort_unstable();
+
+            let index_dir = Path::new(&opts.index_directory);
+            if !opts.index_directory.is_empty() {
+                fs::create_dir_all(index_dir).map_err(|_| ErrorCode::FailedCreateFile)?;
+            }
+
+            let head_vec_path = index_dir.join(&opts.head_vector_file);
+            let head_id_path = index_dir.join(&opts.head_id_file);
+
+            let vec_file = File::create(&head_vec_path).map_err(|_| ErrorCode::FailedCreateFile)?;
+            let id_file = File::create(&head_id_path).map_err(|_| ErrorCode::FailedCreateFile)?;
+            let mut vec_out = BufWriter::with_capacity(8 * 1024 * 1024, vec_file);
+            let mut id_out = BufWriter::with_capacity(4 * 1024 * 1024, id_file);
+
+            let val = selected.len() as SizeType;
+            write_size_type(&mut vec_out, val)?;
+            write_size_type(&mut id_out, val)?;
+            vec_out.write_i32::<LittleEndian>(dt)?;
+            id_out.write_i32::<LittleEndian>(1)?;
+
+            let mut reader = BufReader::with_capacity(8 * 1024 * 1024, src_file);
+            let chunk_rows: usize = (256 * 1024 * 1024 / row_bytes).max(1);
+            let mut chunk_buf = vec![0u8; chunk_rows * row_bytes];
+            let mut sel_idx = 0usize;
+            let mut cur_row: usize = 0;
+            let total_rows = n_rows as usize;
+
+            while cur_row < total_rows && sel_idx < selected.len() {
+                let take_rows = chunk_rows.min(total_rows - cur_row);
+                let slice = &mut chunk_buf[..take_rows * row_bytes];
+                reader.read_exact(slice).map_err(|_| ErrorCode::DiskIOFail)?;
+                let chunk_end = cur_row + take_rows;
+                while sel_idx < selected.len() && (selected[sel_idx] as usize) < chunk_end {
+                    let vid = selected[sel_idx];
+                    let local = (vid as usize) - cur_row;
+                    write_size_type(&mut id_out, vid)?;
+                    vec_out
+                        .write_all(&slice[local * row_bytes..(local + 1) * row_bytes])
+                        .map_err(|_| ErrorCode::DiskIOFail)?;
+                    sel_idx += 1;
+                }
+                cur_row = chunk_end;
+            }
+
+            vec_out.flush().map_err(|_| ErrorCode::DiskIOFail)?;
+            id_out.flush().map_err(|_| ErrorCode::DiskIOFail)?;
+        }
+
+        Ok(selected)
+    };
+
+    Some(run())
 }

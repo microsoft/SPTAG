@@ -70,9 +70,10 @@ pub mod Graph {
         GraphType, NeighborhoodGraph,
     };
     pub use crate::Core::Common::workspace::{
-        basic_result_less, normalize_slice_exact, prepare_query_quantized_target, query_add_point,
-        query_sort_result, query_worst_dist, DistPriorityQueue, FilterFn, Heap, NodeDistPair,
-        OptHashPosVector, WorkSpace, WorkSpacePool,
+        basic_result_less, make_query_from_stored_code, normalize_slice_exact,
+        prepare_query_quantized_target, query_add_point, query_sort_result, query_worst_dist,
+        DistPriorityQueue, FilterFn, Heap, NodeDistPair, OptHashPosVector, WorkSpace,
+        WorkSpacePool,
     };
     pub use crate::Core::KDT::KdtIndex;
     pub use crate::Core::index_ini::IniReader;

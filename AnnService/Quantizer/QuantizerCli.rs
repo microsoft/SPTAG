@@ -384,6 +384,13 @@ fn load_rabitq_local_centroids(path: &str, dim: DimensionType) -> SptagResult<Ve
         .ok_or(ErrorCode::FailedParseValue)
 }
 
+fn convert_i8_vs_to_unit_f32(set: &BasicVectorSet) -> SptagResult<BasicVectorSet> {
+    let i8_slice = set.as_slice::<i8>().ok_or(ErrorCode::FailedParseValue)?;
+    let inv = 1.0_f32 / 127.0_f32;
+    let f32_vec: Vec<f32> = i8_slice.iter().map(|&x| (x as f32) * inv).collect();
+    BasicVectorSet::from_slice(&f32_vec, set.dimension())
+}
+
 fn quantize_and_save(
     reader: &dyn VectorSetReader,
     options: &QuantizerOptions,
@@ -413,6 +420,11 @@ fn quantize_and_save(
         }
         let count_u = count as usize;
 
+        if options.quantizer_type == QuantizerType::RaBitQQuantizer
+            && set.value_type() == VectorValueType::Int8
+        {
+            set = convert_i8_vs_to_unit_f32(&set)?;
+        }
         if options.normalized {
             set.normalize(threads);
         }
@@ -724,7 +736,10 @@ pub fn run(options: &QuantizerOptions) -> SptagResult<QuantizerRunReport> {
         }
 
         QuantizerType::RaBitQQuantizer => {
-            if options.input_value_type != VectorValueType::Float {
+            if !matches!(
+                options.input_value_type,
+                VectorValueType::Float | VectorValueType::Int8
+            ) {
                 return Err(ErrorCode::FailedParseValue);
             }
 
@@ -747,7 +762,12 @@ pub fn run(options: &QuantizerOptions) -> SptagResult<QuantizerRunReport> {
             let quantizer = if let Some(q) = existing_q {
                 q
             } else {
-                let train_set = reader.get_vector_set(0, options.training_samples)?;
+                let raw_train = reader.get_vector_set(0, options.training_samples)?;
+                let train_set = if raw_train.value_type() == VectorValueType::Int8 {
+                    convert_i8_vs_to_unit_f32(&raw_train)?
+                } else {
+                    raw_train
+                };
                 if train_set.count() <= 0 {
                     return Err(ErrorCode::EmptyData);
                 }

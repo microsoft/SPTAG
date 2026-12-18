@@ -40,6 +40,7 @@ struct BktParams {
     add_count_for_rebuild: SizeType,
     delete_percentage_for_refine: f32,
     number_of_threads: i32,
+    rebuild_threads: i32,
     dist_calc_method: DistCalcMethod,
     max_check: i32,
     threshold_no_better_propagation: i32,
@@ -65,6 +66,7 @@ impl Default for BktParams {
             add_count_for_rebuild: 1000,
             delete_percentage_for_refine: 0.4,
             number_of_threads: 1,
+            rebuild_threads: 1,
             dist_calc_method: DistCalcMethod::Cosine,
             max_check: 8192,
             threshold_no_better_propagation: 3,
@@ -347,10 +349,23 @@ impl<T: VectorElement> BktInner<T> {
         let trees = self.trees.clone();
         let graph = self.graph.clone();
         let running_flag = self.rebuild_running.clone();
+        let host_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let configured_rebuild = self.params.read().rebuild_threads.max(1) as usize;
+        let rebuild_threads = configured_rebuild.min(host_cpus).max(1);
         let mut new_trees = trees.read().clone_config();
 
         let handle = std::thread::spawn(move || {
-            new_trees.build_trees(&samples, dist_method, 1, None, None, false, None);
+            new_trees.build_trees(
+                &samples,
+                dist_method,
+                rebuild_threads,
+                None,
+                None,
+                rebuild_threads > 1,
+                None,
+            );
             {
                 let nb_last = graph.neighborhood_size() - 1;
                 for (&k, _) in trees.load().sample_map() {
@@ -418,6 +433,7 @@ impl<T: VectorElement> BktInner<T> {
 
         self.samples
             .initialize(vector_num, stored_dim, block_size, capacity, Some(&vecs));
+        drop(vecs);
         self.deleted_id.initialize(
             vector_num,
             block_size,
@@ -992,6 +1008,7 @@ impl<T: VectorElement> BktInner<T> {
             "tptbalancefactor" => g.tpt_balance_factor.to_string(),
             "paralleltptbuild" => g.tpt_parallel_build.to_string(),
             "numberofthreads" => p.number_of_threads.to_string(),
+            "rebuildthreads" => p.rebuild_threads.to_string(),
             "distcalcmethod" => format_dist_method(p.dist_calc_method).to_string(),
             "deletepercentageforrefine" => p.delete_percentage_for_refine.to_string(),
             "addcountforrebuild" => p.add_count_for_rebuild.to_string(),
@@ -1166,6 +1183,11 @@ impl<T: VectorElement> BktInner<T> {
                     self.graph.config.update(|c| c.thread_num = x);
                 }
             }
+            "rebuildthreads" => {
+                if let Ok(x) = v.parse() {
+                    self.params.update(|p| p.rebuild_threads = x);
+                }
+            }
             "distcalcmethod" => {
                 if let Ok(m) = DistCalcMethod::from_str(v) {
                     self.params.update(|p| p.dist_calc_method = m);
@@ -1270,6 +1292,11 @@ impl<T: VectorElement> GraphIndexContext<T> for BktInner<T> {
     }
 
     #[inline]
+    fn needs_raw_query_target(&self) -> bool {
+        false
+    }
+
+    #[inline]
     fn dist_between_stored(&self, x: &[T], y: &[T]) -> f32 {
         let method = self.fast_dist_method();
         if let Some(q) = self.fast_quantizer() {
@@ -1281,6 +1308,19 @@ impl<T: VectorElement> GraphIndexContext<T> for BktInner<T> {
             };
         }
         compute_distance(x, y, method)
+    }
+
+    #[inline]
+    fn dist_from_prepared_query(&self, prepared_x: &[u8], stored_y: &[T]) -> f32 {
+        let method = self.fast_dist_method();
+        if let Some(q) = self.fast_quantizer() {
+            let yb = bytemuck::cast_slice(stored_y);
+            return match method {
+                DistCalcMethod::L2 => q.l2_distance(prepared_x, yb),
+                _ => q.cosine_distance(prepared_x, yb),
+            };
+        }
+        compute_distance(bytemuck::cast_slice(prepared_x), stored_y, method)
     }
 
     fn refine_search(&self, query: &mut QueryResult, search_deleted: bool) {

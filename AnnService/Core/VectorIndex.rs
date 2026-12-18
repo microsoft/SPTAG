@@ -22,6 +22,17 @@ pub trait IQuantizer: Send + Sync {
     fn quantize_vector(&self, raw_vec: &[u8], vec_out: &mut [u8], adc: bool);
     fn quantize_size(&self) -> usize;
 
+    /// Returns true if `len` matches a valid `QueryResult::quantized_target` buffer for this quantizer.
+    fn is_valid_query_target_len(&self, len: usize) -> bool {
+        len == self.quantize_size()
+    }
+
+    /// Prepares a fast predecoded query buffer directly from an already-encoded stored codeword `stored_code`,
+    /// avoiding redundant `reconstruct_vector` + `quantize_vector` roundtrips and per-candidate re-unpacking.
+    fn prepare_stored_code_query(&self, _stored_code: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
     fn reconstruct_vector(&self, qvec: &[u8], vec_out: &mut [u8]);
     fn reconstruct_size(&self) -> usize;
     fn reconstruct_dim(&self) -> DimensionType;
@@ -36,6 +47,11 @@ pub trait IQuantizer: Send + Sync {
     fn get_base(&self) -> i32;
     fn trained(&self) -> bool {
         true
+    }
+
+    /// Returns `(padded_dim, bits)` when this quantizer is a global IP-capable RaBitQ model in ADC mode.
+    fn rabitq_global_ip_adc_params(&self) -> Option<(usize, u8)> {
+        None
     }
 }
 
@@ -148,6 +164,30 @@ pub trait KeyValueIO: Send + Sync {
         }
         Ok(())
     }
+
+    /// Streams completed postings to `on_posting(key_idx, posting_bytes)` as I/O completes,
+    /// returning pure I/O wait time in microseconds so callers can overlap CPU scoring with ongoing DMA.
+    fn multi_get_streaming(
+        &self,
+        keys: &[SizeType],
+        buffers: &mut [Vec<u8>],
+        lengths: &mut Vec<Option<usize>>,
+        timeout: Duration,
+        on_posting: &mut dyn FnMut(usize, &[u8]),
+    ) -> SptagResult<f64> {
+        let t0 = std::time::Instant::now();
+        self.multi_get_into(keys, buffers, lengths, timeout)?;
+        let io_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        for (i, len_opt) in lengths.iter().copied().enumerate() {
+            if let Some(n) = len_opt {
+                if i < buffers.len() {
+                    on_posting(i, &buffers[i][..n]);
+                }
+            }
+        }
+        Ok(io_us)
+    }
+
     fn multi_get_str(&self, keys: &[String], timeout: Duration) -> SptagResult<Vec<Option<Vec<u8>>>> {
         keys.iter().map(|k| self.get_str(k, timeout)).collect()
     }
