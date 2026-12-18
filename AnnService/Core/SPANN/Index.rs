@@ -1133,6 +1133,7 @@ impl<T: VectorElement> SpannIndex<T> {
                 &quantizer,
                 head_beam,
                 mixed_scale,
+                true,
             )?;
             let head_end = Instant::now();
             if let Some(st) = stats.as_deref_mut() {
@@ -1169,6 +1170,7 @@ impl<T: VectorElement> SpannIndex<T> {
                 &quantizer,
                 head_beam,
                 mixed_scale,
+                true,
             )?;
             let head_end = Instant::now();
             if let Some(st) = stats.as_deref_mut() {
@@ -1409,6 +1411,7 @@ impl<T: VectorElement> SpannIndex<T> {
         let vids: Vec<SizeType> = (begin..end).collect();
         let quantizer = self.state.quantizer.read().clone();
 
+        let mut assign_vs_opt: Option<BasicVectorSet> = None;
         let vector_set = if let Some(ref q) = quantizer {
             let sub_dim = q.num_subvectors();
             let sub_u = sub_dim.max(1) as usize;
@@ -1426,29 +1429,49 @@ impl<T: VectorElement> SpannIndex<T> {
                 && (dimension as usize) != rec_sz
             {
                 // Raw Int8 vectors passed into a mixed-precision / quantized Float SPANN index:
-                // convert each Int8 vector to Float32 and quantize into RaBitQ / PQ codes.
+                // keep exact Int8 vectors for lossless HeadIndex routing and quantize into RaBitQ / PQ codes in parallel.
                 let dim_u = dimension as usize;
                 let mut codes = vec![0u8; n * sub_u];
-                let mut f_row = vec![0.0_f32; dim_u];
-                for i in 0..n {
+                let encode_one = |i: usize, dst: &mut [u8]| {
                     let src = &data[i * dim_u..(i + 1) * dim_u];
+                    let mut stack_f = [0.0_f32; 1024];
+                    let mut heap_f: Vec<f32>;
+                    let f_row: &mut [f32] = if dim_u <= 1024 {
+                        &mut stack_f[..dim_u]
+                    } else {
+                        heap_f = vec![0.0_f32; dim_u];
+                        &mut heap_f[..]
+                    };
                     for d in 0..dim_u {
                         f_row[d] = ((src[d] as i8) as f32) / 127.0;
                     }
                     if method == DistCalcMethod::Cosine && !normalized {
                         let norm = f_row.iter().map(|&v| v * v).sum::<f32>().sqrt();
                         if norm > 0.0 {
-                            for v in &mut f_row {
+                            for v in f_row.iter_mut() {
                                 *v /= norm;
                             }
                         }
                     }
-                    q.quantize_vector(
-                        bytemuck::cast_slice(&f_row),
-                        &mut codes[i * sub_u..(i + 1) * sub_u],
-                        false,
-                    );
+                    q.quantize_vector(bytemuck::cast_slice(f_row), dst, false);
+                };
+                if n >= 8 {
+                    use rayon::prelude::*;
+                    codes
+                        .par_chunks_mut(sub_u)
+                        .enumerate()
+                        .for_each(|(i, dst)| encode_one(i, dst));
+                } else {
+                    for (i, dst) in codes.chunks_mut(sub_u).enumerate() {
+                        encode_one(i, dst);
+                    }
                 }
+                assign_vs_opt = Some(BasicVectorSet::from_bytes(
+                    data.to_vec(),
+                    VectorValueType::Int8,
+                    dimension,
+                    vector_num,
+                )?);
                 BasicVectorSet::from_bytes(codes, VectorValueType::UInt8, sub_dim, vector_num)?
             } else {
                 if data.len() < n * rec_sz {
@@ -1464,13 +1487,24 @@ impl<T: VectorElement> SpannIndex<T> {
                     raw_vs.normalize(threads);
                 }
                 let mut codes = vec![0u8; n * sub_u];
-                for i in 0..n {
-                    q.quantize_vector(
-                        raw_vs.get_vector(i as SizeType).unwrap(),
-                        &mut codes[i * sub_u..(i + 1) * sub_u],
-                        false,
-                    );
+                if n >= 8 {
+                    use rayon::prelude::*;
+                    codes
+                        .par_chunks_mut(sub_u)
+                        .enumerate()
+                        .for_each(|(i, dst)| {
+                            q.quantize_vector(raw_vs.get_vector(i as SizeType).unwrap(), dst, false);
+                        });
+                } else {
+                    for i in 0..n {
+                        q.quantize_vector(
+                            raw_vs.get_vector(i as SizeType).unwrap(),
+                            &mut codes[i * sub_u..(i + 1) * sub_u],
+                            false,
+                        );
+                    }
                 }
+                assign_vs_opt = Some(raw_vs);
                 BasicVectorSet::from_bytes(codes, VectorValueType::UInt8, sub_dim, vector_num)?
             }
         } else {
@@ -1496,7 +1530,8 @@ impl<T: VectorElement> SpannIndex<T> {
         let mut ws = self.state.rent_extra_workspace();
         ws.deduper.clear();
         ws.posting_ids.clear();
-        let res = layer0.add_index(&mut ws, &vector_set, begin, false);
+        let res =
+            layer0.add_index_with_assign(&mut ws, &vector_set, assign_vs_opt.as_ref(), begin, false);
         self.state.return_extra_workspace(ws);
         res?;
 

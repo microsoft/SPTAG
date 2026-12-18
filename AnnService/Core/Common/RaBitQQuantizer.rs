@@ -1403,24 +1403,67 @@ impl IQuantizer for RaBitQQuantizer {
 
         if !zero_residual {
             let ex_bits = bits - 1;
-            let mut residual = vec![0.0_f32; p];
-            let mut binary_code = vec![0u8; p];
+            let mut residual_stack = [0.0_f32; 1024];
+            let mut binary_stack = [0u8; 1024];
+            let mut total_stack = [0u8; 1024];
+            let mut ex_only_stack = [0u8; 1024];
+            let mut u_cb_stack = [0.0_f32; 1024];
+            let mut xu_cb_stack = [0.0_f32; 1024];
+
+            let mut residual_heap: Vec<f32>;
+            let mut binary_heap: Vec<u8>;
+            let mut total_heap: Vec<u8>;
+            let mut ex_only_heap: Vec<u8>;
+            let mut u_cb_heap: Vec<f32>;
+            let mut xu_cb_heap: Vec<f32>;
+
+            let (residual, binary_code, total_code, ex_code_only, u_cb, xu_cb): (
+                &mut [f32],
+                &mut [u8],
+                &mut [u8],
+                &mut [u8],
+                &mut [f32],
+                &mut [f32],
+            ) = if p <= 1024 {
+                (
+                    &mut residual_stack[..p],
+                    &mut binary_stack[..p],
+                    &mut total_stack[..p],
+                    &mut ex_only_stack[..p],
+                    &mut u_cb_stack[..p],
+                    &mut xu_cb_stack[..p],
+                )
+            } else {
+                residual_heap = vec![0.0_f32; p];
+                binary_heap = vec![0u8; p];
+                total_heap = vec![0u8; p];
+                ex_only_heap = vec![0u8; p];
+                u_cb_heap = vec![0.0_f32; p];
+                xu_cb_heap = vec![0.0_f32; p];
+                (
+                    &mut residual_heap[..],
+                    &mut binary_heap[..],
+                    &mut total_heap[..],
+                    &mut ex_only_heap[..],
+                    &mut u_cb_heap[..],
+                    &mut xu_cb_heap[..],
+                )
+            };
+
             for i in 0..p {
                 let r = prepared[i] - centroid[i];
                 residual[i] = r;
                 binary_code[i] = u8::from(r > 0.0);
             }
 
-            let mut total_code = vec![0u8; p];
             let ipnorm_inv = if ex_bits > 0 {
-                ex_bits_code(&residual, p, ex_bits, &mut total_code, self.t_const)
+                ex_bits_code(residual, p, ex_bits, total_code, self.t_const)
             } else {
                 1.0_f32
             };
 
-            let mut ex_code_only = Vec::new();
             if ex_bits > 0 {
-                ex_code_only = total_code.clone();
+                ex_code_only.copy_from_slice(total_code);
             }
 
             for i in 0..p {
@@ -1429,16 +1472,15 @@ impl IQuantizer for RaBitQQuantizer {
 
             // Scalar reconstruction factors (RECONSTRUCTION mode in rabitq_scalar_impl)
             let cb = -(((1usize << ex_bits) as f32) - 0.5_f32);
-            let mut u_cb = vec![0.0_f32; p];
             for i in 0..p {
                 u_cb[i] = (total_code[i] as f32) + cb;
             }
 
-            let l2_sqr = l2norm_sqr_f32(&residual);
+            let l2_sqr = l2norm_sqr_f32(residual);
             let norm_data = l2_sqr.sqrt();
-            let norm_quan = l2norm_sqr_f32(&u_cb).sqrt();
+            let norm_quan = l2norm_sqr_f32(u_cb).sqrt();
             let cos_sim = if norm_data * norm_quan > 0.0 {
-                dot_f32(&residual, &u_cb) / (norm_data * norm_quan)
+                dot_f32(residual, u_cb) / (norm_data * norm_quan)
             } else {
                 0.0
             };
@@ -1450,7 +1492,6 @@ impl IQuantizer for RaBitQQuantizer {
             lower_value = delta * cb;
 
             // Distance estimator factors (one_bit_code_with_factor for 1-bit; ex_bits_code_with_factor for >= 2-bit)
-            let mut xu_cb = vec![0.0_f32; p];
             if bits == 1 {
                 for i in 0..p {
                     xu_cb[i] = (binary_code[i] as f32) - 0.5_f32;
@@ -1463,13 +1504,13 @@ impl IQuantizer for RaBitQQuantizer {
                 }
             }
 
-            let mut ip_resi_xucb = dot_f32(&residual, &xu_cb);
-            let ip_cent_xucb = dot_f32(centroid, &xu_cb);
+            let mut ip_resi_xucb = dot_f32(residual, xu_cb);
+            let ip_cent_xucb = dot_f32(centroid, xu_cb);
             if ip_resi_xucb == 0.0 {
                 ip_resi_xucb = f32::INFINITY;
             }
 
-            let err_inner = (((l2_sqr * l2norm_sqr_f32(&xu_cb)) / (ip_resi_xucb * ip_resi_xucb))
+            let err_inner = (((l2_sqr * l2norm_sqr_f32(xu_cb)) / (ip_resi_xucb * ip_resi_xucb))
                 - 1.0)
                 .max(0.0)
                 / ((p - 1) as f32);
@@ -1484,29 +1525,38 @@ impl IQuantizer for RaBitQQuantizer {
             f_error = 2.0 * tmp_error;
 
             let packed_bytes = self.packed_code_bytes();
-            pack_rabitqplus_code(&total_code, &mut vec_out[..packed_bytes], p, bits);
-        }
+            pack_rabitqplus_code(total_code, &mut vec_out[..packed_bytes], p, bits);
 
-        let factors_off = self.packed_code_bytes();
-        vec_out[factors_off..factors_off + 4].copy_from_slice(&f_add.to_le_bytes());
-        vec_out[factors_off + 4..factors_off + 8].copy_from_slice(&f_rescale.to_le_bytes());
-        vec_out[factors_off + 8..factors_off + 12].copy_from_slice(&f_error.to_le_bytes());
-        vec_out[factors_off + 12..factors_off + 16].copy_from_slice(&delta.to_le_bytes());
-        vec_out[factors_off + 16..factors_off + 20].copy_from_slice(&lower_value.to_le_bytes());
+            let factors_off = packed_bytes;
+            vec_out[factors_off..factors_off + 4].copy_from_slice(&f_add.to_le_bytes());
+            vec_out[factors_off + 4..factors_off + 8].copy_from_slice(&f_rescale.to_le_bytes());
+            vec_out[factors_off + 8..factors_off + 12].copy_from_slice(&f_error.to_le_bytes());
+            vec_out[factors_off + 12..factors_off + 16].copy_from_slice(&delta.to_le_bytes());
+            vec_out[factors_off + 16..factors_off + 20].copy_from_slice(&lower_value.to_le_bytes());
 
-        if self.has_ip_factor() {
-            let mut residual = vec![0.0_f32; p];
-            for i in 0..p {
-                residual[i] = prepared[i] - centroid[i];
+            if self.has_ip_factor() {
+                let ip_add =
+                    1.0_f32 - dot_f32(residual, centroid) + 0.5_f32 * (f_add - l2_sqr);
+                let ip_off = factors_off + IP_ADD_FACTOR_INDEX * 4;
+                vec_out[ip_off..ip_off + 4].copy_from_slice(&ip_add.to_le_bytes());
             }
-            let ip_add = 1.0_f32 - dot_f32(&residual, centroid)
-                + 0.5_f32 * (f_add - l2norm_sqr_f32(&residual));
-            let ip_off = factors_off + IP_ADD_FACTOR_INDEX * 4;
-            vec_out[ip_off..ip_off + 4].copy_from_slice(&ip_add.to_le_bytes());
+        } else {
+            let factors_off = self.packed_code_bytes();
+            vec_out[factors_off..factors_off + 4].copy_from_slice(&f_add.to_le_bytes());
+            vec_out[factors_off + 4..factors_off + 8].copy_from_slice(&f_rescale.to_le_bytes());
+            vec_out[factors_off + 8..factors_off + 12].copy_from_slice(&f_error.to_le_bytes());
+            vec_out[factors_off + 12..factors_off + 16].copy_from_slice(&delta.to_le_bytes());
+            vec_out[factors_off + 16..factors_off + 20].copy_from_slice(&lower_value.to_le_bytes());
+
+            if self.has_ip_factor() {
+                let ip_off = factors_off + IP_ADD_FACTOR_INDEX * 4;
+                vec_out[ip_off..ip_off + 4].copy_from_slice(&1.0_f32.to_le_bytes());
+            }
         }
 
         if local_count > 0 {
-            let cid_off = factors_off + self.code_factor_count * std::mem::size_of::<f32>();
+            let cid_off =
+                self.packed_code_bytes() + self.code_factor_count * std::mem::size_of::<f32>();
             vec_out[cid_off..cid_off + 4].copy_from_slice(&centroid_id.to_le_bytes());
         }
     }

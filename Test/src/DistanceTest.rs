@@ -152,3 +152,56 @@ fn test_compute_distance_bytes_unaligned_and_multithreaded_selector() {
     });
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn test_i8_vnni_extreme_bounds_and_prepared_query_256() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x3003);
+    for &dim in &[64usize, 65, 128, 193, 256, 300] {
+        let mut x = vec![0i8; dim];
+        let mut y = vec![0i8; dim];
+        for i in 0..dim {
+            x[i] = match i % 5 {
+                0 => -128,
+                1 => 127,
+                2 => -1,
+                3 => 0,
+                _ => rng.gen_range(-128i8..=127i8),
+            };
+            y[i] = match (i + 2) % 5 {
+                0 => -128,
+                1 => 127,
+                2 => -1,
+                3 => 0,
+                _ => rng.gen_range(-128i8..=127i8),
+            };
+        }
+        let expected_cos = distance::scalar::cosine_i8(&x, &y);
+        let expected_l2 = distance::scalar::l2_i8(&x, &y);
+        assert_rel_close(compute_cosine_distance(&x, &y), expected_cos, 1e-5, "i8 extreme Cos");
+        assert_rel_close(compute_l2_distance(&x, &y), expected_l2, 1e-5, "i8 extreme L2");
+        assert_rel_close(
+            compute_distance_bytes(
+                VectorValueType::Int8,
+                DistCalcMethod::InnerProduct,
+                bytemuck::cast_slice(&x),
+                bytemuck::cast_slice(&y),
+                dim,
+            ),
+            expected_cos,
+            1e-5,
+            "i8 bytes IP",
+        );
+        if dim == 256 {
+            if let Some(pq) = PreparedCosineI8Query256::from_i8_bytes(bytemuck::cast_slice(&x)) {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let got = unsafe { pq.score_row_ptr(y.as_ptr() as *const u8) };
+                    assert_rel_close(got, expected_cos, 1e-5, "PreparedCosineI8Query256");
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                let _ = pq;
+            }
+        }
+    }
+}
+

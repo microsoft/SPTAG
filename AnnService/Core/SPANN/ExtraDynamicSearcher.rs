@@ -78,6 +78,7 @@ unsafe fn scan_posting_fast_ip_avx512(
     vec_info_size: usize,
     vec_data_size: usize,
     fast_q: &crate::Core::Common::FastIpQuery256,
+    lcb_scale: f32,
     local_vm_opt: Option<&LocalVersionMap>,
     version_map: &dyn IVersionMap,
     version_read_policy: VersionReadPolicy,
@@ -197,7 +198,11 @@ unsafe fn scan_posting_fast_ip_avx512(
 
         let f_rescale = f32::from_bits((c_ptr.add(pb + 4) as *const u32).read_unaligned().to_le());
         let ip_add = f32::from_bits((c_ptr.add(pb + 20) as *const u32).read_unaligned().to_le());
-        let dist = ip_add + neg_c_dot + (0.5_f32 * f_rescale) * (ip + k1_scaled);
+        let mut dist = ip_add + neg_c_dot + (0.5_f32 * f_rescale) * (ip + k1_scaled);
+        if lcb_scale != 0.0 {
+            let f_error = f32::from_bits((c_ptr.add(pb + 8) as *const u32).read_unaligned().to_le());
+            dist -= lcb_scale * f_error;
+        }
 
         if !need_stale_count {
             let worst = results[0].dist;
@@ -867,6 +872,16 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         stored_query_vec: &[u8],
         check_head_id: SizeType,
     ) -> SptagResult<(bool, Vec<BasicResult>)> {
+        self.rng_selection_with_raw(ws, stored_query_vec, None, check_head_id)
+    }
+
+    fn rng_selection_with_raw(
+        &self,
+        ws: &mut ExtraWorkSpace,
+        stored_query_vec: &[u8],
+        raw_assign_vec: Option<&[u8]>,
+        check_head_id: SizeType,
+    ) -> SptagResult<(bool, Vec<BasicResult>)> {
         let opts = self.parent.options_ref();
         let cand_num = opts.internal_result_num.max(1) as usize;
         let max_replicas = opts.replica_count.max(1) as usize;
@@ -874,13 +889,60 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
 
         let dist_method = opts.dist_calc_method;
         let q_opt = self.parent.quantizer_ref();
-        let mut qr = self.make_upper_layer_query(stored_query_vec, cand_num);
+        let direct_top_i8 = self.layer + 1 >= self.parent.extra_layer_count()
+            && q_opt.is_some()
+            && self.parent.top_index().is_some_and(|top| {
+                top.get_quantizer().is_none()
+                    && top.get_vector_value_type() == VectorValueType::Int8
+            });
+
+        let mut qr = match raw_assign_vec {
+            Some(raw_v) if direct_top_i8 => QueryResult::new(raw_v, cand_num, false),
+            _ => self.make_upper_layer_query(stored_query_vec, cand_num),
+        };
 
         self.parent
             .search_head_index(&mut qr, self.layer + 1, Some(ws))?;
 
         let mut selections: Vec<BasicResult> = Vec::with_capacity(max_replicas);
         let mut selected_vecs: Vec<Vec<u8>> = Vec::with_capacity(max_replicas);
+
+        if direct_top_i8 {
+            let feat_dim = self.parent.feature_dim().max(1) as usize;
+            let raw_dist_fn =
+                crate::Core::Common::select_distance_bytes_fn(VectorValueType::Int8, dist_method);
+            for cand in qr.results.iter().take(cand_num) {
+                if selections.len() >= max_replicas || cand.vid == -1 {
+                    break;
+                }
+                let cand_i8_opt = self.parent.get_top_sample_bytes(cand.vid, true);
+                let mut rng_accepted = true;
+                if let Some(ref cand_i8) = cand_i8_opt {
+                    if cand_i8.len() == feat_dim {
+                        for prev_i8 in &selected_vecs {
+                            let nn_dist = unsafe {
+                                raw_dist_fn(cand_i8.as_ptr(), prev_i8.as_ptr(), feat_dim)
+                            } / 16129.0;
+                            if rng_factor * nn_dist <= cand.dist {
+                                rng_accepted = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !rng_accepted {
+                    continue;
+                }
+                if cand.vid == check_head_id {
+                    return Ok((false, selections));
+                }
+                selections.push(cand.clone());
+                if let Some(cv) = cand_i8_opt {
+                    selected_vecs.push(cv);
+                }
+            }
+            return Ok((true, selections));
+        }
 
         for cand in qr.results.iter().take(cand_num) {
             if selections.len() >= max_replicas || cand.vid == -1 {
@@ -2820,6 +2882,14 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                 None
             };
 
+        let lcb_scale: f32 = if opts.rabitq_lcb_weight != 0.0 {
+            fast_ip_opt
+                .as_ref()
+                .map_or(0.0, |fq| 0.5_f32 * opts.rabitq_lcb_weight * fq.q_norm)
+        } else {
+            0.0
+        };
+
         let mut disk_read: i32 = 0;
         let mut disk_io: i32 = 0;
         let mut list_elements: i32 = 0;
@@ -2880,6 +2950,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                                 vec_info_size,
                                 vec_data_size,
                                 fast_q,
+                                lcb_scale,
                                 local_vm_opt,
                                 &*self.inner.version_map,
                                 version_read_policy,
@@ -4278,6 +4349,17 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         begin: SizeType,
         disable_split: bool,
     ) -> SptagResult<()> {
+        self.add_index_with_assign(ws, vector_set, None, begin, disable_split)
+    }
+
+    fn add_index_with_assign(
+        &self,
+        ws: &mut ExtraWorkSpace,
+        vector_set: &BasicVectorSet,
+        assign_vectors: Option<&BasicVectorSet>,
+        begin: SizeType,
+        disable_split: bool,
+    ) -> SptagResult<()> {
         let count = vector_set.count();
         if count <= 0 {
             return Ok(());
@@ -4332,7 +4414,10 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                 raw_vec
             };
 
-            let (_, selections) = self.inner.rng_selection(ws, stored_vec, -1)?;
+            let assign_raw_opt = assign_vectors.and_then(|avs| avs.get_vector(v));
+            let (_, selections) =
+                self.inner
+                    .rng_selection_with_raw(ws, stored_vec, assign_raw_opt, -1)?;
 
             let mut entry = vec![0u8; vec_info_size];
             serialize_entry(&mut entry, vid, ver, stored_vec);

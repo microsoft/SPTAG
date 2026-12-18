@@ -564,6 +564,16 @@ impl<T: VectorElement> BktInner<T> {
         let raw_dist_fn = crate::Core::Common::select_distance_bytes_fn(T::VALUE_TYPE, method);
         let eval_ptr = eval_bytes.as_ptr();
         let feat_dim = samples_view.cols();
+        let row_byte_len = feat_dim * std::mem::size_of::<T>();
+        let vnni_q256 = if q_ref.is_none()
+            && T::VALUE_TYPE == VectorValueType::Int8
+            && feat_dim == 256
+            && matches!(method, DistCalcMethod::Cosine | DistCalcMethod::InnerProduct)
+        {
+            crate::Core::Common::PreparedCosineI8Query256::from_i8_bytes(eval_bytes)
+        } else {
+            None
+        };
 
         let tree_guard = self.trees.load();
         tree_guard.init_search_trees_fast(&samples_view, &dist_fn, space);
@@ -580,21 +590,12 @@ impl<T: VectorElement> BktInner<T> {
                 continue;
             };
 
-            // Zero-copy neighbor prefetch (matching `BKTIndex.cpp:309-316`):
-            // read neighbor IDs in-place via single `Relaxed` atomic loads with zero stack buffer copy!
             #[cfg(target_arch = "x86_64")]
             unsafe {
                 use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
                 _mm_prefetch(node_base_ptr as *const i8, _MM_HINT_T0);
-                for col in 0..=check_pos {
-                    let future_node = crate::Core::Common::DatasetFastView::load_at_unchecked(
-                        node_base_ptr,
-                        col,
-                    );
-                    if future_node < 0 {
-                        break;
-                    }
-                    samples_view.prefetch_row(future_node);
+                if nb_size > 16 {
+                    _mm_prefetch((node_base_ptr as *const i8).add(64), _MM_HINT_T0);
                 }
             }
 
@@ -675,6 +676,8 @@ impl<T: VectorElement> BktInner<T> {
             }
 
             if let Some(q) = q_ref {
+                let mut unvisited: [(SizeType, *const u8); 64] = [(0, std::ptr::null()); 64];
+                let mut u_len = 0usize;
                 for col in 0..=check_pos {
                     let nn_index = unsafe {
                         crate::Core::Common::DatasetFastView::load_at_unchecked(node_base_ptr, col)
@@ -686,25 +689,58 @@ impl<T: VectorElement> BktInner<T> {
                         continue;
                     }
                     if let Some(yb_ptr) = samples_view.row_raw_const(nn_index) {
-                        let yb = unsafe {
-                            std::slice::from_raw_parts(
-                                yb_ptr as *const u8,
-                                feat_dim * std::mem::size_of::<T>(),
-                            )
-                        };
-                        let distance2leaf = match method {
-                            DistCalcMethod::L2 => q.l2_distance(eval_bytes, yb),
-                            _ => q.cosine_distance(eval_bytes, yb),
-                        };
-                        space.number_of_checked_leaves += 1;
-                        if space.results.insert(distance2leaf) {
-                            space
-                                .ng_queue
-                                .insert(NodeDistPair::new(nn_index, distance2leaf));
+                        let p_u8 = yb_ptr as *const u8;
+                        if u_len < 64 {
+                            if u_len < 6 {
+                                unsafe {
+                                    crate::Core::Common::DatasetFastView::<T>::prefetch_ptr_lines(
+                                        p_u8,
+                                        row_byte_len,
+                                    );
+                                }
+                            }
+                            unvisited[u_len] = (nn_index, p_u8);
+                            u_len += 1;
+                        } else {
+                            let yb = unsafe { std::slice::from_raw_parts(p_u8, row_byte_len) };
+                            let distance2leaf = match method {
+                                DistCalcMethod::L2 => q.l2_distance(eval_bytes, yb),
+                                _ => q.cosine_distance(eval_bytes, yb),
+                            };
+                            space.number_of_checked_leaves += 1;
+                            if space.results.insert(distance2leaf) {
+                                space
+                                    .ng_queue
+                                    .insert(NodeDistPair::new(nn_index, distance2leaf));
+                            }
                         }
                     }
                 }
+                for idx in 0..u_len {
+                    if idx + 6 < u_len {
+                        unsafe {
+                            crate::Core::Common::DatasetFastView::<T>::prefetch_ptr_lines(
+                                unvisited[idx + 6].1,
+                                row_byte_len,
+                            );
+                        }
+                    }
+                    let (nn_index, p_u8) = unvisited[idx];
+                    let yb = unsafe { std::slice::from_raw_parts(p_u8, row_byte_len) };
+                    let distance2leaf = match method {
+                        DistCalcMethod::L2 => q.l2_distance(eval_bytes, yb),
+                        _ => q.cosine_distance(eval_bytes, yb),
+                    };
+                    space.number_of_checked_leaves += 1;
+                    if space.results.insert(distance2leaf) {
+                        space
+                            .ng_queue
+                            .insert(NodeDistPair::new(nn_index, distance2leaf));
+                    }
+                }
             } else {
+                let mut unvisited: [(SizeType, *const u8); 64] = [(0, std::ptr::null()); 64];
+                let mut u_len = 0usize;
                 for col in 0..=check_pos {
                     let nn_index = unsafe {
                         crate::Core::Common::DatasetFastView::load_at_unchecked(node_base_ptr, col)
@@ -716,14 +752,59 @@ impl<T: VectorElement> BktInner<T> {
                         continue;
                     }
                     if let Some(row_ptr) = samples_view.row_raw_const(nn_index) {
-                        let distance2leaf =
-                            unsafe { raw_dist_fn(eval_ptr, row_ptr as *const u8, feat_dim) };
-                        space.number_of_checked_leaves += 1;
-                        if space.results.insert(distance2leaf) {
-                            space
-                                .ng_queue
-                                .insert(NodeDistPair::new(nn_index, distance2leaf));
+                        let p_u8 = row_ptr as *const u8;
+                        if u_len < 64 {
+                            if u_len < 6 {
+                                unsafe {
+                                    crate::Core::Common::DatasetFastView::<T>::prefetch_ptr_lines(
+                                        p_u8,
+                                        row_byte_len,
+                                    );
+                                }
+                            }
+                            unvisited[u_len] = (nn_index, p_u8);
+                            u_len += 1;
+                        } else {
+                            #[cfg(target_arch = "x86_64")]
+                            let distance2leaf = if let Some(ref vq) = vnni_q256 {
+                                unsafe { vq.score_row_ptr(p_u8) }
+                            } else {
+                                unsafe { raw_dist_fn(eval_ptr, p_u8, feat_dim) }
+                            };
+                            #[cfg(not(target_arch = "x86_64"))]
+                            let distance2leaf = unsafe { raw_dist_fn(eval_ptr, p_u8, feat_dim) };
+                            space.number_of_checked_leaves += 1;
+                            if space.results.insert(distance2leaf) {
+                                space
+                                    .ng_queue
+                                    .insert(NodeDistPair::new(nn_index, distance2leaf));
+                            }
                         }
+                    }
+                }
+                for idx in 0..u_len {
+                    if idx + 6 < u_len {
+                        unsafe {
+                            crate::Core::Common::DatasetFastView::<T>::prefetch_ptr_lines(
+                                unvisited[idx + 6].1,
+                                row_byte_len,
+                            );
+                        }
+                    }
+                    let (nn_index, p_u8) = unvisited[idx];
+                    #[cfg(target_arch = "x86_64")]
+                    let distance2leaf = if let Some(ref vq) = vnni_q256 {
+                        unsafe { vq.score_row_ptr(p_u8) }
+                    } else {
+                        unsafe { raw_dist_fn(eval_ptr, p_u8, feat_dim) }
+                    };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let distance2leaf = unsafe { raw_dist_fn(eval_ptr, p_u8, feat_dim) };
+                    space.number_of_checked_leaves += 1;
+                    if space.results.insert(distance2leaf) {
+                        space
+                            .ng_queue
+                            .insert(NodeDistPair::new(nn_index, distance2leaf));
                     }
                 }
             }

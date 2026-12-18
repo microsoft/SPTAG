@@ -393,8 +393,16 @@ impl<T: VectorElement> SharedIndexState<T> {
         let quantizer = self.quantizer.load();
         let num_extra_layers = self.extra_searchers.load().len();
 
+        let need_qt = to_layer < num_extra_layers;
         if query.result_num >= internal_num {
-            search_top_index_mixed(top.as_ref(), query, &quantizer, head_beam, mixed_scale)?;
+            search_top_index_mixed(
+                top.as_ref(),
+                query,
+                &quantizer,
+                head_beam,
+                mixed_scale,
+                need_qt,
+            )?;
             {
                 let n = query.result_num.min(query.results.len());
                 for res in &mut query.results[..n] {
@@ -407,7 +415,7 @@ impl<T: VectorElement> SharedIndexState<T> {
                         .unwrap_or(-1);
                 }
             }
-            if to_layer < num_extra_layers {
+            if need_qt {
                 self.search_disk_index_internal(query, None, to_layer, ws_opt)?;
             }
         } else {
@@ -419,6 +427,7 @@ impl<T: VectorElement> SharedIndexState<T> {
                 &quantizer,
                 head_beam,
                 mixed_scale,
+                need_qt,
             )?;
             {
                 for res in &mut internal_qr.results[..internal_num] {
@@ -431,7 +440,7 @@ impl<T: VectorElement> SharedIndexState<T> {
                         .unwrap_or(-1);
                 }
             }
-            if to_layer < num_extra_layers {
+            if need_qt {
                 self.search_disk_index_internal(&mut internal_qr, None, to_layer, ws_opt)?;
             }
             let copy_n = query
@@ -452,6 +461,7 @@ pub(crate) fn search_top_index_mixed(
     quantizer: &Option<Arc<dyn IQuantizer>>,
     head_beam: usize,
     mixed_query_scale: f32,
+    need_quantized_target: bool,
 ) -> SptagResult<()> {
     let dim = top.get_feature_dim().max(0) as usize;
     if top.get_quantizer().is_none() && top.get_vector_value_type() == VectorValueType::Int8 && dim > 0 {
@@ -497,7 +507,7 @@ pub(crate) fn search_top_index_mixed(
                 }
                 query.results[i] = r;
             }
-            if query.quantized_target.is_none() {
+            if need_quantized_target && query.quantized_target.is_none() {
                 if let Some(ref q) = quantizer {
                     prepare_query_quantized_target(query, q);
                 }
@@ -505,30 +515,52 @@ pub(crate) fn search_top_index_mixed(
             return Ok(());
         } else if query.target.len() == dim {
             let beam = query.result_num.max(head_beam);
-            let mut i8_qr = QueryResult::new(&query.target, beam, false);
-            top.search_index(&mut i8_qr, false)?;
             let has_q = quantizer.is_some();
-            let copy_n = query
-                .result_num
-                .min(query.results.len())
-                .min(i8_qr.results.len());
-            let prior_qt = query.quantized_target.take();
-            query.reset();
-            query.quantized_target = prior_qt;
-            for i in 0..copy_n {
-                let mut r = i8_qr.results[i].clone();
-                if r.vid != -1 && has_q {
-                    r.dist /= 16129.0;
+            if beam <= query.result_num && !query.with_meta {
+                let prior_qt = query.quantized_target.take();
+                top.search_index(query, false)?;
+                query.quantized_target = prior_qt;
+                if has_q {
+                    let n = query.result_num.min(query.results.len());
+                    for r in &mut query.results[..n] {
+                        if r.vid == -1 {
+                            break;
+                        }
+                        r.dist /= 16129.0;
+                    }
                 }
-                query.results[i] = r;
+            } else {
+                let mut i8_qr = QueryResult::new(&query.target, beam, false);
+                top.search_index(&mut i8_qr, false)?;
+                let copy_n = query
+                    .result_num
+                    .min(query.results.len())
+                    .min(i8_qr.results.len());
+                let prior_qt = query.quantized_target.take();
+                query.reset();
+                query.quantized_target = prior_qt;
+                for i in 0..copy_n {
+                    let mut r = i8_qr.results[i].clone();
+                    if r.vid != -1 && has_q {
+                        r.dist /= 16129.0;
+                    }
+                    query.results[i] = r;
+                }
             }
-            if query.quantized_target.is_none() {
+            if need_quantized_target && query.quantized_target.is_none() {
                 if let Some(ref q) = quantizer {
-                    let mut f_tmp = vec![0.0_f32; dim];
+                    let mut stack_f = [0.0_f32; 1024];
+                    let mut heap_f: Vec<f32>;
+                    let f_tmp: &mut [f32] = if dim <= 1024 {
+                        &mut stack_f[..dim]
+                    } else {
+                        heap_f = vec![0.0_f32; dim];
+                        &mut heap_f[..]
+                    };
                     for (dst, &src) in f_tmp.iter_mut().zip(query.target.iter()) {
                         *dst = ((src as i8) as f32) / 127.0;
                     }
-                    let mut tmp_qr = QueryResult::new(bytemuck::cast_slice(&f_tmp), 1, false);
+                    let mut tmp_qr = QueryResult::new(bytemuck::cast_slice(f_tmp), 1, false);
                     prepare_query_quantized_target(&mut tmp_qr, q);
                     query.quantized_target = tmp_qr.quantized_target;
                 }
@@ -540,8 +572,8 @@ pub(crate) fn search_top_index_mixed(
     if top.get_quantizer().is_none() && query.target.is_empty() {
         return Err(ErrorCode::DimensionSizeMismatch);
     }
-    if let Some(ref q) = quantizer {
-        if !query.target.is_empty() {
+    if (need_quantized_target || top.get_quantizer().is_some()) && !query.target.is_empty() {
+        if let Some(ref q) = quantizer {
             prepare_query_quantized_target(query, q);
         }
     }

@@ -186,20 +186,32 @@ impl<'a, T: Pod> DatasetFastView<'a, T> {
     }
 
     #[inline]
+    pub unsafe fn prefetch_ptr_lines(ptr: *const u8, byte_len: usize) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            let p = ptr as *const i8;
+            let limit = byte_len.min(256);
+            let mut off = 0usize;
+            while off < limit {
+                _mm_prefetch(p.add(off), _MM_HINT_T0);
+                off += 64;
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (ptr, byte_len);
+        }
+    }
+
+    #[inline]
     pub fn prefetch_row(&self, index: SizeType) {
         #[cfg(target_arch = "x86_64")]
         {
             if let Some(ptr) = self.row_ptr(index) {
-                if self.cols > 0 {
-                    unsafe {
-                        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-                        let p = ptr as *const i8;
-                        _mm_prefetch(p, _MM_HINT_T0);
-                        let byte_len = self.cols * std::mem::size_of::<T>();
-                        if byte_len > 64 {
-                            _mm_prefetch(p.add(64), _MM_HINT_T0);
-                        }
-                    }
+                let byte_len = self.cols * std::mem::size_of::<T>();
+                if byte_len > 0 {
+                    unsafe { Self::prefetch_ptr_lines(ptr as *const u8, byte_len) };
                 }
             }
         }

@@ -2198,6 +2198,107 @@ pub mod avx512 {
         }
         _mm512_reduce_add_ps(sum)
     }
+
+    #[target_feature(enable = "avx512f,avx512bw")]
+    pub unsafe fn rotate_vec(
+        vec: &[f32],
+        rot_mat: &[f32],
+        dim: usize,
+        padded_dim: usize,
+        out: &mut [f32],
+    ) {
+        assert!(vec.len() >= dim);
+        assert!(rot_mat.len() >= dim * padded_dim);
+        assert!(out.len() >= padded_dim);
+
+        if padded_dim == 256 {
+            let mut acc = [_mm512_setzero_ps(); 16];
+            let rot_ptr = rot_mat.as_ptr();
+            for (i, &vi) in vec.iter().enumerate().take(dim) {
+                if vi == 0.0 {
+                    continue;
+                }
+                let vb = _mm512_set1_ps(vi);
+                let rp = rot_ptr.add(i * 256);
+                acc[0] = _mm512_fmadd_ps(vb, _mm512_loadu_ps(rp), acc[0]);
+                acc[1] = _mm512_fmadd_ps(vb, _mm512_loadu_ps(rp.add(16)), acc[1]);
+                acc[2] = _mm512_fmadd_ps(vb, _mm512_loadu_ps(rp.add(32)), acc[2]);
+                acc[3] = _mm512_fmadd_ps(vb, _mm512_loadu_ps(rp.add(48)), acc[3]);
+                acc[4] = _mm512_fmadd_ps(vb, _mm512_loadu_ps(rp.add(64)), acc[4]);
+                acc[5] = _mm512_fmadd_ps(vb, _mm512_loadu_ps(rp.add(80)), acc[5]);
+                acc[6] = _mm512_fmadd_ps(vb, _mm512_loadu_ps(rp.add(96)), acc[6]);
+                acc[7] = _mm512_fmadd_ps(vb, _mm512_loadu_ps(rp.add(112)), acc[7]);
+                acc[8] = _mm512_fmadd_ps(vb, _mm512_loadu_ps(rp.add(128)), acc[8]);
+                acc[9] = _mm512_fmadd_ps(vb, _mm512_loadu_ps(rp.add(144)), acc[9]);
+                acc[10] = _mm512_fmadd_ps(vb, _mm512_loadu_ps(rp.add(160)), acc[10]);
+                acc[11] = _mm512_fmadd_ps(vb, _mm512_loadu_ps(rp.add(176)), acc[11]);
+                acc[12] = _mm512_fmadd_ps(vb, _mm512_loadu_ps(rp.add(192)), acc[12]);
+                acc[13] = _mm512_fmadd_ps(vb, _mm512_loadu_ps(rp.add(208)), acc[13]);
+                acc[14] = _mm512_fmadd_ps(vb, _mm512_loadu_ps(rp.add(224)), acc[14]);
+                acc[15] = _mm512_fmadd_ps(vb, _mm512_loadu_ps(rp.add(240)), acc[15]);
+            }
+            let op = out.as_mut_ptr();
+            for (k, &v) in acc.iter().enumerate() {
+                _mm512_storeu_ps(op.add(k * 16), v);
+            }
+            return;
+        }
+
+        out[..padded_dim].fill(0.0);
+        let out_ptr = out.as_mut_ptr();
+        let end32 = padded_dim & !31;
+        let end16 = padded_dim & !15;
+        for (i, &vi) in vec.iter().enumerate().take(dim) {
+            if vi == 0.0 {
+                continue;
+            }
+            let vb = _mm512_set1_ps(vi);
+            let rp = rot_mat.as_ptr().add(i * padded_dim);
+            let mut j = 0usize;
+            while j < end32 {
+                let o0 = _mm512_loadu_ps(out_ptr.add(j));
+                let o1 = _mm512_loadu_ps(out_ptr.add(j + 16));
+                _mm512_storeu_ps(out_ptr.add(j), _mm512_fmadd_ps(vb, _mm512_loadu_ps(rp.add(j)), o0));
+                _mm512_storeu_ps(
+                    out_ptr.add(j + 16),
+                    _mm512_fmadd_ps(vb, _mm512_loadu_ps(rp.add(j + 16)), o1),
+                );
+                j += 32;
+            }
+            while j < end16 {
+                let o0 = _mm512_loadu_ps(out_ptr.add(j));
+                _mm512_storeu_ps(out_ptr.add(j), _mm512_fmadd_ps(vb, _mm512_loadu_ps(rp.add(j)), o0));
+                j += 16;
+            }
+            while j < padded_dim {
+                *out_ptr.add(j) = vi.mul_add(*rp.add(j), *out_ptr.add(j));
+                j += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw")]
+    pub unsafe fn rotate_vec_transpose(
+        rotated_vec: &[f32],
+        rot_mat: &[f32],
+        dim: usize,
+        padded_dim: usize,
+        out: &mut [f32],
+    ) {
+        assert!(rotated_vec.len() >= padded_dim);
+        assert!(rot_mat.len() >= dim * padded_dim);
+        assert!(out.len() >= dim);
+
+        let rv_ptr = rotated_vec.as_ptr() as *const u8;
+        for (i, out_slot) in out.iter_mut().enumerate().take(dim) {
+            let row_ptr = rot_mat.as_ptr().add(i * padded_dim) as *const u8;
+            *out_slot = crate::Core::Common::distance_utils::avx512::dot_f32_ptr(
+                rv_ptr,
+                row_ptr,
+                padded_dim,
+            );
+        }
+    }
 }
 
 // ============================================================================
@@ -2700,6 +2801,7 @@ pub struct FastIpQuery256 {
     pub inv_scale: f32,
     pub k1_scaled: f32,
     pub neg_centroid_dot: f32,
+    pub q_norm: f32,
     pub packed_bytes: usize,
     pub bits: u8,
 }
@@ -2796,12 +2898,14 @@ impl FastIpQuery256 {
         }
 
         let bit_scale = ((1u32 << bits) - 1) as f32;
+        let q_norm = q_f32.iter().map(|&v| v * v).sum::<f32>().sqrt();
         Some(Self {
             hi_planes,
             lo_planes,
             inv_scale,
             k1_scaled: k1xsumq * bit_scale,
             neg_centroid_dot: -centroid_dot,
+            q_norm,
             packed_bytes: (256 * (bits as usize)) / 8,
             bits,
         })
@@ -2929,9 +3033,16 @@ pub fn fht_inplace(data: &mut [f32]) {
 #[inline]
 pub fn rotate_vec(vec: &[f32], rot_mat: &[f32], dim: usize, padded_dim: usize, out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
-    if cpu_features().has_avx2_fma() {
-        unsafe { avx2::rotate_vec(vec, rot_mat, dim, padded_dim, out) };
-        return;
+    {
+        let f = cpu_features();
+        if f.has_avx512() {
+            unsafe { avx512::rotate_vec(vec, rot_mat, dim, padded_dim, out) };
+            return;
+        }
+        if f.has_avx2_fma() {
+            unsafe { avx2::rotate_vec(vec, rot_mat, dim, padded_dim, out) };
+            return;
+        }
     }
     scalar::rotate_vec(vec, rot_mat, dim, padded_dim, out);
 }
@@ -2947,9 +3058,16 @@ pub fn rotate_vec_transpose(
     out: &mut [f32],
 ) {
     #[cfg(target_arch = "x86_64")]
-    if cpu_features().has_avx2_fma() {
-        unsafe { avx2::rotate_vec_transpose(rotated_vec, rot_mat, dim, padded_dim, out) };
-        return;
+    {
+        let f = cpu_features();
+        if f.has_avx512() {
+            unsafe { avx512::rotate_vec_transpose(rotated_vec, rot_mat, dim, padded_dim, out) };
+            return;
+        }
+        if f.has_avx2_fma() {
+            unsafe { avx2::rotate_vec_transpose(rotated_vec, rot_mat, dim, padded_dim, out) };
+            return;
+        }
     }
     scalar::rotate_vec_transpose(rotated_vec, rot_mat, dim, padded_dim, out);
 }
