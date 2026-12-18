@@ -80,7 +80,6 @@ mod linux_direct_aio {
 
     pub struct AioContextPool {
         contexts: Vec<crate::Core::CachePadded<parking_lot::Mutex<AioContext>>>,
-        search_rr: crate::Core::CachePadded<AtomicUsize>,
         rr: crate::Core::CachePadded<AtomicUsize>,
         ring_cap: usize,
         batch_size: usize,
@@ -114,7 +113,6 @@ mod linux_direct_aio {
             } else {
                 Some(Self {
                     contexts,
-                    search_rr: crate::Core::CachePadded::new(AtomicUsize::new(0)),
                     rr: crate::Core::CachePadded::new(AtomicUsize::new(0)),
                     ring_cap,
                     batch_size: batch_size.max(1).min(ring_cap),
@@ -122,18 +120,8 @@ mod linux_direct_aio {
             }
         }
 
-        /// Strict FIFO round-robin across up to 64 cache-padded contexts for multi-posting search
-        /// batches, avoiding non-FIFO lock overtaking and bounding NVMe read queue depth for P95.
-        #[inline]
-        fn lock_search_context(&self) -> parking_lot::MutexGuard<'_, AioContext> {
-            let n = self.contexts.len().min(64);
-            let idx = self.search_rr.fetch_add(1, Ordering::Relaxed) % n;
-            self.contexts[idx].lock()
-        }
-
-        /// Non-blocking `try_lock` probe across all contexts for writes and single-posting point
-        /// reads (`Insert` / `Split` / `Merge` / `Reassign`), avoiding head-of-line blocking behind
-        /// in-flight `O_DIRECT` page writes.
+        /// Non-blocking `try_lock` probe across cache-padded contexts, avoiding P99 tail stalls
+        /// behind straggler NVMe reads or in-flight `O_DIRECT` page writes.
         #[inline]
         fn lock_nonblocking_context(&self) -> parking_lot::MutexGuard<'_, AioContext> {
             let n = self.contexts.len();
@@ -150,11 +138,7 @@ mod linux_direct_aio {
             if cbs.is_empty() {
                 return Ok(());
             }
-            let ctx_guard = if is_write || cbs.len() <= 16 {
-                self.lock_nonblocking_context()
-            } else {
-                self.lock_search_context()
-            };
+            let ctx_guard = self.lock_nonblocking_context();
             let ctx = *ctx_guard;
 
             let chunk_cap = if is_write {
@@ -266,7 +250,7 @@ mod linux_direct_aio {
                 return Ok(0.0);
             }
             let t_lock = std::time::Instant::now();
-            let ctx_guard = self.lock_search_context();
+            let ctx_guard = self.lock_nonblocking_context();
             let ctx = *ctx_guard;
             let mut io_wait_us = t_lock.elapsed().as_secs_f64() * 1_000_000.0;
 
@@ -2113,7 +2097,7 @@ impl KeyValueIO for FileIO {
     ) -> SptagResult<f64> {
         self.check_available()?;
         #[cfg(target_os = "linux")]
-        if !self.enable_compression && self.cache.is_none() && keys.len() > 64 {
+        if !self.enable_compression && self.cache.is_none() {
             struct StreamPosting {
                 key_idx: usize,
                 stored_size: usize,
@@ -2122,13 +2106,21 @@ impl KeyValueIO for FileIO {
                 num_pages: usize,
             }
 
+            let use_streaming_harvest = keys.len() > 64;
             let t_prep = std::time::Instant::now();
             let mut pending: Vec<StreamPosting> = Vec::with_capacity(keys.len());
             let mut all_blocks: Vec<AddressType> =
                 Vec::with_capacity(keys.len().saturating_mul(2));
-            let mut page_to_posting: Vec<u32> =
-                Vec::with_capacity(keys.len().saturating_mul(2));
-            let mut rem_pages: Vec<u16> = Vec::with_capacity(keys.len());
+            let mut page_to_posting: Vec<u32> = if use_streaming_harvest {
+                Vec::with_capacity(keys.len().saturating_mul(2))
+            } else {
+                Vec::new()
+            };
+            let mut rem_pages: Vec<u16> = if use_streaming_harvest {
+                Vec::with_capacity(keys.len())
+            } else {
+                Vec::new()
+            };
 
             for (i, &key) in keys.iter().enumerate() {
                 let entry_opt = {
@@ -2149,8 +2141,10 @@ impl KeyValueIO for FileIO {
                 let p_idx = pending.len() as u32;
                 let first_page = all_blocks.len();
                 all_blocks.extend_from_slice(&entry.blocks[..expected_blocks]);
-                page_to_posting.resize(all_blocks.len(), p_idx);
-                rem_pages.push(expected_blocks as u16);
+                if use_streaming_harvest {
+                    page_to_posting.resize(all_blocks.len(), p_idx);
+                    rem_pages.push(expected_blocks as u16);
+                }
                 pending.push(StreamPosting {
                     key_idx: i,
                     stored_size: entry.stored_size,
@@ -2193,47 +2187,78 @@ impl KeyValueIO for FileIO {
                         aio_resfd: 0,
                     });
                 }
-                let prep_us = t_prep.elapsed().as_secs_f64() * 1_000_000.0;
-                let aligned_ref: &[AlignedPage] = &aligned;
-                let wait_res = pool.submit_streaming(&mut cbs, |evs| {
-                    for ev in evs {
-                        let pi = ev.data as usize;
-                        let p_idx = page_to_posting[pi] as usize;
-                        rem_pages[p_idx] -= 1;
-                        if rem_pages[p_idx] == 0 && !checksum_err {
-                            let p = &pending[p_idx];
-                            let slice: &[u8] = if p.num_pages == 1 {
-                                &aligned_ref[p.first_page].0[..p.stored_size]
-                            } else {
-                                if contig_scratch.len() < p.stored_size {
-                                    contig_scratch.resize(p.stored_size, 0);
+                if use_streaming_harvest {
+                    let prep_us = t_prep.elapsed().as_secs_f64() * 1_000_000.0;
+                    let aligned_ref: &[AlignedPage] = &aligned;
+                    let wait_res = pool.submit_streaming(&mut cbs, |evs| {
+                        for ev in evs {
+                            let pi = ev.data as usize;
+                            let p_idx = page_to_posting[pi] as usize;
+                            rem_pages[p_idx] -= 1;
+                            if rem_pages[p_idx] == 0 && !checksum_err {
+                                let p = &pending[p_idx];
+                                let slice: &[u8] = if p.num_pages == 1 {
+                                    &aligned_ref[p.first_page].0[..p.stored_size]
+                                } else {
+                                    if contig_scratch.len() < p.stored_size {
+                                        contig_scratch.resize(p.stored_size, 0);
+                                    }
+                                    let mut off = 0usize;
+                                    for page_i in 0..p.num_pages {
+                                        let clen = (p.stored_size - off).min(PAGE_SIZE);
+                                        contig_scratch[off..off + clen].copy_from_slice(
+                                            &aligned_ref[p.first_page + page_i].0[..clen],
+                                        );
+                                        off += clen;
+                                    }
+                                    &contig_scratch[..p.stored_size]
+                                };
+                                if self.checksum_in_multiget
+                                    && !self.validate_checksum(slice, p.checksum)
+                                {
+                                    checksum_err = true;
+                                    continue;
                                 }
-                                let mut off = 0usize;
-                                for page_i in 0..p.num_pages {
-                                    let clen = (p.stored_size - off).min(PAGE_SIZE);
-                                    contig_scratch[off..off + clen].copy_from_slice(
-                                        &aligned_ref[p.first_page + page_i].0[..clen],
-                                    );
-                                    off += clen;
-                                }
-                                &contig_scratch[..p.stored_size]
-                            };
-                            if self.checksum_in_multiget
-                                && !self.validate_checksum(slice, p.checksum)
-                            {
-                                checksum_err = true;
-                                continue;
+                                on_posting(p.key_idx, slice);
                             }
-                            on_posting(p.key_idx, slice);
+                        }
+                    });
+                    match wait_res {
+                        Ok(w_us) => prep_us + w_us,
+                        Err(e) => {
+                            self.block_controller.return_aligned_pages(aligned);
+                            return Err(ErrorCode::from(e));
                         }
                     }
-                });
-                match wait_res {
-                    Ok(w_us) => prep_us + w_us,
-                    Err(e) => {
+                } else {
+                    if let Err(e) = pool.submit_batch(&mut cbs, false) {
                         self.block_controller.return_aligned_pages(aligned);
                         return Err(ErrorCode::from(e));
                     }
+                    let w_us = t_prep.elapsed().as_secs_f64() * 1_000_000.0;
+                    for p in &pending {
+                        let slice: &[u8] = if p.num_pages == 1 {
+                            &aligned[p.first_page].0[..p.stored_size]
+                        } else {
+                            if contig_scratch.len() < p.stored_size {
+                                contig_scratch.resize(p.stored_size, 0);
+                            }
+                            let mut off = 0usize;
+                            for page_i in 0..p.num_pages {
+                                let clen = (p.stored_size - off).min(PAGE_SIZE);
+                                contig_scratch[off..off + clen]
+                                    .copy_from_slice(&aligned[p.first_page + page_i].0[..clen]);
+                                off += clen;
+                            }
+                            &contig_scratch[..p.stored_size]
+                        };
+                        if self.checksum_in_multiget && !self.validate_checksum(slice, p.checksum) {
+                            self.block_controller.return_aligned_pages(aligned);
+                            return Err(ErrorCode::PostingChecksumError);
+                        }
+                        on_posting(p.key_idx, slice);
+                    }
+                    w_us
                 }
             } else {
                 let t_io = std::time::Instant::now();
