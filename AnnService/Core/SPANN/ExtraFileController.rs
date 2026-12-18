@@ -955,16 +955,14 @@ impl BlockController {
                 _ => 65_536,
             };
             // Linux io_setup(N) reserves N slots out of fs.aio-max-nr (65536 default).
-            // Cap each controller at 24576 slots (96 * 256) on default hosts so multi-layer
-            // indexes give every layer 96 independent contexts (64 FIFO search + 96 nonblocking write).
+            // Always keep max_ev >= 512 so 64-posting x 4-page multi_get batches (>256 pages)
+            // submit in a single io_submit without sequential chunk barriers.
             let (target_ctx, max_ev) = if aio_avail >= desired_ctx.saturating_mul(1024) {
                 (desired_ctx, bs.max(1024))
-            } else if aio_avail >= desired_ctx.saturating_mul(512) && desired_ctx <= 96 {
-                (desired_ctx, bs.max(512))
             } else {
-                let budget = aio_avail.saturating_sub(2_048).min(24_576).max(8_192);
-                let ev = bs.max(256);
-                let ctx_cap = (budget / ev).max(16);
+                let ev = bs.max(512);
+                let budget = aio_avail.saturating_sub(2_048);
+                let ctx_cap = (budget / ev).clamp(16, 64);
                 (desired_ctx.min(ctx_cap).max(16), ev)
             };
             linux_direct_aio::AioContextPool::new(target_ctx, max_ev, bs)
