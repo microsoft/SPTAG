@@ -2354,6 +2354,7 @@ impl<T: VectorElement> VectorIndex for BktIndex<T> {
         let mut selected_ptrs: Vec<*const u8> = Vec::with_capacity(target_count);
         let mut deferred: Vec<crate::Core::BasicResult> =
             Vec::with_capacity(valid_len - target_count);
+        let protected_top = (target_count / 8).clamp(8, 32).min(target_count / 2);
 
         for i in 0..valid_len {
             if selected.len() >= target_count {
@@ -2376,11 +2377,13 @@ impl<T: VectorElement> VectorIndex for BktIndex<T> {
             };
             let cand_u8 = cand_ptr as *const u8;
             let mut keep = true;
-            for &prev_u8 in &selected_ptrs {
-                let nn_dist = unsafe { raw_dist_fn(cand_u8, prev_u8, feat_dim) };
-                if rng_factor * nn_dist <= cand.dist {
-                    keep = false;
-                    break;
+            if selected.len() >= protected_top {
+                for &prev_u8 in &selected_ptrs {
+                    let nn_dist = unsafe { raw_dist_fn(cand_u8, prev_u8, feat_dim) };
+                    if rng_factor * nn_dist <= cand.dist {
+                        keep = false;
+                        break;
+                    }
                 }
             }
             if keep {

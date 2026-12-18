@@ -1617,6 +1617,30 @@ impl IQuantizer for RaBitQQuantizer {
         Some(adc_out)
     }
 
+    #[inline]
+    fn isometric_clustering_dim(&self) -> DimensionType {
+        if self.dimension == self.padded_dimension && !self.normalize {
+            self.padded_dimension
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn decode_for_isometric_clustering(&self, stored_code: &[u8], out: &mut [f32]) -> bool {
+        let p = self.padded_dimension as usize;
+        if self.dimension == self.padded_dimension
+            && !self.normalize
+            && stored_code.len() >= self.code_bytes()
+            && out.len() >= p
+        {
+            self.decode_padded(stored_code, &mut out[..p]);
+            true
+        } else {
+            false
+        }
+    }
+
     fn reconstruct_vector(&self, qvec: &[u8], vec_out: &mut [u8]) {
         let d = self.dimension as usize;
         let p = self.padded_dimension as usize;

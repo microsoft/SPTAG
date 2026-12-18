@@ -33,6 +33,17 @@ pub trait IQuantizer: Send + Sync {
         None
     }
 
+    /// Decodes `stored_code` into an isometric `f32` clustering space of dimension
+    /// `isometric_clustering_dim()` (avoiding orthogonal inverse-rotation matrix multiplies
+    /// during 2-means posting splits when `R^T * R = I`).
+    fn decode_for_isometric_clustering(&self, _stored_code: &[u8], _out: &mut [f32]) -> bool {
+        false
+    }
+
+    fn isometric_clustering_dim(&self) -> DimensionType {
+        0
+    }
+
     fn reconstruct_vector(&self, qvec: &[u8], vec_out: &mut [u8]);
     fn reconstruct_size(&self) -> usize;
     fn reconstruct_dim(&self) -> DimensionType;

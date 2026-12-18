@@ -296,10 +296,39 @@ impl<T: Pod> Drop for Dataset<T> {
     }
 }
 
+#[inline]
+pub(crate) fn advise_hugepage_bytes(bytes: &[u8]) {
+    #[cfg(target_os = "linux")]
+    {
+        const TWO_MB: usize = 2 * 1024 * 1024;
+        const PAGE_SZ: usize = 4096;
+        if bytes.len() >= TWO_MB {
+            let start = (bytes.as_ptr() as usize + PAGE_SZ - 1) & !(PAGE_SZ - 1);
+            let end = (bytes.as_ptr() as usize + bytes.len()) & !(PAGE_SZ - 1);
+            if end > start {
+                unsafe {
+                    let _ = libc::madvise(
+                        start as *mut libc::c_void,
+                        end - start,
+                        libc::MADV_HUGEPAGE,
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = bytes;
+    }
+}
+
 impl<T: Pod> Dataset<T> {
     fn alloc_cells(len: usize, fill_byte: u8) -> Box<[UnsafeCell<T>]> {
         let mut v = vec![T::zeroed(); len];
-        bytemuck::cast_slice_mut::<T, u8>(&mut v).fill(fill_byte);
+        advise_hugepage_bytes(bytemuck::cast_slice(&v));
+        if fill_byte != 0 {
+            bytemuck::cast_slice_mut::<T, u8>(&mut v).fill(fill_byte);
+        }
         let boxed: Box<[T]> = v.into_boxed_slice();
         let raw = Box::into_raw(boxed) as *mut [UnsafeCell<T>];
         unsafe { Box::from_raw(raw) }
@@ -323,10 +352,15 @@ impl<T: Pod> Dataset<T> {
 
         let total_base = (eff_rows as usize) * (eff_cols as usize);
         let mut v = vec![T::zeroed(); total_base];
-        bytemuck::cast_slice_mut::<T, u8>(&mut v).fill(default_byte);
+        advise_hugepage_bytes(bytemuck::cast_slice(&v));
         if let Some(src) = init_data {
             let copy_len = total_base.min(src.len());
             v[..copy_len].copy_from_slice(&src[..copy_len]);
+            if copy_len < total_base && default_byte != 0 {
+                bytemuck::cast_slice_mut::<T, u8>(&mut v[copy_len..]).fill(default_byte);
+            }
+        } else if default_byte != 0 {
+            bytemuck::cast_slice_mut::<T, u8>(&mut v).fill(default_byte);
         }
         let boxed_base: Box<[T]> = v.into_boxed_slice();
         let base_data = unsafe { Box::from_raw(Box::into_raw(boxed_base) as *mut [UnsafeCell<T>]) };
@@ -716,10 +750,49 @@ impl<T: Pod> Dataset<T> {
         let rows = reader.read_i64::<LittleEndian>()?;
         let cols = reader.read_i32::<LittleEndian>()?;
 
-        let total_elems = (rows.max(0) as usize) * (cols.max(0) as usize);
+        let eff_rows = rows.max(0);
+        let eff_cols = cols.max(0);
+        let max_rows = capacity.max(eff_rows);
+        let block_rows_f = block_size.max(1) as f64;
+        let ex = block_rows_f.log2().ceil().max(0.0) as usize;
+        let block_rows = 1usize << ex;
+        let mask = block_rows - 1;
+
+        let total_elems = (eff_rows as usize) * (eff_cols as usize);
         let mut buf = vec![T::zeroed(); total_elems];
+        advise_hugepage_bytes(bytemuck::cast_slice(&buf));
         reader.read_exact(bytemuck::cast_slice_mut(&mut buf))?;
-        self.initialize(rows, cols, block_size, capacity.max(rows), Some(&buf));
+
+        let boxed_base: Box<[T]> = buf.into_boxed_slice();
+        let base_data = unsafe { Box::from_raw(Box::into_raw(boxed_base) as *mut [UnsafeCell<T>]) };
+        let max_inc_rows = (max_rows - eff_rows).max(0) as usize;
+        let max_blocks = if max_inc_rows == 0 {
+            0
+        } else {
+            (max_inc_rows + block_rows - 1) >> ex
+        };
+        let mut inc_blocks_vec = Vec::with_capacity(max_blocks);
+        for _ in 0..max_blocks {
+            inc_blocks_vec.push(AtomicPtr::new(ptr::null_mut()));
+        }
+        let new_box = Box::new(DatasetStorage {
+            rows: eff_rows,
+            cols: eff_cols,
+            max_rows,
+            rows_in_block_ex: ex,
+            rows_in_block_mask: mask,
+            base_data,
+            inc_rows: AtomicI64::new(0),
+            inc_blocks: inc_blocks_vec.into_boxed_slice(),
+            block_elems: block_rows * (eff_cols as usize),
+        });
+        let mut meta = self.meta_lock.lock();
+        let old_ptr = self.storage.swap(Box::into_raw(new_box), Ordering::AcqRel);
+        if !old_ptr.is_null() {
+            unsafe {
+                meta.retired.push(Box::from_raw(old_ptr));
+            }
+        }
         Ok(())
     }
 

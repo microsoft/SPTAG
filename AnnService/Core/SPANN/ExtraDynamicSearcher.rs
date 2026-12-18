@@ -843,37 +843,6 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         }
     }
 
-    fn check_is_need_reassign(
-        &self,
-        new_heads_vec: &[Option<Vec<u8>>; 2],
-        data_vec: &[u8],
-        split_head_vec: &[u8],
-        current_head_vec: &[u8],
-        is_in_split_head: bool,
-    ) -> bool {
-        let current_head_dist = self.parent.compute_stored_distance(data_vec, current_head_vec);
-        let split_head_dist = self.parent.compute_stored_distance(data_vec, split_head_vec);
-
-        if is_in_split_head {
-            if split_head_dist >= current_head_dist {
-                return false;
-            }
-        } else {
-            let (Some(nh0), Some(nh1)) = (&new_heads_vec[0], &new_heads_vec[1]) else {
-                return false;
-            };
-            let new_head_dist_1 = self.parent.compute_stored_distance(data_vec, nh0);
-            let new_head_dist_2 = self.parent.compute_stored_distance(data_vec, nh1);
-            if split_head_dist <= new_head_dist_1 && split_head_dist <= new_head_dist_2 {
-                return false;
-            }
-            if current_head_dist <= new_head_dist_1 && current_head_dist <= new_head_dist_2 {
-                return false;
-            }
-        }
-        true
-    }
-
     /// Selects up to `opts.replica_count` RNG heads in `self.layer + 1` for `stored_query_vec`.
     /// Returns `(is_need_reassign, selected_heads)` where `is_need_reassign` is `false` if `check_head_id`
     /// is already among the selected RNG heads.
@@ -1530,6 +1499,25 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         Ok(())
     }
 
+    #[inline]
+    fn eval_head_to_data_dist(
+        &self,
+        q_opt: Option<&Arc<dyn crate::Core::IQuantizer>>,
+        dist_method: crate::Core::DistCalcMethod,
+        head_adc: Option<&[u8]>,
+        head_raw: &[u8],
+        data_vec: &[u8],
+    ) -> f32 {
+        if let (Some(q), Some(adc)) = (q_opt, head_adc) {
+            match dist_method {
+                crate::Core::DistCalcMethod::L2 => q.l2_distance(adc, data_vec),
+                _ => q.cosine_distance(adc, data_vec),
+            }
+        } else {
+            self.parent.compute_stored_distance(data_vec, head_raw)
+        }
+    }
+
     fn collect_reassign(
         self: &Arc<Self>,
         ws: &mut ExtraWorkSpace,
@@ -1542,6 +1530,18 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         let vec_info_size = self.vec_info_size();
         let head_vector = &head_entry[META_BYTES..META_BYTES + vec_data_size];
         let opts = self.parent.options_ref();
+        let dist_method = opts.dist_calc_method;
+        let q_opt = self.parent.quantizer_ref();
+
+        let split_head_adc = q_opt.and_then(|q| q.prepare_stored_code_query(head_vector));
+        let new_heads_adc: [Option<Vec<u8>>; 2] = [
+            new_heads_vec[0]
+                .as_deref()
+                .and_then(|v| q_opt.and_then(|q| q.prepare_stored_code_query(v))),
+            new_heads_vec[1]
+                .as_deref()
+                .and_then(|v| q_opt.and_then(|q| q.prepare_stored_code_query(v))),
+        ];
 
         let mut batch_reassign: HashMap<SizeType, Vec<u8>> = HashMap::new();
         let mut batch_reassign_count = 0usize;
@@ -1551,6 +1551,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             let Some(ref cur_new_head_vec) = new_heads_vec[i] else {
                 continue;
             };
+            let cur_new_adc = new_heads_adc[i].as_deref();
             for entry in posting_lists[i].chunks_exact(vec_info_size) {
                 let (vid, ver, vec_slice) = parse_entry(entry, vec_data_size);
                 if vid < 0 {
@@ -1561,13 +1562,21 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                     && self.version_map.get_version(vid) == ver
                 {
                     self.stats.reassign_scan_num.fetch_add(1, Ordering::Relaxed);
-                    if self.check_is_need_reassign(
-                        new_heads_vec,
-                        vec_slice,
-                        head_vector,
+                    let current_head_dist = self.eval_head_to_data_dist(
+                        q_opt,
+                        dist_method,
+                        cur_new_adc,
                         cur_new_head_vec,
-                        true,
-                    ) {
+                        vec_slice,
+                    );
+                    let split_head_dist = self.eval_head_to_data_dist(
+                        q_opt,
+                        dist_method,
+                        split_head_adc.as_deref(),
+                        head_vector,
+                        vec_slice,
+                    );
+                    if split_head_dist < current_head_dist {
                         self.try_batch_reassign_entry(
                             ws,
                             entry,
@@ -1581,7 +1590,9 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             }
         }
 
-        if opts.reassign_k > 0 {
+        if let (true, Some(ref nh0), Some(ref nh1)) =
+            (opts.reassign_k > 0, &new_heads_vec[0], &new_heads_vec[1])
+        {
             let rk = opts.reassign_k as usize;
             let mut nearby_qr = self.make_upper_layer_query(head_vector, rk);
 
@@ -1605,6 +1616,8 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             }
 
             if !head_prev_top_k.is_empty() {
+                let nh0_adc = new_heads_adc[0].as_deref();
+                let nh1_adc = new_heads_adc[1].as_deref();
                 let db_ks = self.db_keys(&head_prev_top_k);
                 let nearby_postings = self.db.multi_get(&db_ks, self.io_timeout())?;
                 for (idx, opt_posting) in nearby_postings.into_iter().enumerate() {
@@ -1613,6 +1626,9 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                     };
                     let cur_head_id = head_prev_top_k[idx];
                     let cur_head_vec = &head_prev_top_k_vec[idx];
+                    let cur_head_adc =
+                        q_opt.and_then(|q| q.prepare_stored_code_query(cur_head_vec));
+                    let cur_adc_ref = cur_head_adc.as_deref();
                     for entry in posting.chunks_exact(vec_info_size) {
                         let (vid, ver, vec_slice) = parse_entry(entry, vec_data_size);
                         if vid < 0 {
@@ -1623,22 +1639,49 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                             && self.version_map.get_version(vid) == ver
                         {
                             self.stats.reassign_scan_num.fetch_add(1, Ordering::Relaxed);
-                            if self.check_is_need_reassign(
-                                new_heads_vec,
+                            let d1 = self.eval_head_to_data_dist(
+                                q_opt,
+                                dist_method,
+                                nh0_adc,
+                                nh0,
                                 vec_slice,
-                                head_vector,
+                            );
+                            let d2 = self.eval_head_to_data_dist(
+                                q_opt,
+                                dist_method,
+                                nh1_adc,
+                                nh1,
+                                vec_slice,
+                            );
+                            let min_new = d1.min(d2);
+                            let cur_dist = self.eval_head_to_data_dist(
+                                q_opt,
+                                dist_method,
+                                cur_adc_ref,
                                 cur_head_vec,
-                                false,
-                            ) {
-                                self.try_batch_reassign_entry(
-                                    ws,
-                                    entry,
-                                    cur_head_id,
-                                    &mut batch_reassign,
-                                    &mut batch_reassign_count,
-                                )?;
-                                scanned_top_k.insert(vid);
+                                vec_slice,
+                            );
+                            if cur_dist <= min_new {
+                                continue;
                             }
+                            let split_dist = self.eval_head_to_data_dist(
+                                q_opt,
+                                dist_method,
+                                split_head_adc.as_deref(),
+                                head_vector,
+                                vec_slice,
+                            );
+                            if split_dist <= min_new {
+                                continue;
+                            }
+                            self.try_batch_reassign_entry(
+                                ws,
+                                entry,
+                                cur_head_id,
+                                &mut batch_reassign,
+                                &mut batch_reassign_count,
+                            )?;
+                            scanned_top_k.insert(vid);
                         }
                     }
                 }
@@ -1676,12 +1719,53 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         local_indices.shuffle(&mut rng);
 
         let dist_method = self.parent.dist_calc_method();
-        let block_sz = self.parent.data_block_size();
-        let cap = self.parent.data_capacity().max(n_live as SizeType + 1);
+        let block_sz = (n_live as SizeType).max(64);
+        let cap = (n_live as SizeType).max(1);
 
         if let Some(q) = self.parent.quantizer() {
             let sub_dim = q.num_subvectors();
             let sub_u = sub_dim.max(1) as usize;
+            if q.reconstruct_type() == VectorValueType::Float && n_live > 0 {
+                let iso_dim = q.isometric_clustering_dim();
+                let f_dim = if iso_dim > 0 {
+                    iso_dim
+                } else {
+                    q.reconstruct_dim().max(1)
+                };
+                let f_dim_u = f_dim as usize;
+                let mut flat_f32 = vec![0.0_f32; n_live * f_dim_u];
+                for (i, entry) in live_entries.iter().enumerate() {
+                    let code = &entry[META_BYTES..META_BYTES + sub_u];
+                    let dst = &mut flat_f32[i * f_dim_u..(i + 1) * f_dim_u];
+                    if iso_dim <= 0 || !q.decode_for_isometric_clustering(code, dst) {
+                        q.reconstruct_vector(code, bytemuck::cast_slice_mut(dst));
+                    }
+                }
+                let ds =
+                    Dataset::<f32>::with_shape(n_live as SizeType, f_dim, block_sz, cap, Some(&flat_f32));
+                let mut args =
+                    KmeansArgs::<f32>::new(2, f_dim, n_live as SizeType, 1, dist_method, None);
+                let num_clusters = kmeans_clustering(
+                    &ds,
+                    &mut local_indices,
+                    0,
+                    n_live as SizeType,
+                    &mut args,
+                    1000,
+                    100.0,
+                    false,
+                    None,
+                );
+                let counts = [args.counts[0].max(0) as usize, args.counts[1].max(0) as usize];
+                let m0 = (args.cluster_idx[0].max(0) as usize).min(n_live - 1);
+                let m1 = (args.cluster_idx[1].max(0) as usize).min(n_live - 1);
+                let medoids = [m0, m1];
+                let centers = [
+                    live_entries[m0][META_BYTES..META_BYTES + sub_u].to_vec(),
+                    live_entries[m1][META_BYTES..META_BYTES + sub_u].to_vec(),
+                ];
+                return (num_clusters, counts, medoids, centers, local_indices);
+            }
             let mut flat = vec![0u8; n_live * sub_u];
             for (i, entry) in live_entries.iter().enumerate() {
                 flat[i * sub_u..(i + 1) * sub_u]

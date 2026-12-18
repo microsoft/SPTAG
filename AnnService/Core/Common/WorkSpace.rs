@@ -282,15 +282,29 @@ impl DistPriorityQueue {
     }
 }
 
+#[cfg(feature = "large-vid")]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct HashSlot {
+    val: SizeType,
+    epoch: u32,
+    _pad: u32,
+}
+
 /// 2-block open-addressing candidate deduplication hash table matching `SPTAG::COMMON::OptHashPosVector`.
+/// Co-locates `epoch` (`u32`) and `idx` (`SizeType`) in a single cache-line-local word/slot
+/// and advises Linux THP (`MADV_HUGEPAGE`) on multi-megabyte tables so random probes take at most
+/// 1 cache miss and 0 `4 KiB` STLB page-table walks.
 #[derive(Debug, Clone)]
 pub struct OptHashPosVector {
     second_hash: bool,
     exp: i32,
     pool_size: u64,
-    epoch: u16,
-    tags: Vec<u16>,
-    hash_table: Vec<SizeType>,
+    epoch: u32,
+    #[cfg(not(feature = "large-vid"))]
+    entries: Vec<u64>,
+    #[cfg(feature = "large-vid")]
+    entries: Vec<HashSlot>,
 }
 
 impl Default for OptHashPosVector {
@@ -308,8 +322,7 @@ impl OptHashPosVector {
             exp: 2,
             pool_size: 8191,
             epoch: 1,
-            tags: Vec::new(),
-            hash_table: Vec::new(),
+            entries: Vec::new(),
         };
         s.init(2048, 2);
         s
@@ -339,18 +352,35 @@ impl OptHashPosVector {
         self.exp = exp;
         self.pool_size = (1u64 << shift) - 1;
         let total = ((self.pool_size + 1) as usize) * 2;
-        self.tags.clear();
-        self.tags.resize(total, 0);
-        self.hash_table.clear();
-        self.hash_table.resize(total, 0);
+        #[cfg(not(feature = "large-vid"))]
+        {
+            let new_entries = vec![0u64; total];
+            crate::Core::Common::dataset::advise_hugepage_bytes(bytemuck::cast_slice(&new_entries));
+            self.entries = new_entries;
+        }
+        #[cfg(feature = "large-vid")]
+        {
+            let new_entries = vec![HashSlot::default(); total];
+            let byte_slice = unsafe {
+                std::slice::from_raw_parts(
+                    new_entries.as_ptr() as *const u8,
+                    new_entries.len() * std::mem::size_of::<HashSlot>(),
+                )
+            };
+            crate::Core::Common::dataset::advise_hugepage_bytes(byte_slice);
+            self.entries = new_entries;
+        }
         self.epoch = 1;
     }
 
     #[inline]
     pub fn clear(&mut self) {
         self.second_hash = false;
-        if self.epoch == u16::MAX {
-            self.tags.fill(0);
+        if self.epoch == u32::MAX {
+            #[cfg(not(feature = "large-vid"))]
+            self.entries.fill(0);
+            #[cfg(feature = "large-vid")]
+            self.entries.fill(HashSlot::default());
             self.epoch = 1;
         } else {
             self.epoch += 1;
@@ -393,15 +423,40 @@ impl OptHashPosVector {
         let new_pool_size = ((self.pool_size + 1) << 1) - 1;
         let new_total = ((new_pool_size + 1) as usize) * 2;
         let old_epoch = self.epoch;
-        let old_tags = std::mem::replace(&mut self.tags, vec![0u16; new_total]);
-        let old_table = std::mem::replace(&mut self.hash_table, vec![0; new_total]);
+        #[cfg(not(feature = "large-vid"))]
+        let old_entries = {
+            let new_entries = vec![0u64; new_total];
+            crate::Core::Common::dataset::advise_hugepage_bytes(bytemuck::cast_slice(&new_entries));
+            std::mem::replace(&mut self.entries, new_entries)
+        };
+        #[cfg(feature = "large-vid")]
+        let old_entries = {
+            let new_entries = vec![HashSlot::default(); new_total];
+            let byte_slice = unsafe {
+                std::slice::from_raw_parts(
+                    new_entries.as_ptr() as *const u8,
+                    new_entries.len() * std::mem::size_of::<HashSlot>(),
+                )
+            };
+            crate::Core::Common::dataset::advise_hugepage_bytes(byte_slice);
+            std::mem::replace(&mut self.entries, new_entries)
+        };
         self.second_hash = false;
         self.exp += 1;
         self.pool_size = new_pool_size;
         self.epoch = 1;
-        for (tag, val) in old_tags.into_iter().zip(old_table.into_iter()) {
-            if tag == old_epoch && val != 0 {
+        #[cfg(not(feature = "large-vid"))]
+        for raw in old_entries {
+            let ep = (raw >> 32) as u32;
+            let val = (raw as u32) as SizeType;
+            if ep == old_epoch && val != 0 {
                 self.check_and_set_inner(true, val);
+            }
+        }
+        #[cfg(feature = "large-vid")]
+        for slot in old_entries {
+            if slot.epoch == old_epoch && slot.val != 0 {
+                self.check_and_set_inner(true, slot.val);
             }
         }
     }
@@ -416,19 +471,35 @@ impl OptHashPosVector {
         };
         let cur_epoch = self.epoch;
         let mut index = Self::hash_func(idx as u64, mask);
+        #[cfg(not(feature = "large-vid"))]
         unsafe {
-            let tags_ptr = self.tags.as_mut_ptr();
-            let tbl = self.hash_table.as_mut_ptr();
+            let epoch_u64 = cur_epoch as u64;
+            let packed_target = (epoch_u64 << 32) | (idx as u32 as u64);
+            let tbl = self.entries.as_mut_ptr();
             for loop_idx in 0..Self::MAX_LOOP {
-                let slot = offset + (index as usize);
-                let tag_ptr = tags_ptr.add(slot);
-                let entry_ptr = tbl.add(slot);
-                if *tag_ptr != cur_epoch {
-                    *tag_ptr = cur_epoch;
-                    *entry_ptr = idx;
+                let slot_ptr = tbl.add(offset + (index as usize));
+                let raw = *slot_ptr;
+                if raw == packed_target {
+                    return 0;
+                }
+                if (raw >> 32) != epoch_u64 {
+                    *slot_ptr = packed_target;
                     return 1;
                 }
-                if *entry_ptr == idx {
+                index = Self::hash_func2(index, mask, loop_idx);
+            }
+        }
+        #[cfg(feature = "large-vid")]
+        unsafe {
+            let tbl = self.entries.as_mut_ptr();
+            for loop_idx in 0..Self::MAX_LOOP {
+                let slot_ptr = tbl.add(offset + (index as usize));
+                if (*slot_ptr).epoch != cur_epoch {
+                    (*slot_ptr).epoch = cur_epoch;
+                    (*slot_ptr).val = idx;
+                    return 1;
+                }
+                if (*slot_ptr).val == idx {
                     return 0;
                 }
                 index = Self::hash_func2(index, mask, loop_idx);
