@@ -943,7 +943,7 @@ impl BlockController {
         #[cfg(target_os = "linux")]
         let aio_pool = if direct_io {
             let bs = opt.spdk_batch_size.max(1);
-            let desired_ctx = opt.aio_context_count.max(1);
+            let desired_ctx = opt.aio_context_count.max(64);
             let read_proc_usize = |p: &str| -> Option<usize> {
                 std::fs::read_to_string(p).ok()?.trim().parse::<usize>().ok()
             };
@@ -955,16 +955,16 @@ impl BlockController {
                 _ => 65_536,
             };
             // Linux io_setup(N) reserves N slots out of fs.aio-max-nr (65536 default).
-            // Cap each controller at 40960 slots (160 * 256) so Layer-0 gets 160 contexts while
-            // Layer-1 still gets >=88 contexts (64+ for FIFO search) with 2048 spare kernel slots.
+            // Cap each controller at 24576 slots (96 * 256) on default hosts so multi-layer
+            // indexes give every layer 96 independent contexts (64 FIFO search + 96 nonblocking write).
             let (target_ctx, max_ev) = if aio_avail >= desired_ctx.saturating_mul(1024) {
                 (desired_ctx, bs.max(1024))
-            } else if aio_avail >= desired_ctx.saturating_mul(512) {
+            } else if aio_avail >= desired_ctx.saturating_mul(512) && desired_ctx <= 96 {
                 (desired_ctx, bs.max(512))
             } else {
-                let budget = aio_avail.saturating_sub(2_048).min(40_960).max(16_384);
+                let budget = aio_avail.saturating_sub(2_048).min(24_576).max(8_192);
                 let ev = bs.max(256);
-                let ctx_cap = (budget / ev).max(32);
+                let ctx_cap = (budget / ev).max(16);
                 (desired_ctx.min(ctx_cap).max(16), ev)
             };
             linux_direct_aio::AioContextPool::new(target_ctx, max_ev, bs)

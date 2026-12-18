@@ -750,7 +750,7 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
                                     + opts.reassign_thread_num
                                     + opts.append_thread_num),
                     )
-                    .clamp(1, 24) as usize;
+                    .clamp(64, 256) as usize;
                 fio_opts.aio_context_count = cpp_aio_contexts;
                 fio_opts.growth_threshold = opts.grow_threshold;
                 fio_opts.enable_checksum = opts.checksum_check;
