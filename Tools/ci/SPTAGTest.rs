@@ -960,8 +960,23 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         if ty.is_dir() {
             copy_dir_recursive(&entry.path(), &dst_path)?;
         } else {
-            fs::copy(entry.path(), &dst_path)
+            let copied_bytes = fs::copy(entry.path(), &dst_path)
                 .map_err(|e| format!("copy {:?} -> {:?}: {e}", entry.path(), dst_path))?;
+            if copied_bytes >= (1 << 20) {
+                if let Ok(f) = File::open(&dst_path) {
+                    let _ = f.sync_data();
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        use std::os::unix::io::AsRawFd;
+                        let _ = libc::posix_fadvise(
+                            f.as_raw_fd(),
+                            0,
+                            0,
+                            libc::POSIX_FADV_DONTNEED,
+                        );
+                    }
+                }
+            }
         }
     }
     Ok(())
