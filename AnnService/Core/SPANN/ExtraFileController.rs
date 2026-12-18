@@ -79,8 +79,9 @@ mod linux_direct_aio {
     pub const IOCB_CMD_PWRITE: u16 = 1;
 
     pub struct AioContextPool {
-        contexts: Vec<parking_lot::Mutex<AioContext>>,
-        rr: AtomicUsize,
+        contexts: Vec<crate::Core::CachePadded<parking_lot::Mutex<AioContext>>>,
+        search_rr: crate::Core::CachePadded<AtomicUsize>,
+        rr: crate::Core::CachePadded<AtomicUsize>,
         ring_cap: usize,
         batch_size: usize,
     }
@@ -92,7 +93,7 @@ mod linux_direct_aio {
             batch_size: usize,
         ) -> Option<Self> {
             let ring_cap = max_events_per_ctx.max(64);
-            let mut contexts: Vec<parking_lot::Mutex<AioContext>> =
+            let mut contexts: Vec<crate::Core::CachePadded<parking_lot::Mutex<AioContext>>> =
                 Vec::with_capacity(num_contexts);
             for _ in 0..num_contexts {
                 let mut ctx: AioContext = 0;
@@ -106,22 +107,35 @@ mod linux_direct_aio {
                 if ret < 0 {
                     break;
                 }
-                contexts.push(parking_lot::Mutex::new(ctx));
+                contexts.push(crate::Core::CachePadded::new(parking_lot::Mutex::new(ctx)));
             }
             if contexts.is_empty() {
                 None
             } else {
                 Some(Self {
                     contexts,
-                    rr: AtomicUsize::new(0),
+                    search_rr: crate::Core::CachePadded::new(AtomicUsize::new(0)),
+                    rr: crate::Core::CachePadded::new(AtomicUsize::new(0)),
                     ring_cap,
                     batch_size: batch_size.max(1).min(ring_cap),
                 })
             }
         }
 
+        /// Strict FIFO round-robin across up to 64 cache-padded contexts for multi-posting search
+        /// batches, avoiding non-FIFO lock overtaking and bounding NVMe read queue depth for P95.
         #[inline]
-        fn lock_context(&self) -> parking_lot::MutexGuard<'_, AioContext> {
+        fn lock_search_context(&self) -> parking_lot::MutexGuard<'_, AioContext> {
+            let n = self.contexts.len().min(64);
+            let idx = self.search_rr.fetch_add(1, Ordering::Relaxed) % n;
+            self.contexts[idx].lock()
+        }
+
+        /// Non-blocking `try_lock` probe across all contexts for writes and single-posting point
+        /// reads (`Insert` / `Split` / `Merge` / `Reassign`), avoiding head-of-line blocking behind
+        /// in-flight `O_DIRECT` page writes.
+        #[inline]
+        fn lock_nonblocking_context(&self) -> parking_lot::MutexGuard<'_, AioContext> {
             let n = self.contexts.len();
             let start = self.rr.fetch_add(1, Ordering::Relaxed) % n;
             for step in 0..n {
@@ -136,7 +150,11 @@ mod linux_direct_aio {
             if cbs.is_empty() {
                 return Ok(());
             }
-            let ctx_guard = self.lock_context();
+            let ctx_guard = if is_write || cbs.len() <= 16 {
+                self.lock_nonblocking_context()
+            } else {
+                self.lock_search_context()
+            };
             let ctx = *ctx_guard;
 
             let chunk_cap = if is_write {
@@ -146,17 +164,33 @@ mod linux_direct_aio {
             };
             for chunk_cbs in cbs.chunks_mut(chunk_cap) {
                 let total = chunk_cbs.len();
-                let mut ptrs: Vec<*mut IoCb> =
-                    chunk_cbs.iter_mut().map(|cb| cb as *mut IoCb).collect();
-                let mut events = vec![
-                    IoEvent {
-                        data: 0,
-                        obj: 0,
-                        res: 0,
-                        res2: 0,
-                    };
-                    total
-                ];
+                let mut stack_ptrs: [std::mem::MaybeUninit<*mut IoCb>; 512] =
+                    unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+                let mut heap_ptrs: Vec<*mut IoCb>;
+                let ptrs: &mut [*mut IoCb] = if total <= 512 {
+                    for (dst, cb) in stack_ptrs[..total].iter_mut().zip(chunk_cbs.iter_mut()) {
+                        dst.write(cb as *mut IoCb);
+                    }
+                    unsafe {
+                        std::slice::from_raw_parts_mut(
+                            stack_ptrs.as_mut_ptr() as *mut *mut IoCb,
+                            total,
+                        )
+                    }
+                } else {
+                    heap_ptrs = chunk_cbs.iter_mut().map(|cb| cb as *mut IoCb).collect();
+                    &mut heap_ptrs[..]
+                };
+                let mut stack_events: [std::mem::MaybeUninit<IoEvent>; 512] =
+                    unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+                let mut heap_events: Vec<std::mem::MaybeUninit<IoEvent>>;
+                let events_ptr: *mut IoEvent = if total <= 512 {
+                    stack_events.as_mut_ptr() as *mut IoEvent
+                } else {
+                    heap_events = Vec::with_capacity(total);
+                    unsafe { heap_events.set_len(total) };
+                    heap_events.as_mut_ptr() as *mut IoEvent
+                };
 
                 let mut submitted = 0usize;
                 while submitted < total {
@@ -188,7 +222,7 @@ mod linux_direct_aio {
                             ctx,
                             wait,
                             wait,
-                            events.as_mut_ptr().add(done),
+                            events_ptr.add(done),
                             std::ptr::null::<libc::timespec>(),
                         )
                     };
@@ -203,7 +237,8 @@ mod linux_direct_aio {
                     }
                 }
 
-                for ev in &events {
+                let events = unsafe { std::slice::from_raw_parts(events_ptr, total) };
+                for ev in events.iter() {
                     if ev.res < 0 {
                         return Err(std::io::Error::from_raw_os_error((-ev.res) as i32));
                     }
@@ -231,7 +266,7 @@ mod linux_direct_aio {
                 return Ok(0.0);
             }
             let t_lock = std::time::Instant::now();
-            let ctx_guard = self.lock_context();
+            let ctx_guard = self.lock_search_context();
             let ctx = *ctx_guard;
             let mut io_wait_us = t_lock.elapsed().as_secs_f64() * 1_000_000.0;
 
@@ -920,13 +955,14 @@ impl BlockController {
                 _ => 65_536,
             };
             // Linux io_setup(N) reserves N slots out of fs.aio-max-nr (65536 default).
-            // Use up to 75% of remaining slots so >=128 independent contexts fit without contention.
+            // Cap each controller at 40960 slots (160 * 256) so Layer-0 gets 160 contexts while
+            // Layer-1 still gets >=88 contexts (64+ for FIFO search) with 2048 spare kernel slots.
             let (target_ctx, max_ev) = if aio_avail >= desired_ctx.saturating_mul(1024) {
                 (desired_ctx, bs.max(1024))
             } else if aio_avail >= desired_ctx.saturating_mul(512) {
                 (desired_ctx, bs.max(512))
             } else {
-                let budget = (aio_avail * 3 / 4).max(16_384);
+                let budget = aio_avail.saturating_sub(2_048).min(40_960).max(16_384);
                 let ev = bs.max(256);
                 let ctx_cap = (budget / ev).max(32);
                 (desired_ctx.min(ctx_cap).max(16), ev)
