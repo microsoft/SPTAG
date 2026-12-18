@@ -32,6 +32,7 @@ in-memory ANN.
 - [Parameter reference](Parameters.md).
 - [TiKV posting storage](TiKV-Integration.md).
 - [RaBitQ training, automatic bit selection, and search](RaBitQ_Global_Quantizer.md).
+- [RaBitQ 2-bit & 4-bit InnerProduct 200M+ optimal indexing and rerank guide](RaBitQ_4Bit_InnerProduct_Guide.md).
 - Additional [Python tutorial](Tutorial.ipynb) and
   [notebook examples](examples/QuickstartGuide.ipynb), outside the SDK smoke-test contract.
 - [OPQ tools](../Tools/OPQ/README.md).
