@@ -1123,6 +1123,7 @@ impl<T: VectorElement> SpannIndex<T> {
         let internal_num = opts_load.search_internal_result_num.max(1) as usize;
         let head_beam = internal_num.max(opts_load.head_search_beam.max(0) as usize);
         let mixed_scale = opts_load.mixed_query_scale;
+        let query_rng = opts_load.query_rng_factor;
         let quantizer = self.state.quantizer.load();
 
         let search_start = Instant::now();
@@ -1133,6 +1134,7 @@ impl<T: VectorElement> SpannIndex<T> {
                 &quantizer,
                 head_beam,
                 mixed_scale,
+                query_rng,
                 true,
             )?;
             let head_end = Instant::now();
@@ -1170,6 +1172,7 @@ impl<T: VectorElement> SpannIndex<T> {
                 &quantizer,
                 head_beam,
                 mixed_scale,
+                query_rng,
                 true,
             )?;
             let head_end = Instant::now();
@@ -1384,12 +1387,15 @@ impl<T: VectorElement> SpannIndex<T> {
             *self.state.meta_to_vec.write() = Some(HashMap::new());
         }
         if metadata.is_some() && self.state.metadata.read().is_none() {
-            let existing_sz = self.state.allocator.vector_size().max(0);
-            let mem_meta = MemMetadataSet::new();
-            for _ in 0..existing_sz {
-                mem_meta.add(&[]);
+            let _add_guard = self.state.allocator.lock_add();
+            if self.state.metadata.read().is_none() {
+                let existing_sz = self.state.allocator.vector_size().max(0);
+                let mem_meta = MemMetadataSet::from_raw_parts(
+                    Vec::new(),
+                    vec![0u64; (existing_sz as usize) + 1],
+                )?;
+                self.state.metadata.store(Some(Arc::new(mem_meta)));
             }
-            self.state.metadata.store(Some(Arc::new(mem_meta)));
         }
 
         let (begin, end) = {

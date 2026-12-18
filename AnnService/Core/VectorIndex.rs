@@ -325,6 +325,13 @@ pub trait VectorIndex: Send + Sync {
     }
 
     fn get_sample_bytes(&self, idx: SizeType) -> Option<Vec<u8>>;
+    fn diversify_candidates(
+        &self,
+        _candidates: &mut [BasicResult],
+        _target_count: usize,
+        _rng_factor: f32,
+    ) {
+    }
     fn contain_sample(&self, idx: SizeType) -> bool;
     fn need_refine(&self) -> bool;
     fn refine_index(&self, old_to_new: Option<&mut Vec<SizeType>>) -> SptagResult<Arc<dyn VectorIndex>>;

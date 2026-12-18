@@ -288,6 +288,8 @@ pub struct OptHashPosVector {
     second_hash: bool,
     exp: i32,
     pool_size: u64,
+    epoch: u16,
+    tags: Vec<u16>,
     hash_table: Vec<SizeType>,
 }
 
@@ -305,6 +307,8 @@ impl OptHashPosVector {
             second_hash: false,
             exp: 2,
             pool_size: 8191,
+            epoch: 1,
+            tags: Vec::new(),
             hash_table: Vec::new(),
         };
         s.init(2048, 2);
@@ -331,22 +335,25 @@ impl OptHashPosVector {
             size >>= 1;
         }
         let shift = (ex as i32 + exp).max(3) as u32;
-        self.second_hash = true;
+        self.second_hash = false;
         self.exp = exp;
         self.pool_size = (1u64 << shift) - 1;
         let total = ((self.pool_size + 1) as usize) * 2;
+        self.tags.clear();
+        self.tags.resize(total, 0);
         self.hash_table.clear();
         self.hash_table.resize(total, 0);
-        self.clear();
+        self.epoch = 1;
     }
 
+    #[inline]
     pub fn clear(&mut self) {
-        let block_len = (self.pool_size + 1) as usize;
-        if !self.second_hash {
-            self.hash_table[..block_len].fill(0);
+        self.second_hash = false;
+        if self.epoch == u16::MAX {
+            self.tags.fill(0);
+            self.epoch = 1;
         } else {
-            self.second_hash = false;
-            self.hash_table.fill(0);
+            self.epoch += 1;
         }
     }
 
@@ -384,15 +391,16 @@ impl OptHashPosVector {
 
     fn double_size(&mut self) {
         let new_pool_size = ((self.pool_size + 1) << 1) - 1;
-        let old_table = std::mem::replace(
-            &mut self.hash_table,
-            vec![0; ((new_pool_size + 1) as usize) * 2],
-        );
+        let new_total = ((new_pool_size + 1) as usize) * 2;
+        let old_epoch = self.epoch;
+        let old_tags = std::mem::replace(&mut self.tags, vec![0u16; new_total]);
+        let old_table = std::mem::replace(&mut self.hash_table, vec![0; new_total]);
         self.second_hash = false;
         self.exp += 1;
         self.pool_size = new_pool_size;
-        for val in old_table {
-            if val != 0 {
+        self.epoch = 1;
+        for (tag, val) in old_tags.into_iter().zip(old_table.into_iter()) {
+            if tag == old_epoch && val != 0 {
                 self.check_and_set_inner(true, val);
             }
         }
@@ -406,18 +414,21 @@ impl OptHashPosVector {
         } else {
             (mask + 1) as usize
         };
+        let cur_epoch = self.epoch;
         let mut index = Self::hash_func(idx as u64, mask);
         unsafe {
+            let tags_ptr = self.tags.as_mut_ptr();
             let tbl = self.hash_table.as_mut_ptr();
             for loop_idx in 0..Self::MAX_LOOP {
                 let slot = offset + (index as usize);
+                let tag_ptr = tags_ptr.add(slot);
                 let entry_ptr = tbl.add(slot);
-                let entry = *entry_ptr;
-                if entry == 0 {
+                if *tag_ptr != cur_epoch {
+                    *tag_ptr = cur_epoch;
                     *entry_ptr = idx;
                     return 1;
                 }
-                if entry == idx {
+                if *entry_ptr == idx {
                     return 0;
                 }
                 index = Self::hash_func2(index, mask, loop_idx);

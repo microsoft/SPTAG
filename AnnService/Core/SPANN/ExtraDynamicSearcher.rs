@@ -776,6 +776,33 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 }
             }
         }
+        if let (Some(top_vec), Some(q)) = (top_vec_opt, self.parent.quantizer_ref()) {
+            let feat_dim = self.parent.feature_dim().max(1) as usize;
+            let mut stack_f = [0.0_f32; 1024];
+            let mut heap_f: Vec<f32>;
+            let f_opt: Option<&[f32]> = if top_vec.len() == feat_dim {
+                let f_dst: &mut [f32] = if feat_dim <= 1024 {
+                    &mut stack_f[..feat_dim]
+                } else {
+                    heap_f = vec![0.0_f32; feat_dim];
+                    &mut heap_f[..]
+                };
+                for (dst, &b) in f_dst.iter_mut().zip(top_vec.iter()) {
+                    *dst = ((b as i8) as f32) / 127.0;
+                }
+                Some(f_dst)
+            } else if top_vec.len() == feat_dim * std::mem::size_of::<f32>() {
+                Some(bytemuck::cast_slice(&top_vec))
+            } else {
+                None
+            };
+            if let Some(f_slice) = f_opt {
+                let mut code = vec![0u8; vec_data_size];
+                q.quantize_vector(bytemuck::cast_slice(f_slice), &mut code, false);
+                self.head_vectors.insert(head_vid, code.clone());
+                return Some(code);
+            }
+        }
         if let Some(posting) = self
             .db
             .get(self.db_key(head_vid), self.io_timeout())
@@ -790,22 +817,6 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                     self.head_vectors.insert(head_vid, owned.clone());
                     return Some(owned);
                 }
-            }
-        }
-        if let (Some(top_vec), Some(q)) = (top_vec_opt, self.parent.quantizer_ref()) {
-            let feat_dim = self.parent.feature_dim().max(1) as usize;
-            let rec_f32: Option<Vec<f32>> = if top_vec.len() == feat_dim {
-                Some(top_vec.iter().map(|&b| ((b as i8) as f32) / 127.0).collect())
-            } else if top_vec.len() == feat_dim * std::mem::size_of::<f32>() {
-                Some(bytemuck::cast_slice(&top_vec).to_vec())
-            } else {
-                None
-            };
-            if let Some(f_vec) = rec_f32 {
-                let mut code = vec![0u8; vec_data_size];
-                q.quantize_vector(bytemuck::cast_slice(&f_vec), &mut code, false);
-                self.head_vectors.insert(head_vid, code.clone());
-                return Some(code);
             }
         }
         None

@@ -2324,6 +2324,82 @@ impl<T: VectorElement> VectorIndex for BktIndex<T> {
             .with_row(idx, |row| bytemuck::cast_slice(row).to_vec())
     }
 
+    fn diversify_candidates(
+        &self,
+        candidates: &mut [crate::Core::BasicResult],
+        target_count: usize,
+        rng_factor: f32,
+    ) {
+        if rng_factor <= 0.0 || target_count == 0 || candidates.len() <= target_count {
+            return;
+        }
+        if self.inner.fast_quantizer().is_some() {
+            return;
+        }
+        let valid_len = candidates
+            .iter()
+            .position(|r| r.vid < 0)
+            .unwrap_or(candidates.len());
+        if valid_len <= target_count {
+            return;
+        }
+
+        let samples_view = self.inner.samples.fast_view();
+        let feat_dim = samples_view.cols();
+        let row_bytes = feat_dim * std::mem::size_of::<T>();
+        let method = self.inner.fast_dist_method();
+        let raw_dist_fn = crate::Core::Common::select_distance_bytes_fn(T::VALUE_TYPE, method);
+
+        let mut selected: Vec<crate::Core::BasicResult> = Vec::with_capacity(target_count);
+        let mut selected_ptrs: Vec<*const u8> = Vec::with_capacity(target_count);
+        let mut deferred: Vec<crate::Core::BasicResult> =
+            Vec::with_capacity(valid_len - target_count);
+
+        for i in 0..valid_len {
+            if selected.len() >= target_count {
+                break;
+            }
+            if i + 4 < valid_len {
+                let pf_vid = candidates[i + 4].vid;
+                if let Some(pf_ptr) = samples_view.row_raw_const(pf_vid) {
+                    unsafe {
+                        crate::Core::Common::DatasetFastView::<T>::prefetch_ptr_lines(
+                            pf_ptr as *const u8,
+                            row_bytes,
+                        );
+                    }
+                }
+            }
+            let cand = &candidates[i];
+            let Some(cand_ptr) = samples_view.row_raw_const(cand.vid) else {
+                continue;
+            };
+            let cand_u8 = cand_ptr as *const u8;
+            let mut keep = true;
+            for &prev_u8 in &selected_ptrs {
+                let nn_dist = unsafe { raw_dist_fn(cand_u8, prev_u8, feat_dim) };
+                if rng_factor * nn_dist <= cand.dist {
+                    keep = false;
+                    break;
+                }
+            }
+            if keep {
+                selected.push(cand.clone());
+                selected_ptrs.push(cand_u8);
+            } else {
+                deferred.push(cand.clone());
+            }
+        }
+
+        if selected.len() < target_count {
+            let need = target_count - selected.len();
+            selected.extend(deferred.into_iter().take(need));
+        }
+        for (dst, src) in candidates[..selected.len()].iter_mut().zip(selected.into_iter()) {
+            *dst = src;
+        }
+    }
+
     fn contain_sample(&self, idx: SizeType) -> bool {
         idx >= 0 && idx < self.inner.deleted_id.rows() && !self.inner.deleted_id.contains(idx)
     }

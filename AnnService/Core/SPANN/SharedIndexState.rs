@@ -401,6 +401,7 @@ impl<T: VectorElement> SharedIndexState<T> {
                 &quantizer,
                 head_beam,
                 mixed_scale,
+                0.0,
                 need_qt,
             )?;
             {
@@ -427,6 +428,7 @@ impl<T: VectorElement> SharedIndexState<T> {
                 &quantizer,
                 head_beam,
                 mixed_scale,
+                0.0,
                 need_qt,
             )?;
             {
@@ -461,8 +463,14 @@ pub(crate) fn search_top_index_mixed(
     quantizer: &Option<Arc<dyn IQuantizer>>,
     head_beam: usize,
     mixed_query_scale: f32,
+    query_rng_factor: f32,
     need_quantized_target: bool,
 ) -> SptagResult<()> {
+    let eff_beam = if query_rng_factor > 0.0 {
+        head_beam.max(query.result_num.saturating_mul(2))
+    } else {
+        head_beam
+    };
     let dim = top.get_feature_dim().max(0) as usize;
     if top.get_quantizer().is_none() && top.get_vector_value_type() == VectorValueType::Int8 && dim > 0 {
         if query.target.len() == dim * std::mem::size_of::<f32>() {
@@ -484,15 +492,18 @@ pub(crate) fn search_top_index_mixed(
             for i in 0..dim {
                 i8_slice[i] = (f_slice[i] * scale).round().clamp(-128.0, 127.0) as i8;
             }
-            let beam = query.result_num.max(head_beam);
+            let beam = query.result_num.max(eff_beam);
             let mut i8_qr = QueryResult::new(bytemuck::cast_slice(i8_slice), beam, false);
             top.search_index(&mut i8_qr, false)?;
-            let ip_denom = scale * 127.0;
-            let has_q = quantizer.is_some();
             let copy_n = query
                 .result_num
                 .min(query.results.len())
                 .min(i8_qr.results.len());
+            if query_rng_factor > 0.0 && beam > copy_n {
+                top.diversify_candidates(&mut i8_qr.results, copy_n, query_rng_factor);
+            }
+            let ip_denom = scale * 127.0;
+            let has_q = quantizer.is_some();
             let prior_qt = query.quantized_target.take();
             query.reset();
             query.quantized_target = prior_qt;
@@ -514,7 +525,7 @@ pub(crate) fn search_top_index_mixed(
             }
             return Ok(());
         } else if query.target.len() == dim {
-            let beam = query.result_num.max(head_beam);
+            let beam = query.result_num.max(eff_beam);
             let has_q = quantizer.is_some();
             if beam <= query.result_num && !query.with_meta {
                 let prior_qt = query.quantized_target.take();
@@ -536,6 +547,9 @@ pub(crate) fn search_top_index_mixed(
                     .result_num
                     .min(query.results.len())
                     .min(i8_qr.results.len());
+                if query_rng_factor > 0.0 && beam > copy_n {
+                    top.diversify_candidates(&mut i8_qr.results, copy_n, query_rng_factor);
+                }
                 let prior_qt = query.quantized_target.take();
                 query.reset();
                 query.quantized_target = prior_qt;
@@ -577,8 +591,8 @@ pub(crate) fn search_top_index_mixed(
             prepare_query_quantized_target(query, q);
         }
     }
-    if query.result_num < head_beam {
-        let mut beam_qr = QueryResult::new(&query.target, head_beam, false);
+    if query.result_num < eff_beam {
+        let mut beam_qr = QueryResult::new(&query.target, eff_beam, false);
         if top.get_quantizer().is_some() {
             beam_qr.quantized_target = query.quantized_target.clone();
         }
@@ -587,6 +601,9 @@ pub(crate) fn search_top_index_mixed(
             .result_num
             .min(query.results.len())
             .min(beam_qr.results.len());
+        if query_rng_factor > 0.0 && eff_beam > copy_n {
+            top.diversify_candidates(&mut beam_qr.results, copy_n, query_rng_factor);
+        }
         query.results[..copy_n].clone_from_slice(&beam_qr.results[..copy_n]);
         if query.quantized_target.is_none() {
             query.quantized_target = beam_qr.quantized_target;
