@@ -18,6 +18,8 @@ pub const MODEL_VERSION: u32 = 3;
 pub const LOCAL_MODEL_VERSION: u32 = 4;
 pub const IP_MODEL_VERSION: u32 = 5;
 pub const IP_LOCAL_MODEL_VERSION: u32 = 6;
+pub const IP_COMPACT_MODEL_VERSION: u32 = 7;
+pub const COMPACT_IP_FACTOR_BYTES: usize = 4; // 2 x f16: (f_rescale, ip_add)
 pub const MAX_LOCAL_CENTROIDS: usize = 65536;
 pub const CODE_FACTOR_COUNT: usize = 5;
 pub const IP_CODE_FACTOR_COUNT: usize = 6;
@@ -553,6 +555,9 @@ pub struct RaBitQQuantizer {
     padded_dimension: DimensionType,
     bits: u8,
     normalize: bool,
+    compact_ip: bool,
+    compact_rescale_unit: f32,
+    compact_ip_add_unit: f32,
     enable_adc: AtomicBool,
     t_const: f64,
     centroid: Vec<f32>,
@@ -569,6 +574,9 @@ impl Default for RaBitQQuantizer {
             padded_dimension: 0,
             bits: 0,
             normalize: false,
+            compact_ip: false,
+            compact_rescale_unit: 1.0,
+            compact_ip_add_unit: 1.0,
             enable_adc: AtomicBool::new(false),
             t_const: -1.0,
             centroid: Vec::new(),
@@ -599,6 +607,9 @@ impl RaBitQQuantizer {
         self.padded_dimension = padded as DimensionType;
         self.bits = bits;
         self.normalize = normalize;
+        self.compact_ip = false;
+        self.compact_rescale_unit = 1.0;
+        self.compact_ip_add_unit = 1.0;
         self.enable_adc.store(false, Ordering::Release);
         self.code_factor_count = IP_CODE_FACTOR_COUNT;
         self.centroid = vec![0.0_f32; padded];
@@ -641,6 +652,24 @@ impl RaBitQQuantizer {
     }
 
     #[inline]
+    pub fn set_compact_ip(&mut self, compact: bool) {
+        self.compact_ip = compact;
+    }
+
+    #[inline]
+    fn is_active_compact_ip(&self) -> bool {
+        self.compact_ip
+            && self.has_ip_factor()
+            && !self.rotation.is_empty()
+            && self.local_centroids.is_empty()
+    }
+
+    #[inline]
+    pub fn is_compact_ip(&self) -> bool {
+        self.is_active_compact_ip()
+    }
+
+    #[inline]
     pub fn model_version(&self) -> u32 {
         if !self.local_centroids.is_empty() {
             if self.has_ip_factor() {
@@ -651,7 +680,11 @@ impl RaBitQQuantizer {
         } else if self.rotation.is_empty() {
             LEGACY_MODEL_VERSION
         } else if self.has_ip_factor() {
-            IP_MODEL_VERSION
+            if self.is_active_compact_ip() {
+                IP_COMPACT_MODEL_VERSION
+            } else {
+                IP_MODEL_VERSION
+            }
         } else {
             MODEL_VERSION
         }
@@ -695,13 +728,17 @@ impl RaBitQQuantizer {
 
     #[inline]
     pub fn code_bytes(&self) -> usize {
-        self.packed_code_bytes()
-            + self.code_factor_count * std::mem::size_of::<f32>()
-            + if self.local_centroids.is_empty() {
-                0
-            } else {
-                std::mem::size_of::<u32>()
-            }
+        if self.is_active_compact_ip() {
+            self.packed_code_bytes() + COMPACT_IP_FACTOR_BYTES
+        } else {
+            self.packed_code_bytes()
+                + self.code_factor_count * std::mem::size_of::<f32>()
+                + if self.local_centroids.is_empty() {
+                    0
+                } else {
+                    std::mem::size_of::<u32>()
+                }
+        }
     }
 
     /// Trains an IP-capable v5 rotated global RaBitQ model using the default deterministic seed.
@@ -741,6 +778,38 @@ impl RaBitQQuantizer {
         for (dst, &acc) in self.centroid.iter_mut().zip(accumulator.iter()) {
             *dst = (acc * inv_count) as f32;
         }
+
+        // Compute adaptive scale units so compact v7 `2×f16` factors remain O(1) across arbitrary FP32 magnitudes.
+        let mut sum_res_sqr = 0.0_f64;
+        for i in 0..num_vectors {
+            let vec_slice = &vectors[i * d..(i + 1) * d];
+            self.prepare_input(vec_slice, &mut prepared);
+            for j in 0..p {
+                let diff = (prepared[j] as f64) - (self.centroid[j] as f64);
+                sum_res_sqr += diff * diff;
+            }
+        }
+        let rms_res = (sum_res_sqr * inv_count).sqrt();
+        let p_sqrt = (p as f64).sqrt().max(1.0);
+        let c_norm = self
+            .centroid
+            .iter()
+            .map(|&v| (v as f64) * (v as f64))
+            .sum::<f64>()
+            .sqrt();
+        let res_u = rms_res / p_sqrt;
+        self.compact_rescale_unit = if res_u.is_finite() && res_u > 0.0 {
+            (res_u as f32).clamp(1e-30_f32, 1e30_f32)
+        } else {
+            1.0
+        };
+        let add_u = c_norm * res_u;
+        self.compact_ip_add_unit = if add_u.is_finite() && add_u > 0.0 {
+            (add_u as f32).clamp(1e-30_f32, 1e30_f32)
+        } else {
+            1.0
+        };
+
         self.trained = true;
         Ok(())
     }
@@ -754,6 +823,7 @@ impl RaBitQQuantizer {
         }
 
         self.code_factor_count = CODE_FACTOR_COUNT;
+        self.compact_ip = false;
         self.local_centroids.clear();
         self.rotation.clear();
         self.t_const = faster_config_t_const(p, self.bits as usize);
@@ -820,6 +890,7 @@ impl RaBitQQuantizer {
         }
 
         self.local_centroids = rotated_centers;
+        self.compact_ip = false;
         self.t_const = -1.0; // Enable per-vector optimal residual scaling
         Ok(())
     }
@@ -834,6 +905,9 @@ impl RaBitQQuantizer {
         cloned.centroid = self.centroid.clone();
         cloned.rotation = self.rotation.clone();
         cloned.local_centroids = self.local_centroids.clone();
+        cloned.compact_ip = self.compact_ip;
+        cloned.compact_rescale_unit = self.compact_rescale_unit;
+        cloned.compact_ip_add_unit = self.compact_ip_add_unit;
         if !cloned.local_centroids.is_empty() {
             cloned.t_const = -1.0;
         }
@@ -843,7 +917,7 @@ impl RaBitQQuantizer {
 
     fn load_header(&mut self, header: &ModelHeader) -> SptagResult<()> {
         if header.magic != MODEL_MAGIC
-            || !(LEGACY_MODEL_VERSION..=IP_LOCAL_MODEL_VERSION).contains(&header.version)
+            || !(LEGACY_MODEL_VERSION..=IP_COMPACT_MODEL_VERSION).contains(&header.version)
             || header.dimension <= 0
             || header.padded_dimension < header.dimension
             || header.padded_dimension % 64 != 0
@@ -858,6 +932,7 @@ impl RaBitQQuantizer {
         } else {
             CODE_FACTOR_COUNT
         };
+        self.compact_ip = header.version == IP_COMPACT_MODEL_VERSION;
         if self.padded_dimension != header.padded_dimension {
             return Err(ErrorCode::FailedParseValue);
         }
@@ -922,6 +997,18 @@ impl RaBitQQuantizer {
             if !q.local_centroids.iter().all(|v| v.is_finite()) {
                 return Err(ErrorCode::FailedParseValue);
             }
+        } else if header.version == IP_COMPACT_MODEL_VERSION {
+            let res_u = reader
+                .read_f32::<LittleEndian>()
+                .map_err(|_| ErrorCode::FailedParseValue)?;
+            let add_u = reader
+                .read_f32::<LittleEndian>()
+                .map_err(|_| ErrorCode::FailedParseValue)?;
+            if !res_u.is_finite() || res_u <= 0.0 || !add_u.is_finite() || add_u <= 0.0 {
+                return Err(ErrorCode::FailedParseValue);
+            }
+            q.compact_rescale_unit = res_u;
+            q.compact_ip_add_unit = add_u;
         }
 
         q.trained = true;
@@ -981,6 +1068,28 @@ impl RaBitQQuantizer {
                 return Err(ErrorCode::FailedParseValue);
             }
             cursor += lc_bytes;
+        } else if header.version == IP_COMPACT_MODEL_VERSION {
+            if bytes.len() < cursor + 8 {
+                return Err(ErrorCode::FailedParseValue);
+            }
+            let res_u = f32::from_le_bytes([
+                bytes[cursor],
+                bytes[cursor + 1],
+                bytes[cursor + 2],
+                bytes[cursor + 3],
+            ]);
+            let add_u = f32::from_le_bytes([
+                bytes[cursor + 4],
+                bytes[cursor + 5],
+                bytes[cursor + 6],
+                bytes[cursor + 7],
+            ]);
+            if !res_u.is_finite() || res_u <= 0.0 || !add_u.is_finite() || add_u <= 0.0 {
+                return Err(ErrorCode::FailedParseValue);
+            }
+            q.compact_rescale_unit = res_u;
+            q.compact_ip_add_unit = add_u;
+            cursor += 8;
         }
 
         q.trained = true;
@@ -1052,6 +1161,15 @@ impl RaBitQQuantizer {
     #[inline]
     fn read_code_factors(&self, code: &[u8]) -> (f32, f32, f32, f32, f32) {
         let base = self.packed_code_bytes();
+        if self.is_active_compact_ip() {
+            let f_rescale = self.compact_rescale_unit
+                * crate::Core::Common::f16_to_f32(u16::from_le_bytes([code[base], code[base + 1]]));
+            let ex_bits = (self.bits as usize).saturating_sub(1);
+            let cb = -(((1usize << ex_bits) as f32) - 0.5_f32);
+            let delta = -0.5_f32 * f_rescale;
+            let lower_value = delta * cb;
+            return (0.0, f_rescale, 0.0, delta, lower_value);
+        }
         let f_add = f32::from_le_bytes([code[base], code[base + 1], code[base + 2], code[base + 3]]);
         let f_rescale = f32::from_le_bytes([
             code[base + 4],
@@ -1175,6 +1293,10 @@ impl RaBitQQuantizer {
     }
 
     fn compute_l2_distance(&self, p_x: &[u8], p_y: &[u8], adc: bool) -> f32 {
+        assert!(
+            !self.is_active_compact_ip(),
+            "Compact IP RaBitQ v7 models omit f_add and do not support L2 distance"
+        );
         let p = self.padded_dimension as usize;
         let bits = self.bits as usize;
         let code_len = self.code_bytes();
@@ -1249,15 +1371,30 @@ impl RaBitQQuantizer {
         assert!(p_y.len() >= code_len, "RaBitQ candidate code too short");
 
         let y_centroid_id = self.centroid_id(p_y);
-        let (_, f_rescale) = self.read_distance_factors(p_y);
-        let ip_add_off = self.packed_code_bytes() + IP_ADD_FACTOR_INDEX * std::mem::size_of::<f32>();
-        let ip_add = f32::from_le_bytes([
-            p_y[ip_add_off],
-            p_y[ip_add_off + 1],
-            p_y[ip_add_off + 2],
-            p_y[ip_add_off + 3],
-        ]);
-        let packed_y = &p_y[..self.packed_code_bytes()];
+        let pb = self.packed_code_bytes();
+        let is_compact = self.is_active_compact_ip();
+        let (f_rescale, ip_add_delta_or_full) = if is_compact {
+            (
+                self.compact_rescale_unit
+                    * crate::Core::Common::f16_to_f32(u16::from_le_bytes([p_y[pb], p_y[pb + 1]])),
+                self.compact_ip_add_unit
+                    * crate::Core::Common::f16_to_f32(u16::from_le_bytes([
+                        p_y[pb + 2],
+                        p_y[pb + 3],
+                    ])),
+            )
+        } else {
+            let (_, fr) = self.read_distance_factors(p_y);
+            let ip_add_off = pb + IP_ADD_FACTOR_INDEX * std::mem::size_of::<f32>();
+            let ia = f32::from_le_bytes([
+                p_y[ip_add_off],
+                p_y[ip_add_off + 1],
+                p_y[ip_add_off + 2],
+                p_y[ip_add_off + 3],
+            ]);
+            (fr, ia)
+        };
+        let packed_y = &p_y[..pb];
         let bit_scale = ((1u32 << bits) - 1) as f32;
 
         if !adc {
@@ -1271,7 +1408,9 @@ impl RaBitQQuantizer {
                 let sum_q: f32 = rq.iter().sum();
                 let k1xsumq = -0.5_f32 * sum_q;
                 let ip = excode_ip(rq, packed_y, p, bits);
-                ip_add + (-centroid_dot) + (0.5_f32 * f_rescale) * (ip + k1xsumq * bit_scale)
+                let core = (ip_add_delta_or_full - centroid_dot)
+                    + (0.5_f32 * f_rescale) * (ip + k1xsumq * bit_scale);
+                if is_compact { 1.0_f32 + core } else { core }
             } else {
                 let mut reconstructed_query = vec![0.0_f32; p];
                 self.decode_padded(p_x, &mut reconstructed_query);
@@ -1280,7 +1419,9 @@ impl RaBitQQuantizer {
                 let sum_q: f32 = reconstructed_query.iter().sum();
                 let k1xsumq = -0.5_f32 * sum_q;
                 let ip = excode_ip(&reconstructed_query, packed_y, p, bits);
-                ip_add + (-centroid_dot) + (0.5_f32 * f_rescale) * (ip + k1xsumq * bit_scale)
+                let core = (ip_add_delta_or_full - centroid_dot)
+                    + (0.5_f32 * f_rescale) * (ip + k1xsumq * bit_scale);
+                if is_compact { 1.0_f32 + core } else { core }
             }
         } else {
             let local_count = self.local_centroid_count();
@@ -1317,7 +1458,9 @@ impl RaBitQQuantizer {
                 p_x[dot_off + 3],
             ]);
             let ip = excode_ip(&query_floats, packed_y, p, bits);
-            ip_add + (-centroid_dot) + (0.5_f32 * f_rescale) * (ip + k1xsumq * bit_scale)
+            let core = (ip_add_delta_or_full - centroid_dot)
+                + (0.5_f32 * f_rescale) * (ip + k1xsumq * bit_scale);
+            if is_compact { 1.0_f32 + core } else { core }
         }
     }
 }
@@ -1400,6 +1543,7 @@ impl IQuantizer for RaBitQQuantizer {
         let mut f_error = 0.0_f32;
         let mut delta = 0.0_f32;
         let mut lower_value = 0.0_f32;
+        let mut compact_delta_ip_add_f64 = 0.0_f64;
 
         if !zero_residual {
             let ex_bits = bits - 1;
@@ -1483,11 +1627,52 @@ impl IQuantizer for RaBitQQuantizer {
             };
             f_error = 2.0 * tmp_error;
 
+            if self.is_active_compact_ip() {
+                let l2_sqr_f64: f64 = residual.iter().map(|&v| (v as f64) * (v as f64)).sum();
+                let ip_resi_f64: f64 = residual
+                    .iter()
+                    .zip(xu_cb.iter())
+                    .map(|(&a, &b)| (a as f64) * (b as f64))
+                    .sum();
+                let ip_cent_f64: f64 = centroid
+                    .iter()
+                    .zip(xu_cb.iter())
+                    .map(|(&a, &b)| (a as f64) * (b as f64))
+                    .sum();
+                let dot_rc_f64: f64 = residual
+                    .iter()
+                    .zip(centroid.iter())
+                    .map(|(&a, &b)| (a as f64) * (b as f64))
+                    .sum();
+                if ip_resi_f64 != 0.0 && l2_sqr_f64 > 0.0 {
+                    let norm_r_f64 = l2_sqr_f64.sqrt();
+                    f_rescale = if bits == 1 {
+                        (-2.0_f64 * l2_sqr_f64 / ip_resi_f64) as f32
+                    } else {
+                        ((ipnorm_inv as f64) * -2.0_f64 * norm_r_f64) as f32
+                    };
+                    compact_delta_ip_add_f64 =
+                        l2_sqr_f64 * (ip_cent_f64 / ip_resi_f64) - dot_rc_f64;
+                }
+            }
+
             let packed_bytes = self.packed_code_bytes();
             pack_rabitqplus_code(&total_code, &mut vec_out[..packed_bytes], p, bits);
         }
 
         let factors_off = self.packed_code_bytes();
+        if self.is_active_compact_ip() {
+            let norm_res = ((f_rescale as f64) / (self.compact_rescale_unit as f64))
+                .clamp(-65504.0, 65504.0) as f32;
+            let norm_add = (compact_delta_ip_add_f64 / (self.compact_ip_add_unit as f64))
+                .clamp(-65504.0, 65504.0) as f32;
+            let h_res = crate::Core::Common::f32_to_f16(norm_res);
+            let h_add = crate::Core::Common::f32_to_f16(norm_add);
+            vec_out[factors_off..factors_off + 2].copy_from_slice(&h_res.to_le_bytes());
+            vec_out[factors_off + 2..factors_off + 4].copy_from_slice(&h_add.to_le_bytes());
+            return;
+        }
+
         vec_out[factors_off..factors_off + 4].copy_from_slice(&f_add.to_le_bytes());
         vec_out[factors_off + 4..factors_off + 8].copy_from_slice(&f_rescale.to_le_bytes());
         vec_out[factors_off + 8..factors_off + 12].copy_from_slice(&f_error.to_le_bytes());
@@ -1627,10 +1812,12 @@ impl IQuantizer for RaBitQQuantizer {
             + MODEL_HEADER_BYTES;
         let floats_bytes = (self.centroid.len() + self.rotation.len() + self.local_centroids.len())
             * std::mem::size_of::<f32>();
-        let count_bytes = if self.local_centroids.is_empty() {
-            0
-        } else {
+        let count_bytes = if !self.local_centroids.is_empty() {
             std::mem::size_of::<u32>()
+        } else if self.is_active_compact_ip() {
+            2 * std::mem::size_of::<f32>()
+        } else {
+            0
         };
         (prefix + floats_bytes + count_bytes) as u64
     }
@@ -1662,6 +1849,9 @@ impl IQuantizer for RaBitQQuantizer {
             let count = self.local_centroid_count() as u32;
             writer.write_u32::<LittleEndian>(count)?;
             writer.write_all(bytemuck::cast_slice(&self.local_centroids))?;
+        } else if self.is_active_compact_ip() {
+            writer.write_f32::<LittleEndian>(self.compact_rescale_unit)?;
+            writer.write_f32::<LittleEndian>(self.compact_ip_add_unit)?;
         }
 
         Ok(())
@@ -1698,11 +1888,21 @@ impl IQuantizer for RaBitQQuantizer {
     }
 
     #[inline]
-    fn rabitq_global_ip_adc_params(&self) -> Option<(usize, u8)> {
+    fn rabitq_global_ip_adc_params(&self) -> Option<(usize, u8, Option<(f32, f32)>)> {
         if self.has_ip_factor() && self.local_centroid_count() == 0 && self.get_enable_adc() {
-            Some((self.padded_dimension as usize, self.bits))
+            let compact = if self.is_active_compact_ip() {
+                Some((self.compact_rescale_unit, self.compact_ip_add_unit))
+            } else {
+                None
+            };
+            Some((self.padded_dimension as usize, self.bits, compact))
         } else {
             None
         }
+    }
+
+    #[inline]
+    fn is_compact_ip(&self) -> bool {
+        self.is_active_compact_ip()
     }
 }

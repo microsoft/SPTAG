@@ -40,7 +40,7 @@ const LEGACY_QUANTIZER_FLAGS: &[(&str, &str)] = &[
     ("-orv", "--output-reconstruct"),
 ];
 
-const BOOLEAN_QUANTIZER_FLAGS: &[&str] = &["--normalized", "--debug"];
+const BOOLEAN_QUANTIZER_FLAGS: &[&str] = &["--normalized", "--debug", "--compact-ip"];
 
 #[derive(Debug, Parser)]
 #[command(
@@ -165,6 +165,15 @@ struct QuantizerCliArgs {
         default_value = ""
     )]
     output_reconstruct_vec_file: String,
+
+    #[arg(
+        long = "compact-ip",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        default_value = "false",
+        value_parser = parse_bool_token
+    )]
+    compact_ip: bool,
 }
 
 /// Programmatic & CLI options for `quantizer`.
@@ -195,6 +204,7 @@ pub struct QuantizerOptions {
     pub seed: u64,
     pub debug: bool,
     pub kmeans_lambda: f32,
+    pub compact_ip: bool,
 }
 
 impl Default for QuantizerOptions {
@@ -225,6 +235,7 @@ impl Default for QuantizerOptions {
             seed: 42,
             debug: false,
             kmeans_lambda: 0.0,
+            compact_ip: false,
         }
     }
 }
@@ -275,6 +286,7 @@ impl QuantizerOptions {
             seed: parsed.seed,
             debug: parsed.debug,
             kmeans_lambda: parsed.kmeans_lambda,
+            compact_ip: parsed.compact_ip,
         })
     }
 }
@@ -791,7 +803,7 @@ pub fn run(options: &QuantizerOptions) -> SptagResult<QuantizerRunReport> {
                 let train_slice = train_set
                     .as_slice::<f32>()
                     .ok_or(ErrorCode::FailedParseValue)?;
-                let rabitq = train_rabitq(
+                let mut rabitq = train_rabitq(
                     train_slice,
                     train_set.count() as usize,
                     dim,
@@ -799,6 +811,12 @@ pub fn run(options: &QuantizerOptions) -> SptagResult<QuantizerRunReport> {
                     options.normalized,
                     local_centroids.as_deref(),
                 )?;
+                if options.compact_ip {
+                    if options.dist_calc_method == DistCalcMethod::L2 || local_centroids.is_some() {
+                        return Err(ErrorCode::FailedParseValue);
+                    }
+                    rabitq.set_compact_ip(true);
+                }
                 let q: Arc<dyn IQuantizer> = Arc::new(rabitq);
                 save_quantizer_to_path(q.as_ref(), &options.output_quantizer_file)?;
                 q

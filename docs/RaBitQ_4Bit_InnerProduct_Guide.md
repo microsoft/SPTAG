@@ -501,3 +501,27 @@ For high-dimensional two-tower inner-product workloads (`256D Int8` `FBV9 A`), k
 | **`MC = 32,768, SIR = 256`** | `87.72%` | `86.50%` | `95.95%` | `98.02%` | `95.56%` | **`92.95%`** *(vs. `4-bit` `93.07%`)* | **`21.99 ms`** *(vs. `4-bit` `49.57 ms`)* | **`1,263`** *(vs. `610`)* |
 | **`MC = 32,768, SIR = 384`** | **`89.54%`** | **`88.83%`** | **`96.45%`** | **`98.26%`** | **`96.18%`** | **`94.02%`** | **`30.83 ms`** | **`936`** |
 
+### 7.2 Near-Lossless Storage Compaction (`--compact-ip`, `PackStaticPostings`, `HeadReplicaCount`)
+
+Three orthogonal storage optimizations cut the `RaBitQ 2-bit` SSD posting footprint by **`-47.4%`** (`-63.2%` vs. `4-bit` postings) while preserving `< 0.1%` recall delta and full Copy-on-Write dynamic SPFresh `Add / Delete / Split / Reassign`:
+
+1. **Compact `2×f16` Global-IP Factors (`quantizer --compact-ip`, Model `v7`)**:
+   * Standard global-IP `RaBitQ v5` appends `6 × f32 = 24 B` per vector (`f_add, f_rescale, f_error, delta, lower_value, ip_add`), even though global inner-product ADC only consumes `(f_rescale, ip_add)` (and unbiased reconstruction derives `delta = -0.5 * f_rescale`).
+   * Passing `--compact-ip` to `quantizer` (`--dist InnerProduct` without `--rabitq-centroids`) stores normalized `(f_rescale / u_res, (ip_add - 1) / u_add)` as IEEE-754 `f16` (`4 B` total, backed by two model-header RMS scale units `(u_res, u_add)` so arbitrary-magnitude `FP32` corpora never overflow or underflow `f16`), shrinking `256D` `2-bit` entries from **`93 B` -> `73 B` (`-21.5%`)** (`64 B` code + `4 B` `2×f16` + `5 B` VID/version). `FastIpQuery256` folds `(u_res, u_add)` into query constants and decodes the `2×f16` factors inline inside the `AVX-512` posting kernel.
+2. **Zero-Straddle Tail Bin-Packing with Reference-Counted Block Reclamation (`[BuildSSDIndex] PackStaticPostings=true`)**:
+   * Full `4 KB` pages of each bucket remain dedicated (`0 B` waste), while `< 4 KB` partial tail remainders are packed via 64-way Best-Fit bin-packing inside shared `4 KB` tail pages **without ever crossing a `4 KB` boundary** (encoding `PACKED_BLK_TAG | (tail_offset << 48) | tail_blk` on `blocks[num_blocks - 1]` in `SPTAGFullList.bin`), and unused trailing preallocated blocks are truncated via `finalize_packed_static()`.
+   * **Zero extra read IOPS**: every bucket of byte length $S$ touches **strictly $\lceil S / 4096 \rceil$ pages** (identical to unpacked `FileIO`), and `multi_get_into` / `multi_get_streaming` (`libaio`) deduplicate reads when multiple probed buckets share the same `4 KB` tail page.
+   * **Zero dead space on dynamic updates**: `BlockController` maintains a `1 Byte / 4 KB` reference-count array (`~25 MB` RAM per `100 GiB` of postings, rebuilt automatically from `SPTAGFullList.bin` on load). Dynamic `merge` Copy-on-Writes only the single partial tail page (leaving full `4 KB` pages untouched in-place), and `merge` / `put` / `delete` decrement block reference counts so shared tail blocks are automatically reclaimed into `free_blocks` as soon as their last referencing bucket updates or is deleted.
+3. **Differential Head Replica Cap (`[BuildSSDIndex] HeadReplicaCount=<N>`)**:
+   * Caps SSD posting replication for the `20%` vectors already resident in the in-memory `HeadIndex` (e.g. `HeadReplicaCount=4` while keeping `ReplicaCount=16` for the `80%` non-head vectors), cutting total posting entries by **`-15.0%`** without hurting boundary routing recall.
+
+#### Measured `10M` `FBV9 A` (`256D`, `GLAPI`, `SearchK = 140` Online `O_DIRECT` Rerank) Storage Ablation
+
+| Configuration (`10M` `FBV9 A`, `2M` `Int8` Head) | Entry Size | Logical Postings | Physical `_postings` | `4 KB` Page-Tail Waste | `Recall@10` (`SIR = 128 / 256 / 384`) | `32T QPS` (`SIR = 384`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`RaBitQ 4-bit` Baseline** (`157 B`, `4 KB`-aligned, `16/16` rep) | `157 B` | `23.39 GiB` | `25.11 GiB` *(28.0 GiB prealloc)* | `6.85%` | — | — |
+| **Standard `RaBitQ 2-bit`** (`93 B`, `4 KB`-aligned, `16/16` rep) | `93 B` | `13.80 GiB` | `17.58 GiB` | `21.48%` | `85.16% / 90.65% / 93.10%` | `1,069` |
+| **`+ --compact-ip` + `PackStaticPostings=true`** (`73 B`, `16/16` rep) | `73 B` | `10.84 GiB` | **`10.84 GiB` (`-38.3%`)** | **`0.00%`** | `85.08% / 90.67% / 93.11%` | `1,158` |
+| **`+ HeadReplicaCount=4`** (`73 B` + Packed + `4/16` rep) | `73 B` | `9.24 GiB` | **`9.24 GiB` (`-47.4%` vs `2-bit`)** | **`0.00%`** | **`85.13% / 90.60% / 93.01%`** | **`1,286` (`+20.3%`)** |
+
+

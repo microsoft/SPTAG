@@ -273,6 +273,10 @@ pub struct Options {
     pub rng_backfill: bool,
     pub head_search_beam: i32,
     pub mixed_query_scale: f32,
+
+    // Storage compaction options
+    pub pack_static_postings: bool,
+    pub head_replica_count: i32,
 }
 
 impl Default for Options {
@@ -463,6 +467,8 @@ impl Default for Options {
             rng_backfill: false,
             head_search_beam: 0,
             mixed_query_scale: 0.0,
+            pack_static_postings: false,
+            head_replica_count: 0,
         }
     }
 }
@@ -1210,6 +1216,16 @@ impl Options {
                         self.mixed_query_scale = v;
                     }
                 }
+                "packstaticpostings" => {
+                    if let Some(v) = parse_bool_ci(val) {
+                        self.pack_static_postings = v;
+                    }
+                }
+                "headreplicacount" => {
+                    if let Ok(v) = val.parse() {
+                        self.head_replica_count = v;
+                    }
+                }
                 _ => {}
             },
             _ => {}
@@ -1367,6 +1383,8 @@ impl Options {
                 "rngbackfill" => self.rng_backfill.to_string(),
                 "headsearchbeam" => self.head_search_beam.to_string(),
                 "mixedqueryscale" => self.mixed_query_scale.to_string(),
+                "packstaticpostings" => self.pack_static_postings.to_string(),
+                "headreplicacount" => self.head_replica_count.to_string(),
                 _ => String::new(),
             },
             _ => String::new(),
@@ -1543,6 +1561,14 @@ impl Options {
         }
         if self.mixed_query_scale > 0.0 {
             writeln!(out, "MixedQueryScale={}", self.mixed_query_scale)
+                .map_err(|_| ErrorCode::DiskIOFail)?;
+        }
+        if self.pack_static_postings {
+            writeln!(out, "PackStaticPostings={}", self.pack_static_postings)
+                .map_err(|_| ErrorCode::DiskIOFail)?;
+        }
+        if self.head_replica_count > 0 {
+            writeln!(out, "HeadReplicaCount={}", self.head_replica_count)
                 .map_err(|_| ErrorCode::DiskIOFail)?;
         }
         Ok(())

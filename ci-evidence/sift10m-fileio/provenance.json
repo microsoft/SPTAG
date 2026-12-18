@@ -1,11 +1,11 @@
 {
   "schema_version": 2,
   "comparison_mode": "same-host-base-vs-pr",
-  "recorded_at_utc": "2026-12-18T10:52:38Z",
-  "base_commit": "653cbebb87b18c4fe2ddec25bd02b2c2942ceac0",
-  "base_source_tree_sha256": "ba9e39882580bdc807c06858ce0cd013008d85577a6fcd340cccae740d3da8d6",
-  "base_binary_sha256": "5d594e49833c3278852e715c2229ba39a19165bca4edfa9b39b45b23c71484c8",
-  "source_tree_sha256": "1caf5c31ef09ef3969bd814e1a4ee3f8cf097ddf50e37575b988ee22ebd2a33a",
+  "recorded_at_utc": "2026-12-18T13:09:45Z",
+  "base_commit": "120a0e4f270e9a585ff4da1032b9fc6b1aac17e8",
+  "base_source_tree_sha256": "1caf5c31ef09ef3969bd814e1a4ee3f8cf097ddf50e37575b988ee22ebd2a33a",
+  "base_binary_sha256": "e42a0ca9a4497e461fc8ece32796c457c22855bd20fd9975218754fe204e1cd0",
+  "source_tree_sha256": "8fd67dcb5e7328c7d67ab5445f870d9d5b8405e4f0eebc8e2c6e9a19ce7c3d13",
   "engine_paths": [
     "AnnService",
     "Cargo.toml",
@@ -21,13 +21,13 @@
     "sift10m-fileio-layer2"
   ],
   "host": {
-    "os": "Linux-7.0.0-42-generic-x86_64-with-glibc2.39",
-    "cpu_model": "INTEL(R) XEON(R) GOLD 6530",
-    "logical_cpus": 128,
-    "ram_gib": 125.5
+    "os": "Linux-5.15.0-1058-nvidia-x86_64-with-glibc2.35",
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8168 CPU @ 2.70GHz",
+    "logical_cpus": 96,
+    "ram_gib": 1510.5
   },
-  "binary_sha256": "8a2801f2e0c7aabc9fe5b369eaf24b7c5ad3bb9d86b4d5a9352d27e6583ee348",
-  "count_checker_sha256": "dd15755d401d35d66fff0a66d340a111f68e6304ca47c09ca11b40a4b519a897",
+  "binary_sha256": "6dde77307200ca74198929e212b53f979a8ab500edd7cae22455673ca41f5f9e",
+  "count_checker_sha256": "174288e61eb47244906a747887d216c364b94d02904e200a32b6b16a54942dc2",
   "input_checksums": {
     "native_base_sha256": "3f92342f582ebe3aa50751be105791e11894c4caac5b9d3321999457c56b054d",
     "native_queries_sha256": "eca755831fc9a8004e14886df48b81109a8ed3bfc6b632509c93c0460a30d552",

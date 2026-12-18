@@ -1317,3 +1317,89 @@ fn test_rabitq_prepare_stored_code_query_bit_exact_with_sdc() {
         }
     }
 }
+
+#[test]
+fn test_rabitq_v7_compact_ip_2bit_roundtrip_and_fast_adc() {
+    use sptag::Core::Common::rabitq_quantizer::IP_COMPACT_MODEL_VERSION;
+    use sptag::Core::Common::{f16_to_f32, f32_to_f16, FastIpQuery256};
+
+    // Verify IEEE-754 binary16 round-to-nearest-even on normal odd/even ties and subnormal ties
+    assert_eq!(f32_to_f16(f32::from_bits(0x38ff_f000)), 0x0800);
+    assert_eq!(f32_to_f16(f32::from_bits(0x3880_3000)), 0x0402);
+    assert_eq!(f32_to_f16(f32::from_bits(0x3880_1000)), 0x0400);
+    assert_eq!(f32_to_f16(f32::from_bits(0x3300_0000)), 0x0000);
+    assert_eq!(f32_to_f16(f32::from_bits(0x3380_0000)), 0x0001);
+    assert_eq!(f32_to_f16(f32::from_bits(0x33c0_0000)), 0x0002);
+    assert!((f16_to_f32(f32_to_f16(-1.25_f32)) + 1.25_f32).abs() < 1e-6);
+
+    let dim = 256usize;
+    let count = 32usize;
+    let base_raw = make_rabitq_test_vectors(count, dim);
+
+    // Test across tiny (1e-5), standard (1.0), and huge (1e+4, where raw <c, r> ~ 1e8 >> 65504!) FP32 scales!
+    for &fp32_scale in &[1e-5_f32, 1.0_f32, 1e4_f32] {
+        let raw: Vec<f32> = base_raw.iter().map(|&v| v * fp32_scale).collect();
+        let q_std = train_rabitq(&raw, count, dim as DimensionType, 2, false, None).unwrap();
+        assert_eq!(q_std.num_subvectors(), 88);
+
+        let mut q_compact = q_std.clone_with_bits(2).unwrap();
+        q_compact.set_compact_ip(true);
+        q_compact.set_enable_adc(true);
+        assert!(q_compact.is_compact_ip());
+        assert_eq!(q_compact.model_version(), IP_COMPACT_MODEL_VERSION);
+        assert_eq!(q_compact.num_subvectors(), 68);
+        let adc_params = q_compact
+            .rabitq_global_ip_adc_params()
+            .expect("expected compact ADC params");
+        assert_eq!(adc_params.0, 256);
+        assert_eq!(adc_params.1, 2);
+        assert!(adc_params.2.is_some());
+
+        let mut saved = Vec::new();
+        q_compact.save_quantizer(&mut saved).unwrap();
+        assert_eq!(saved.len() as u64, q_compact.buffer_size());
+        let reloaded = load_quantizer_from_bytes(&saved)
+            .unwrap()
+            .expect("expected loaded compact v7 quantizer");
+        assert_eq!(reloaded.num_subvectors(), 68);
+        reloaded.set_enable_adc(true);
+        let reloaded_params = reloaded
+            .rabitq_global_ip_adc_params()
+            .expect("expected reloaded compact ADC params");
+        assert_eq!(reloaded_params, adc_params);
+
+        q_std.set_enable_adc(true);
+
+        let mut q_buf = vec![0u8; reloaded.quantize_size()];
+        reloaded.quantize_vector(bytemuck::cast_slice(&raw[..dim]), &mut q_buf, true);
+        let fast_q_opt = FastIpQuery256::from_adc_buffer(&q_buf, 256, 2, reloaded_params.2);
+
+        for i in 0..count {
+            let vec_bytes = bytemuck::cast_slice(&raw[i * dim..(i + 1) * dim]);
+            let mut c_std = vec![0u8; 88];
+            let mut c_cmp = vec![0u8; 68];
+            q_std.quantize_vector(vec_bytes, &mut c_std, false);
+            reloaded.quantize_vector(vec_bytes, &mut c_cmp, false);
+            assert_eq!(&c_std[..64], &c_cmp[..64]);
+
+            let d_std = q_std.cosine_distance(&q_buf, &c_std);
+            let d_cmp = reloaded.cosine_distance(&q_buf, &c_cmp);
+            assert!(d_cmp.is_finite(), "scale={fp32_scale}: non-finite d_cmp={d_cmp}");
+            let scale_eps = 2e-2_f32 * (fp32_scale * fp32_scale).max(1.0);
+            assert_relative_eq!(d_cmp, d_std, max_relative = 3e-3, epsilon = scale_eps);
+
+            #[cfg(target_arch = "x86_64")]
+            if let Some(ref fast_q) = fast_q_opt {
+                assert!(fast_q.compact_ip);
+                let d_fast = unsafe { fast_q.score_code_avx512(&c_cmp) };
+                assert!(d_fast.is_finite(), "scale={fp32_scale}: non-finite d_fast={d_fast}");
+                assert_relative_eq!(d_fast, d_std, max_relative = 3e-3, epsilon = scale_eps);
+            }
+
+            let mut rec = vec![0.0_f32; dim];
+            reloaded.reconstruct_vector(&c_cmp, bytemuck::cast_slice_mut(&mut rec));
+            assert!(rec.iter().all(|v| v.is_finite()));
+        }
+    }
+}
+
