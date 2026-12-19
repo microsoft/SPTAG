@@ -337,6 +337,7 @@ impl<T: VectorElement> SpannIndex<T> {
             });
         }
 
+        self.state.refresh_numa_top_replicas();
         self.state.ready.store(true, Ordering::Release);
         Ok(())
     }
@@ -543,6 +544,7 @@ impl<T: VectorElement> SpannIndex<T> {
         self.state.extra_searchers.store(Vec::new());
         self.state.dynamic_searchers.store(Vec::new());
         self.state.top_index.store(None);
+        self.state.numa_top_replicas.store(Vec::new());
 
         // Optional external global_id_path for layer 0
         let mut cur_local_to_global: Vec<SizeType> = Vec::new();
@@ -572,6 +574,7 @@ impl<T: VectorElement> SpannIndex<T> {
                 .options
                 .update(|og| set_layer_paths(og, layer));
             self.state.top_index.store(None);
+            self.state.numa_top_replicas.store(Vec::new());
 
             let build_res = if layer == 0 {
                 self.build_index_internal_layer(
@@ -661,6 +664,7 @@ impl<T: VectorElement> SpannIndex<T> {
             let _ = self.write_index_ini(Path::new(&final_opts.index_directory));
         }
 
+        self.state.refresh_numa_top_replicas();
         self.state.ready.store(true, Ordering::Release);
         Ok(())
     }
@@ -861,6 +865,9 @@ impl<T: VectorElement> SpannIndex<T> {
             if self.state.top_index.read().is_none() {
                 let head_folder = Path::new(&opts.index_directory).join(&opts.head_index_folder);
                 let loaded_top = load_mem_index_from_folder(&head_folder)?;
+                for (k, v) in self.state.top_parameters.read().iter() {
+                    let _ = loaded_top.set_parameter(k, v, None);
+                }
                 self.state.top_index.store(Some(loaded_top));
             }
             let top_idx = self
@@ -1113,12 +1120,7 @@ impl<T: VectorElement> SpannIndex<T> {
         if !self.state.ready.load(Ordering::Acquire) {
             return Err(ErrorCode::EmptyIndex);
         }
-        let top = self
-            .state
-            .top_index
-            .load()
-            .as_ref()
-            .ok_or(ErrorCode::EmptyIndex)?;
+        let top = self.state.current_numa_top().ok_or(ErrorCode::EmptyIndex)?;
         let opts_load = self.state.options.load();
         let internal_num = opts_load.search_internal_result_num.max(1) as usize;
         let head_beam = internal_num.max(opts_load.head_search_beam.max(0) as usize);
@@ -1129,7 +1131,7 @@ impl<T: VectorElement> SpannIndex<T> {
         let search_start = Instant::now();
         if query.result_num >= internal_num {
             crate::Core::SPANN::shared_index_state::search_top_index_mixed(
-                top.as_ref(),
+                top,
                 query,
                 &quantizer,
                 head_beam,
@@ -1167,7 +1169,7 @@ impl<T: VectorElement> SpannIndex<T> {
             let mut internal_qr = QueryResult::new(&query.target, internal_num, query.with_meta);
             internal_qr.quantized_target = query.quantized_target.clone();
             crate::Core::SPANN::shared_index_state::search_top_index_mixed(
-                top.as_ref(),
+                top,
                 &mut internal_qr,
                 &quantizer,
                 head_beam,
@@ -2120,6 +2122,7 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
         }
 
         self.state.top_index.store(Some(refined_top));
+        self.state.refresh_numa_top_replicas();
         if let Some(out_map) = old_to_new {
             *out_map = head_old_to_new;
         }
@@ -2201,7 +2204,11 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
         if let Some(sec) = section {
             if sec.eq_ignore_ascii_case("BuildHead") && !param.eq_ignore_ascii_case("isExecute") {
                 if let Some(top) = self.state.top_index.read().as_ref() {
-                    return top.set_parameter(param, value, None);
+                    let res = top.set_parameter(param, value, None);
+                    for rep in self.state.numa_top_replicas.load().iter().skip(1) {
+                        let _ = rep.set_parameter(param, value, None);
+                    }
+                    return res;
                 }
                 let mut tp = self.state.top_parameters.write();
                 if let Some(existing) = tp.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(param)) {
@@ -2228,6 +2235,9 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
             if let Some(top) = self.state.top_index.read().as_ref() {
                 let _ = top.set_parameter("MaxCheck", value, None);
             }
+            for rep in self.state.numa_top_replicas.load().iter().skip(1) {
+                let _ = rep.set_parameter("MaxCheck", value, None);
+            }
         }
         if param.eq_ignore_ascii_case("EnableADC") {
             let adc = self.state.options.read().enable_adc;
@@ -2236,6 +2246,9 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
             }
             if let Some(top) = self.state.top_index.read().as_ref() {
                 top.set_quantizer_adc(adc);
+            }
+            for rep in self.state.numa_top_replicas.load().iter().skip(1) {
+                rep.set_quantizer_adc(adc);
             }
         }
         Ok(())
@@ -2249,7 +2262,12 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
         self.state.quantizer.store(quantizer.clone());
         if let Some(top) = self.state.top_index.read().as_ref() {
             if top.get_vector_value_type() == VectorValueType::UInt8 {
-                top.set_quantizer(quantizer);
+                top.set_quantizer(quantizer.clone());
+            }
+        }
+        for rep in self.state.numa_top_replicas.load().iter().skip(1) {
+            if rep.get_vector_value_type() == VectorValueType::UInt8 {
+                rep.set_quantizer(quantizer.clone());
             }
         }
     }
@@ -2265,6 +2283,9 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
         }
         if let Some(top) = self.state.top_index.read().as_ref() {
             top.set_quantizer_adc(enable_adc);
+        }
+        for rep in self.state.numa_top_replicas.load().iter().skip(1) {
+            rep.set_quantizer_adc(enable_adc);
         }
     }
 

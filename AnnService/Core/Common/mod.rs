@@ -24,6 +24,8 @@ pub mod labelset;
 pub mod local_version_map;
 #[path = "NeighborhoodGraph.rs"]
 pub mod neighborhood_graph;
+#[path = "NumaUtils.rs"]
+pub mod numa_utils;
 #[path = "OPQQuantizer.rs"]
 pub mod opq_quantizer;
 #[path = "PQQuantizer.rs"]

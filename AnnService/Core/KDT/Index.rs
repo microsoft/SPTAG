@@ -139,9 +139,7 @@ impl<T: VectorElement> KdtInner<T> {
 
     #[inline]
     fn base_value(&self) -> i32 {
-        self.quantizer
-            .read()
-            .as_ref()
+        self.fast_quantizer()
             .map(|q| q.get_base())
             .unwrap_or_else(T::base_value)
     }
@@ -2009,8 +2007,8 @@ impl<T: VectorElement> VectorIndex for KdtIndex<T> {
     }
 
     fn compute_distance(&self, p_x: &[u8], p_y: &[u8]) -> f32 {
-        let method = self.inner.params.read().dist_calc_method;
-        if let Some(q) = self.inner.quantizer.read().as_ref() {
+        let method = self.inner.fast_dist_method();
+        if let Some(q) = self.inner.fast_quantizer() {
             match method {
                 DistCalcMethod::L2 => q.l2_distance(p_x, p_y),
                 _ => q.cosine_distance(p_x, p_y),
@@ -2023,7 +2021,7 @@ impl<T: VectorElement> VectorIndex for KdtIndex<T> {
     }
 
     fn accurate_distance(&self, p_x: &[u8], p_y: &[u8]) -> f32 {
-        let method = self.inner.params.read().dist_calc_method;
+        let method = self.inner.fast_dist_method();
         if method == DistCalcMethod::L2 {
             return self.compute_distance(p_x, p_y);
         }
@@ -2047,6 +2045,94 @@ impl<T: VectorElement> VectorIndex for KdtIndex<T> {
         self.inner
             .samples
             .with_row(idx, |row| bytemuck::cast_slice(row).to_vec())
+    }
+
+    fn raw_sample_ptr(&self, idx: SizeType) -> Option<(*const u8, usize)> {
+        self.inner.samples.raw_row_bytes(idx)
+    }
+
+    fn estimated_memory_bytes(&self) -> usize {
+        (self.inner.samples.buffer_size() + self.inner.graph.buffer_size()) as usize
+    }
+
+    fn create_search_workspace(
+        &self,
+        result_num: usize,
+    ) -> Option<Box<crate::Core::Common::workspace::WorkSpace>> {
+        let (cfg_max_check, hash_exp) = {
+            let p = self.inner.params.load();
+            (p.max_check, p.hash_table_exp)
+        };
+        let refine_mc = self.inner.graph.config.load().max_check_for_refine_graph;
+        let init_mc = cfg_max_check.max(refine_mc);
+        let mut ws = Box::new(WorkSpace::new());
+        ws.initialize(init_mc, hash_exp);
+        ws.reset(cfg_max_check, result_num.max(1));
+        Some(ws)
+    }
+
+    fn search_with_workspace(
+        &self,
+        query: &mut QueryResult,
+        ws: &mut crate::Core::Common::workspace::WorkSpace,
+        search_deleted: bool,
+    ) -> SptagResult<()> {
+        if !self.is_ready() {
+            return Err(ErrorCode::EmptyIndex);
+        }
+        let cfg_max_check = self.inner.params.load().max_check;
+        ws.reset(cfg_max_check, query.result_num.max(1));
+        self.inner
+            .search_dispatch(query, ws, search_deleted, None);
+        if query.with_meta {
+            let n = query.result_num;
+            self.inner.populate_metadata(query, n);
+        }
+        Ok(())
+    }
+
+    fn clone_for_numa_node(&self, node_id: usize) -> Option<Arc<dyn VectorIndex>> {
+        if !self.is_ready() {
+            return None;
+        }
+        let src = &self.inner;
+        let params_clone = src.params.load().clone();
+        let method = src.fast_dist_method();
+        let q_clone = src.fast_quantizer().cloned();
+        let meta_clone = src.metadata.load().clone();
+        let tree_clone = src.trees.load().clone();
+        let samples_clone = Arc::new(src.samples.clone_for_numa_node(node_id));
+        let graph_clone = Arc::new(src.graph.clone_for_numa_node(node_id));
+        let del_clone = src.deleted_id.clone_snapshot();
+
+        let new_inner = Arc::new(KdtInner {
+            samples: samples_clone,
+            trees: Arc::new(ReadMostly::new(tree_clone)),
+            graph: graph_clone,
+            deleted_id: del_clone,
+            m_data_add_lock: Mutex::new(()),
+            m_data_delete_lock: RwLock::new(()),
+            params: ReadMostly::new(params_clone),
+            dist_method_atomic: std::sync::atomic::AtomicU8::new(method as u8),
+            has_quantizer: AtomicBool::new(false),
+            quantizer_fast: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            quantizer_retired: Mutex::new(Vec::new()),
+            quantizer: RwLock::new(None),
+            metadata: ReadMostly::new(meta_clone),
+            meta_to_vec: RwLock::new(None),
+            workspace_pool: WorkSpacePool::new(),
+            ready: AtomicBool::new(true),
+            rebuild_running: Arc::new(AtomicBool::new(false)),
+            rebuild_handle: Mutex::new(None),
+        });
+        new_inner.set_quantizer_internal(q_clone);
+        let weak: std::sync::Weak<dyn IterativeSearchBackend> =
+            Arc::downgrade(&(new_inner.clone() as Arc<dyn IterativeSearchBackend>));
+        let iter_id = register_iterative_backend(weak);
+        Some(Arc::new(KdtIndex {
+            inner: new_inner,
+            iter_id,
+        }))
     }
 
     fn contain_sample(&self, idx: SizeType) -> bool {
@@ -2080,7 +2166,7 @@ impl<T: VectorElement> VectorIndex for KdtIndex<T> {
     }
 
     fn get_dist_calc_method(&self) -> DistCalcMethod {
-        self.inner.params.read().dist_calc_method
+        self.inner.fast_dist_method()
     }
 
     fn get_index_algo_type(&self) -> IndexAlgoType {
@@ -2108,7 +2194,7 @@ impl<T: VectorElement> VectorIndex for KdtIndex<T> {
     }
 
     fn get_quantizer(&self) -> Option<Arc<dyn IQuantizer>> {
-        self.inner.quantizer.read().clone()
+        self.inner.fast_quantizer().cloned()
     }
 
     fn set_metadata(&self, metadata: Option<Arc<dyn MetadataSet>>) {

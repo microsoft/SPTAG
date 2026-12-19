@@ -49,6 +49,7 @@ pub struct SharedIndexState<T: VectorElement> {
     pub meta_to_vec: RwLock<Option<HashMap<Vec<u8>, SizeType>>>,
 
     pub top_index: Arc<ReadMostly<Option<Arc<dyn VectorIndex>>>>,
+    pub numa_top_replicas: ReadMostly<Vec<Arc<dyn VectorIndex>>>,
     pub top_local_to_global_id: Dataset<SizeType>,
     pub top_global_to_local_id: DashMap<SizeType, SizeType>,
 
@@ -114,6 +115,7 @@ impl<T: VectorElement> SharedIndexState<T> {
             metadata: ReadMostly::new(None),
             meta_to_vec: RwLock::new(None),
             top_index: Arc::new(ReadMostly::new(None)),
+            numa_top_replicas: ReadMostly::new(Vec::new()),
             top_local_to_global_id: top_l2g,
             top_global_to_local_id: DashMap::new(),
             shared_db: RwLock::new(None),
@@ -374,6 +376,61 @@ impl<T: VectorElement> SharedIndexState<T> {
         Ok(())
     }
 
+    /// Returns the socket-local `HeadIndex` replica for the calling CPU when multi-socket NUMA
+    /// replication is active, falling back to `top_index`.
+    #[inline]
+    pub fn current_numa_top(&self) -> Option<&dyn VectorIndex> {
+        let reps = self.numa_top_replicas.load();
+        if reps.len() > 1 {
+            let idx = crate::Core::Common::numa_utils::NumaTopology::get()
+                .current_node_idx()
+                .min(reps.len() - 1);
+            return Some(reps[idx].as_ref());
+        }
+        self.top_index.load().as_deref()
+    }
+
+    /// Builds one socket-local `HeadIndex` replica per online NUMA node (`MPOL_PREFERRED` + `MADV_HUGEPAGE`)
+    /// when multi-socket topology and ample free system memory are detected.
+    pub fn refresh_numa_top_replicas(&self) {
+        let Some(primary) = self.top_index.load().clone() else {
+            self.numa_top_replicas.store(Vec::new());
+            return;
+        };
+        let topo = crate::Core::Common::numa_utils::NumaTopology::get();
+        let mem_bytes = primary.estimated_memory_bytes();
+        if !topo.is_multi_node()
+            || mem_bytes < 16 * 1024 * 1024
+            || !crate::Core::Common::numa_utils::should_replicate_head_across_numa(
+                mem_bytes,
+                topo.num_nodes(),
+                8usize << 30,
+            )
+        {
+            self.numa_top_replicas.store(Vec::new());
+            return;
+        }
+        let n_nodes = topo.num_nodes();
+        let mut built: Vec<Option<Arc<dyn VectorIndex>>> = vec![None; n_nodes];
+        std::thread::scope(|s| {
+            for (ni, slot) in built.iter_mut().enumerate() {
+                let src = Arc::clone(&primary);
+                s.spawn(move || {
+                    let _ = topo.pin_current_thread_to_node(ni);
+                    let os_nid = topo.node_id_at(ni);
+                    *slot = src.clone_for_numa_node(os_nid);
+                });
+            }
+        });
+        if built.iter().all(|r| r.is_some()) {
+            let reps: Vec<Arc<dyn VectorIndex>> = built.into_iter().map(|r| r.unwrap()).collect();
+            self.top_index.store(Some(Arc::clone(&reps[0])));
+            self.numa_top_replicas.store(reps);
+        } else {
+            self.numa_top_replicas.store(Vec::new());
+        }
+    }
+
     /// Exact port of `SPANNIndex::SearchHeadIndex` (`SPANNIndex.cpp`).
     pub fn search_head_index_internal(
         &self,
@@ -381,11 +438,7 @@ impl<T: VectorElement> SharedIndexState<T> {
         to_layer: usize,
         ws_opt: Option<&mut ExtraWorkSpace>,
     ) -> SptagResult<()> {
-        let top = self
-            .top_index
-            .load()
-            .as_ref()
-            .ok_or(ErrorCode::EmptyIndex)?;
+        let top = self.current_numa_top().ok_or(ErrorCode::EmptyIndex)?;
         let opts_load = self.options.load();
         let internal_num = opts_load.search_internal_result_num.max(1) as usize;
         let head_beam = internal_num.max(opts_load.head_search_beam.max(0) as usize);
@@ -393,17 +446,17 @@ impl<T: VectorElement> SharedIndexState<T> {
         let quantizer = self.quantizer.load();
         let num_extra_layers = self.extra_searchers.load().len();
 
+        let search_top_ref = |qr: &mut QueryResult,
+                              quantizer: &Option<Arc<dyn IQuantizer>>,
+                              head_beam: usize,
+                              mixed_scale: f32,
+                              need_qt: bool|
+         -> SptagResult<()> {
+            search_top_index_mixed(top, qr, quantizer, head_beam, mixed_scale, 0.0, need_qt)
+        };
         let need_qt = to_layer < num_extra_layers;
         if query.result_num >= internal_num {
-            search_top_index_mixed(
-                top.as_ref(),
-                query,
-                &quantizer,
-                head_beam,
-                mixed_scale,
-                0.0,
-                need_qt,
-            )?;
+            search_top_ref(query, &quantizer, head_beam, mixed_scale, need_qt)?;
             {
                 let n = query.result_num.min(query.results.len());
                 for res in &mut query.results[..n] {
@@ -422,13 +475,11 @@ impl<T: VectorElement> SharedIndexState<T> {
         } else {
             let mut internal_qr = QueryResult::new(&query.target, internal_num, query.with_meta);
             internal_qr.quantized_target = query.quantized_target.clone();
-            search_top_index_mixed(
-                top.as_ref(),
+            search_top_ref(
                 &mut internal_qr,
                 &quantizer,
                 head_beam,
                 mixed_scale,
-                0.0,
                 need_qt,
             )?;
             {
@@ -1046,13 +1097,37 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
         } else {
             (vector_bytes, dim)
         };
-        let (begin, end) = {
+        let (begin, end, replica_ranges) = {
             let _wg = self.top_local_to_global_write_lock.lock();
             if let Some(local_id) = self.top_global_to_local_id.get(&vid).map(|v| *v) {
                 let _ = top.reset_index_by_id(local_id);
+                let reps = self.numa_top_replicas.load();
+                for rep in reps.iter().skip(1) {
+                    let _ = rep.reset_index_by_id(local_id);
+                }
                 return Ok(());
             }
             let (b, e) = top.add_index_id(head_bytes, 1, stored_dim)?;
+            let mut rep_ranges: Vec<(Arc<dyn VectorIndex>, SizeType, SizeType)> = Vec::new();
+            let mut desync = false;
+            {
+                let reps = self.numa_top_replicas.load();
+                for rep in reps.iter().skip(1) {
+                    match rep.add_index_id(head_bytes, 1, stored_dim) {
+                        Ok((rb, re)) if rb == b && re == e => {
+                            rep_ranges.push((Arc::clone(rep), rb, re));
+                        }
+                        _ => {
+                            desync = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if desync {
+                self.numa_top_replicas.store(Vec::new());
+                rep_ranges.clear();
+            }
             let cur_rows = self.top_local_to_global_id.rows();
             if cur_rows == 0 {
                 let blk = self.data_block_size();
@@ -1067,9 +1142,16 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
             }
             self.top_local_to_global_id.set_row(b, &[vid])?;
             self.top_global_to_local_id.insert(vid, b);
-            (b, e)
+            (b, e, rep_ranges)
         };
-        top.add_index_idx(begin, end)
+        top.add_index_idx(begin, end)?;
+        for (rep, rb, re) in replica_ranges {
+            if rep.add_index_idx(rb, re).is_err() {
+                self.numa_top_replicas.store(Vec::new());
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn delete_in_layer(&self, vid: SizeType, layer: usize) -> SptagResult<()> {
@@ -1086,7 +1168,12 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
             .load()
             .as_ref()
             .ok_or(ErrorCode::EmptyIndex)?;
-        top.delete_index_by_id(local_id)
+        let res = top.delete_index_by_id(local_id);
+        let reps = self.numa_top_replicas.load();
+        for rep in reps.iter().skip(1) {
+            let _ = rep.delete_index_by_id(local_id);
+        }
+        res
     }
 
     fn search_head_index(
