@@ -41,6 +41,7 @@ ServiceContext::ServiceContext(const std::string &p_configFilePath) : m_initiali
             iniReader.GetParameter("MultiTenant", "MaxVectorsPerTenant", limits.maxVectorsPerTenant);
         limits.maxDimension = iniReader.GetParameter("MultiTenant", "MaxDimension", limits.maxDimension);
         limits.maxResults = iniReader.GetParameter("MultiTenant", "MaxResults", limits.maxResults);
+        limits.knnThreshold = iniReader.GetParameter("MultiTenant", "KnnThreshold", limits.knnThreshold);
         limits.cacheBytes = iniReader.GetParameter("MultiTenant", "CacheBytes", limits.cacheBytes);
         limits.maxResidentTenants =
             iniReader.GetParameter("MultiTenant", "MaxResidentTenants", limits.maxResidentTenants);

@@ -222,6 +222,22 @@ public:
     {
         return ErrorCode::Undefined;
     }
+    struct MutationScopeGuard
+    {
+        virtual ~MutationScopeGuard() = default;
+    };
+    virtual std::unique_ptr<MutationScopeGuard> AcquireMutationScope()
+    {
+        return nullptr;
+    }
+    virtual uint64_t TopologyGeneration() const
+    {
+        return 0;
+    }
+    virtual bool IsInKnnStage() const
+    {
+        return false;
+    }
 
     static ErrorCode LoadIndexFromFile(const std::string& p_file, std::shared_ptr<VectorIndex>& p_vectorIndex);
 

@@ -379,8 +379,52 @@ def main():
         tool("delete-vector", "alice", "128")
         tool("delete-tenant", "bob")
         tool("list")
-    print("PASS: CLI/Python CRUD, concurrent RPC/GIL release, legacy search, isolation, "
-          "timeout/late replies, errors, ownership and crash recovery")
+
+        knn_root = work / "knn-node"
+        empty_vec = vectors("empty.bin", 0, 0)
+        subprocess.run(
+            [str(binaries / "tenanttool"), str(knn_root), "create", "cli_zero", "Float", "L2", empty_vec],
+            env=dict(env, SPTAG_KNN_THRESHOLD="96"), check=True, capture_output=True, text=True, timeout=30,
+        )
+        with socket.socket() as reserve:
+            reserve.bind(("127.0.0.1", 0))
+            knn_port = reserve.getsockname()[1]
+        knn_config = work / "knn_server.ini"
+        knn_config.write_text(
+            f"[Service]\nListenAddr=127.0.0.1\nListenPort={knn_port}\n"
+            f"ThreadNumber=2\nSocketThreadNumber=1\n[MultiTenant]\nRoot={knn_root}\nKnnThreshold=96\n"
+        )
+        with tempfile.TemporaryFile(mode="w+") as knn_log:
+            knn_server = subprocess.Popen(
+                [str(binaries / "server"), "-m", "socket", "-c", str(knn_config)],
+                env=env, stdout=knn_log, stderr=subprocess.STDOUT,
+            )
+            knn_client = None
+            try:
+                knn_client = SPTAGClient.AnnClient("127.0.0.1", str(knn_port))
+                for _ in range(200):
+                    assert knn_server.poll() is None, "KNN server exited before readiness"
+                    if knn_client.IsConnected():
+                        break
+                    time.sleep(0.05)
+                assert knn_client.IsConnected()
+                knn_client.SetTimeoutMilliseconds(30000)
+                assert knn_client.CreateTenant("rpc_zero", b"", 0, 4, "Float", "L2")["status_name"] == "Success"
+                assert knn_client.InsertTenant("rpc_zero", target, 1, "Float")["first_id"] == 0
+                assert knn_client.SearchTenant("rpc_zero", target, 1, "Float")["ids"] == [0]
+                knn_server.kill()
+                knn_server.wait(timeout=10)
+            finally:
+                del knn_client
+                knn_server.terminate()
+                knn_server.wait(timeout=10)
+        recovered_knn = subprocess.run(
+            [str(binaries / "tenanttool"), str(knn_root), "search", "rpc_zero", query, "1"],
+            env=dict(env, SPTAG_KNN_THRESHOLD="96"), check=True, capture_output=True, text=True, timeout=30,
+        ).stdout
+        assert "0 " in recovered_knn, recovered_knn
+    print("PASS: CLI/Python CRUD, adaptive KNN zero-seed & crash recovery, concurrent RPC/GIL release, "
+          "legacy search, isolation, timeout/late replies, errors, ownership and crash recovery")
 
 
 if __name__ == "__main__":

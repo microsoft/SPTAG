@@ -12,13 +12,14 @@ using namespace SPTAG;
 
 namespace
 {
-bool ReadVectors(const char *path, VectorValueType type, ByteArray &data, SizeType &count, DimensionType &dimension)
+bool ReadVectors(const char *path, VectorValueType type, ByteArray &data, SizeType &count, DimensionType &dimension,
+                 bool allowEmpty = false)
 {
     std::ifstream input(path, std::ios::binary);
     input.read(reinterpret_cast<char *>(&count), sizeof(count));
     input.read(reinterpret_cast<char *>(&dimension), sizeof(dimension));
     SPANN::TenantIndexManager::Limits limits;
-    if (!input || count <= 0 || count > limits.maxVectorsPerTenant || dimension <= 0 ||
+    if (!input || count < (allowEmpty ? 0 : 1) || count > limits.maxVectorsPerTenant || dimension <= 0 ||
         dimension > limits.maxDimension || GetValueTypeSize(type) == 0)
         return false;
     const uint64_t bytes = static_cast<uint64_t>(count) * dimension * GetValueTypeSize(type);
@@ -26,6 +27,11 @@ bool ReadVectors(const char *path, VectorValueType type, ByteArray &data, SizeTy
     if (input.tellg() != static_cast<std::streamoff>(bytes + 8))
         return false;
     input.seekg(8);
+    if (bytes == 0)
+    {
+        data = ByteArray::c_empty;
+        return true;
+    }
     data = ByteArray::Alloc(bytes);
     input.read(reinterpret_cast<char *>(data.Data()), bytes);
     return static_cast<bool>(input);
@@ -50,6 +56,7 @@ int main(int argc, char **argv)
                   << "Checkpoint environment: SPTAG_AUTO_CHECKPOINT=0|1,\n"
                   << "SPTAG_CHECKPOINT_LOG_BYTES, SPTAG_CHECKPOINT_PRESSURE_BYTES,\n"
                   << "SPTAG_CHECKPOINT_MIN_INTERVAL_SECONDS (unsigned integers)\n"
+                  << "Adaptive KNN environment: SPTAG_KNN_THRESHOLD (non-negative integer)\n"
                   << "Binary input: int32 count, int32 dimension, packed vectors. Query count must be 1.\n";
         return 2;
     }
@@ -90,6 +97,11 @@ int main(int argc, char **argv)
         std::cerr << "Invalid head-cache environment\n";
         return 2;
     }
+    if (!readLimit("SPTAG_KNN_THRESHOLD", limits.knnThreshold) || limits.knnThreshold < 0)
+    {
+        std::cerr << "Invalid SPTAG_KNN_THRESHOLD\n";
+        return 2;
+    }
     if (const char *storage = std::getenv("SPTAG_POSTING_STORAGE"))
         if (!Helper::Convert::ConvertStringTo<Storage>(storage, limits.posting.storage))
         {
@@ -115,7 +127,7 @@ int main(int argc, char **argv)
             !Helper::Convert::ConvertStringTo<DistCalcMethod>(argv[5], metric) ||
             (argc == 8 && (!Helper::Convert::ConvertStringTo<IndexAlgoType>(argv[7], headIndexAlgo) ||
                            (headIndexAlgo != IndexAlgoType::BKT && headIndexAlgo != IndexAlgoType::KDT))) ||
-            !ReadVectors(argv[6], type, vectors, count, dimension))
+            !ReadVectors(argv[6], type, vectors, count, dimension, true))
         {
             std::cerr << "Invalid type, metric, head algorithm or vector file\n";
             return 2;

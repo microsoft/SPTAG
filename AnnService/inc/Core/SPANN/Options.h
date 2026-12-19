@@ -265,6 +265,10 @@ namespace SPTAG {
             int m_layerResizeCooldownSeconds;
             std::string m_layerStoragePrefixes;
 
+            // Adaptive small-dataset KNN stage
+            SizeType m_knnThreshold;
+            bool m_inKnnStage;
+
             int GetIOThreadCount() const
             {
                 const int threads = (std::max)(m_searchThreadNum, m_iSSDNumberOfThreads);

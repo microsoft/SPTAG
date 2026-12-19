@@ -32,6 +32,7 @@ class TenantIndexManager
         size_t maxResidentTenants = 0;
         uint64_t maxResidentBytes = 32ULL << 30;
         uint32_t residentWaitMilliseconds = 5000;
+        SizeType knnThreshold = 0;
         PostingBackendOptions posting;
         bool autoCheckpoint = true;
         uint64_t checkpointLogBytes = 1ULL << 30;
@@ -118,6 +119,7 @@ class TenantIndexManager
         DistCalcMethod metric = DistCalcMethod::Undefined;
         std::uint64_t sequence = 0;
         std::uint64_t savedSequence = 0;
+        std::uint64_t savedTopology = 0;
         bool hasSnapshot = false;
         bool filesReady = false;
         std::shared_ptr<VectorIndex> index;

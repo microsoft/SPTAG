@@ -42,6 +42,110 @@ EdgeCompare Selection::g_edgeComparer;
 
 namespace
 {
+    constexpr std::uint32_t kKnnWalMagic = 0x31574B53u; // "SKW1"
+    constexpr std::uint8_t kKnnWalOpAdd = 1;
+    constexpr std::uint8_t kKnnWalOpDelete = 2;
+    constexpr std::uint8_t kKnnWalOpReset = 3;
+
+#pragma pack(push, 1)
+    struct KnnWalRecordHeader
+    {
+        std::uint32_t magic = kKnnWalMagic;
+        std::uint8_t op = 0;
+        std::uint8_t reserved[3] = {0, 0, 0};
+        SizeType beginVID = 0;
+        SizeType count = 0;
+        std::uint32_t payloadBytes = 0;
+        std::uint32_t crc32 = 0;
+    };
+#pragma pack(pop)
+
+    std::uint32_t UpdateCrc32(std::uint32_t crc, const void* data, std::size_t length)
+    {
+        const auto* bytes = static_cast<const std::uint8_t*>(data);
+        crc = ~crc;
+        for (std::size_t i = 0; i < length; ++i)
+        {
+            crc ^= bytes[i];
+            for (int bit = 0; bit < 8; ++bit)
+            {
+                const std::uint32_t mask = -(crc & 1u);
+                crc = (crc >> 1) ^ (0xEDB88320u & mask);
+            }
+        }
+        return ~crc;
+    }
+
+    std::uint32_t ComputeKnnWalCrc(const KnnWalRecordHeader& header, const void* payload)
+    {
+        constexpr std::size_t crcStart = sizeof(header.magic);
+        constexpr std::size_t crcLen = offsetof(KnnWalRecordHeader, crc32) - crcStart;
+        std::uint32_t crc = UpdateCrc32(0u, reinterpret_cast<const std::uint8_t*>(&header) + crcStart, crcLen);
+        if (header.payloadBytes > 0 && payload != nullptr)
+        {
+            crc = UpdateCrc32(crc, payload, header.payloadBytes);
+        }
+        return crc;
+    }
+
+#ifndef _MSC_VER
+    bool WriteAllFd(int fd, const void* data, std::size_t bytes)
+    {
+        const auto* cursor = static_cast<const std::uint8_t*>(data);
+        std::size_t remaining = bytes;
+        while (remaining > 0)
+        {
+            const ssize_t written = ::write(fd, cursor, remaining);
+            if (written < 0)
+            {
+                if (errno == EINTR)
+                    continue;
+                return false;
+            }
+            if (written == 0)
+                return false;
+            cursor += written;
+            remaining -= static_cast<std::size_t>(written);
+        }
+        return true;
+    }
+
+    ssize_t ReadFullFd(int fd, void* data, std::size_t bytes)
+    {
+        auto* cursor = static_cast<std::uint8_t*>(data);
+        std::size_t total = 0;
+        while (total < bytes)
+        {
+            const ssize_t got = ::read(fd, cursor + total, bytes - total);
+            if (got < 0)
+            {
+                if (errno == EINTR)
+                    continue;
+                return -1;
+            }
+            if (got == 0)
+                break;
+            total += static_cast<std::size_t>(got);
+        }
+        return static_cast<ssize_t>(total);
+    }
+#endif
+
+    SizeType KnnDatasetBlockRows(const Options& options)
+    {
+        const SizeType configured = options.m_knnThreshold > 0 ? options.m_knnThreshold : SizeType{1024};
+        return (std::max)(SizeType{64}, (std::min)(SizeType{1024}, configured));
+    }
+
+    SizeType KnnDatasetCapacity(const Options& options, SizeType minRows = 0)
+    {
+        const std::int64_t scaled =
+            options.m_knnThreshold > 0 ? static_cast<std::int64_t>(options.m_knnThreshold) * 16 : 0;
+        const std::int64_t desired =
+            (std::max<std::int64_t>)(minRows, (std::max<std::int64_t>)(4 * 1024 * 1024, scaled));
+        return static_cast<SizeType>((std::min<std::int64_t>)(options.m_maxID, desired));
+    }
+
     ErrorCode SyncLayerPath(const std::string& path)
     {
 #ifndef _MSC_VER
@@ -72,6 +176,10 @@ template <typename T> Index<T>::~Index()
     }
     m_resizeRequestCV.notify_all();
     if (m_resizeThread.joinable()) m_resizeThread.join();
+    {
+        std::lock_guard<std::mutex> walLock(m_knnWalMutex);
+        CloseKnnWalLocked();
+    }
     // Workers retain raw references to this index. Drain them before destroying its head and mappings.
     while (!PostingMaintenanceFinished()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
     if (m_options.m_postingStore)
@@ -248,27 +356,49 @@ template <typename T> bool Index<T>::ShouldAttemptAutomaticShrink() const
 
 template <typename T> void Index<T>::StartLayerResizeWorker()
 {
-    if (!m_options.m_enableDynamicLayers || m_resizeThread.joinable()) return;
+    if ((!m_options.m_enableDynamicLayers && !m_knnMode.load(std::memory_order_acquire)) || m_resizeThread.joinable())
+        return;
     m_layerLockEnabled = true;
     m_resizeThread = std::thread([this, automaticShrink = m_options.m_enableDynamicLayerShrink]() {
+        COMMON::ResidentMemory::Scope residentScope(m_residentAccount);
         std::unique_lock<std::mutex> lock(m_resizeRequestMutex);
         auto waitDuration = std::chrono::milliseconds(5000);
         while (true) {
-            const auto ready = [this]() { return m_stopResizeThread || m_resizeRequested.load(); };
+            const auto ready = [this]() {
+                return m_stopResizeThread || m_resizeRequested.load() || m_knnPromotionRequested.load();
+            };
             bool requested = true;
             if (automaticShrink) requested = m_resizeRequestCV.wait_for(lock, waitDuration, ready);
             else m_resizeRequestCV.wait(lock, ready);
             if (m_stopResizeThread) break;
             m_resizeWorkerBusy = true;
-            m_resizeRequested = false;
+            const bool promoteRequested = m_knnPromotionRequested.exchange(false);
+            const bool layerResizeRequested = m_resizeRequested.exchange(false);
             lock.unlock();
             waitDuration = std::chrono::milliseconds(5000);
+            if (promoteRequested || m_knnMode.load(std::memory_order_acquire))
+            {
+                const SizeType live = m_knnCount.load(std::memory_order_acquire) -
+                                      m_knnDeletedCount.load(std::memory_order_acquire);
+                if (m_knnMode.load(std::memory_order_acquire) && m_options.m_knnThreshold > 0 &&
+                    live >= m_options.m_knnThreshold)
+                {
+                    const ErrorCode promoteRet = PromoteKnnToSpann();
+                    if (promoteRet != ErrorCode::Success)
+                    {
+                        SPTAGLIB_LOG(Helper::LogLevel::LL_Warning,
+                                     "KNN-to-SPANN promotion deferred (status=%d); continuing in KNN mode.\n",
+                                     static_cast<int>(promoteRet));
+                    }
+                }
+            }
             ErrorCode ret = ErrorCode::Success;
             bool shouldGrow = false;
             bool shouldShrink = false;
             try {
                 LayerReadLock topology(m_layerMutex, m_layerLockEnabled);
-                if (m_bReady && m_options.m_enableDynamicLayers && m_layerResizeStatus == ErrorCode::Success) {
+                if (m_bReady && !m_knnMode.load(std::memory_order_acquire) && m_options.m_enableDynamicLayers &&
+                    m_layerResizeStatus == ErrorCode::Success) {
                     bool coolingDown = false;
                     if (m_options.m_enableDynamicLayerShrink &&
                         m_lastLayerResize != std::chrono::steady_clock::time_point{}) {
@@ -284,7 +414,7 @@ template <typename T> void Index<T>::StartLayerResizeWorker()
                         }
                     }
                     if (!coolingDown) {
-                        shouldGrow = (requested || m_options.m_enableDynamicLayerShrink) &&
+                        shouldGrow = (layerResizeRequested || (requested && m_options.m_enableDynamicLayerShrink)) &&
                             GetHeadMemoryUsage() >= m_options.m_headMemoryHighWatermark;
                         shouldShrink = !shouldGrow && ShouldAttemptAutomaticShrink();
                     }
@@ -300,6 +430,896 @@ template <typename T> void Index<T>::StartLayerResizeWorker()
             m_resizeWorkerBusy = false;
         }
     });
+}
+
+template <typename T> void Index<T>::RequestKnnPromotionIfNeeded()
+{
+    if (!m_knnMode.load(std::memory_order_acquire) || m_options.m_knnThreshold <= 0 ||
+        m_promotingFromKnn.load(std::memory_order_acquire) || m_knnPromotionRequested.load(std::memory_order_acquire))
+        return;
+    const SizeType live =
+        m_knnCount.load(std::memory_order_acquire) - m_knnDeletedCount.load(std::memory_order_acquire);
+    if (live < m_options.m_knnThreshold)
+        return;
+    StartLayerResizeWorker();
+    {
+        std::lock_guard<std::mutex> lock(m_resizeRequestMutex);
+        if (m_stopResizeThread || m_knnPromotionRequested.exchange(true))
+            return;
+    }
+    m_resizeRequestCV.notify_one();
+}
+
+template <typename T> void Index<T>::CloseKnnWalLocked()
+{
+#ifndef _MSC_VER
+    if (m_knnWalFd >= 0)
+    {
+        ::close(m_knnWalFd);
+        m_knnWalFd = -1;
+    }
+#endif
+}
+
+template <typename T> ErrorCode Index<T>::OpenKnnWalLocked()
+{
+    if (m_options.m_postingStore || m_options.m_indexDirectory.empty())
+        return ErrorCode::Success;
+#ifndef _MSC_VER
+    if (m_knnWalFd >= 0)
+        return ErrorCode::Success;
+    const std::string walPath = m_options.m_indexDirectory + FolderSep + "knn_wal.bin";
+    const bool existed = fileexists(walPath.c_str());
+    m_knnWalFd = ::open(walPath.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (m_knnWalFd < 0)
+    {
+        SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Cannot open KNN WAL file %s.\n", walPath.c_str());
+        return ErrorCode::FailedOpenFile;
+    }
+    if (!existed)
+    {
+        const ErrorCode syncDir = SyncLayerPath(m_options.m_indexDirectory);
+        if (syncDir != ErrorCode::Success)
+            return syncDir;
+    }
+    return ErrorCode::Success;
+#else
+    return ErrorCode::Success;
+#endif
+}
+
+template <typename T>
+ErrorCode Index<T>::AppendKnnWalRecord(std::uint8_t op, SizeType beginVID, SizeType count, const void* payload,
+                                       std::uint32_t payloadBytes)
+{
+    if (m_options.m_postingStore || m_options.m_indexDirectory.empty())
+        return ErrorCode::Success;
+#ifndef _MSC_VER
+    std::lock_guard<std::mutex> walLock(m_knnWalMutex);
+    ErrorCode status = OpenKnnWalLocked();
+    if (status != ErrorCode::Success)
+        return status;
+    KnnWalRecordHeader header;
+    header.op = op;
+    header.beginVID = beginVID;
+    header.count = count;
+    header.payloadBytes = payloadBytes;
+    header.crc32 = ComputeKnnWalCrc(header, payload);
+    if (!WriteAllFd(m_knnWalFd, &header, sizeof(header)) ||
+        (payloadBytes > 0 && !WriteAllFd(m_knnWalFd, payload, payloadBytes)))
+    {
+        SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Failed writing KNN WAL record (op=%u, begin=%d, count=%d).\n",
+                     static_cast<unsigned>(op), static_cast<int>(beginVID), static_cast<int>(count));
+        return ErrorCode::DiskIOFail;
+    }
+    if (::fdatasync(m_knnWalFd) != 0)
+    {
+        SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Failed fdatasync on KNN WAL.\n");
+        return ErrorCode::DiskIOFail;
+    }
+    return ErrorCode::Success;
+#else
+    (void)op;
+    (void)beginVID;
+    (void)count;
+    (void)payload;
+    (void)payloadBytes;
+    return ErrorCode::Success;
+#endif
+}
+
+template <typename T> ErrorCode Index<T>::ReplayKnnWal()
+{
+    if (m_options.m_postingStore || m_options.m_indexDirectory.empty())
+        return ErrorCode::Success;
+#ifndef _MSC_VER
+    const std::string walPath = m_options.m_indexDirectory + FolderSep + "knn_wal.bin";
+    if (!fileexists(walPath.c_str()))
+        return ErrorCode::Success;
+    const int fd = ::open(walPath.c_str(), O_RDWR);
+    if (fd < 0)
+    {
+        SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Cannot open KNN WAL %s for recovery.\n", walPath.c_str());
+        return ErrorCode::FailedOpenFile;
+    }
+    const std::size_t vecBytes = static_cast<std::size_t>(m_options.m_dim) * sizeof(T);
+    off_t validOffset = 0;
+    std::vector<std::uint8_t> payload;
+    while (true)
+    {
+        KnnWalRecordHeader header;
+        const ssize_t headerBytes = ReadFullFd(fd, &header, sizeof(header));
+        if (headerBytes == 0)
+            break;
+        if (headerBytes < static_cast<ssize_t>(sizeof(header)) || header.magic != kKnnWalMagic)
+        {
+            SPTAGLIB_LOG(Helper::LogLevel::LL_Warning,
+                         "Truncating incomplete/corrupt KNN WAL tail at offset %lld.\n",
+                         static_cast<long long>(validOffset));
+            if (::ftruncate(fd, validOffset) == 0)
+                (void)::fsync(fd);
+            break;
+        }
+        payload.resize(header.payloadBytes);
+        if (header.payloadBytes > 0)
+        {
+            const ssize_t gotPayload = ReadFullFd(fd, payload.data(), header.payloadBytes);
+            if (gotPayload != static_cast<ssize_t>(header.payloadBytes))
+            {
+                SPTAGLIB_LOG(Helper::LogLevel::LL_Warning,
+                             "Truncating torn KNN WAL payload at offset %lld.\n",
+                             static_cast<long long>(validOffset));
+                if (::ftruncate(fd, validOffset) == 0)
+                    (void)::fsync(fd);
+                break;
+            }
+        }
+        if (ComputeKnnWalCrc(header, payload.empty() ? nullptr : payload.data()) != header.crc32)
+        {
+            SPTAGLIB_LOG(Helper::LogLevel::LL_Warning,
+                         "Truncating CRC-mismatched KNN WAL record at offset %lld.\n",
+                         static_cast<long long>(validOffset));
+            if (::ftruncate(fd, validOffset) == 0)
+                (void)::fsync(fd);
+            break;
+        }
+        if (header.op == kKnnWalOpAdd)
+        {
+            if (header.beginVID < 0 || header.count <= 0 || vecBytes == 0 ||
+                header.payloadBytes != static_cast<std::uint32_t>(static_cast<std::size_t>(header.count) * vecBytes))
+            {
+                ::close(fd);
+                return ErrorCode::FailedParseValue;
+            }
+            const SizeType targetRows = header.beginVID + header.count;
+            if (targetRows > m_knnVectors.R())
+            {
+                const SizeType delta = targetRows - m_knnVectors.R();
+                if (m_knnVectors.AddBatch(delta) != ErrorCode::Success ||
+                    m_knnDeleted.AddBatch(delta) != ErrorCode::Success)
+                {
+                    ::close(fd);
+                    return ErrorCode::MemoryOverFlow;
+                }
+            }
+            for (SizeType i = 0; i < header.count; ++i)
+            {
+                const SizeType vid = header.beginVID + i;
+                std::memcpy(m_knnVectors[vid], payload.data() + static_cast<std::size_t>(i) * vecBytes, vecBytes);
+                if (vid < m_knnCount.load(std::memory_order_relaxed) && (*m_knnDeleted[vid]) != 0)
+                {
+                    m_knnDeletedCount.fetch_sub(1, std::memory_order_relaxed);
+                }
+                *m_knnDeleted[vid] = 0;
+            }
+            if (targetRows > m_knnCount.load(std::memory_order_relaxed))
+            {
+                m_knnCount.store(targetRows, std::memory_order_relaxed);
+            }
+        }
+        else if (header.op == kKnnWalOpDelete)
+        {
+            const SizeType vid = header.beginVID;
+            if (vid >= 0 && vid < m_knnCount.load(std::memory_order_relaxed) && (*m_knnDeleted[vid]) == 0)
+            {
+                *m_knnDeleted[vid] = 1;
+                m_knnDeletedCount.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        else if (header.op == kKnnWalOpReset)
+        {
+            const SizeType vid = header.beginVID;
+            if (vid >= 0 && vid < m_knnCount.load(std::memory_order_relaxed) && (*m_knnDeleted[vid]) != 0)
+            {
+                *m_knnDeleted[vid] = 0;
+                m_knnDeletedCount.fetch_sub(1, std::memory_order_relaxed);
+            }
+        }
+        validOffset += static_cast<off_t>(sizeof(header) + header.payloadBytes);
+    }
+    ::close(fd);
+    m_options.m_vectorSize = m_knnCount.load(std::memory_order_relaxed);
+#endif
+    return ErrorCode::Success;
+}
+
+template <typename T> ErrorCode Index<T>::BuildKnnStage(std::shared_ptr<Helper::VectorSetReader>& p_reader)
+{
+    COMMON::ResidentMemory::Scope residentScope(m_residentAccount);
+    std::shared_ptr<VectorSet> vectorSet = p_reader ? p_reader->GetVectorSet() : nullptr;
+    const SizeType count = vectorSet ? vectorSet->Count() : 0;
+    const DimensionType storedDim =
+        m_pQuantizer ? static_cast<DimensionType>(m_pQuantizer->GetNumSubvectors()) : m_options.m_dim;
+    if (storedDim <= 0)
+        return ErrorCode::DimensionSizeMismatch;
+    if (count > 0 && vectorSet->Dimension() != storedDim)
+        return ErrorCode::DimensionSizeMismatch;
+    m_options.m_dim = storedDim;
+    if (m_pQuantizer)
+    {
+        m_pQuantizer->SetEnableADC(m_options.m_enableADC);
+        m_fComputeDistance = m_pQuantizer->DistanceCalcSelector<T>(m_options.m_distCalcMethod);
+        m_iBaseSquare = (m_options.m_distCalcMethod != DistCalcMethod::L2)
+                            ? m_pQuantizer->GetBase() * m_pQuantizer->GetBase()
+                            : 1;
+    }
+    else
+    {
+        m_fComputeDistance = COMMON::DistanceCalcSelector<T>(m_options.m_distCalcMethod);
+        m_iBaseSquare = (m_options.m_distCalcMethod != DistCalcMethod::L2)
+                            ? COMMON::Utils::GetBase<T>() * COMMON::Utils::GetBase<T>()
+                            : 1;
+    }
+    this->m_iDataBlockSize = m_options.m_datasetRowsInBlock;
+    this->m_iDataCapacity = (std::max)(this->m_iDataCapacity, m_options.m_maxID);
+    if (count > 0 && m_options.m_distCalcMethod == DistCalcMethod::Cosine && !p_reader->IsNormalized() && !m_pQuantizer)
+    {
+        vectorSet->Normalize(m_options.m_iSSDNumberOfThreads);
+    }
+
+    const SizeType blockRows = KnnDatasetBlockRows(m_options);
+    const SizeType capacity = KnnDatasetCapacity(m_options, count);
+    m_knnVectors.SetName("KnnVectors");
+    m_knnDeleted.SetName("KnnDeleted");
+    m_knnDeleted.SetDefaultValue(0);
+    ErrorCode ret = m_knnVectors.Initialize(count, storedDim, blockRows, capacity,
+                                            count > 0 ? vectorSet->GetData() : nullptr, false);
+    if (ret != ErrorCode::Success)
+        return ret;
+    ret = m_knnDeleted.Initialize(count, 1, blockRows, capacity, nullptr, false);
+    if (ret != ErrorCode::Success)
+        return ret;
+
+    m_knnCount.store(count, std::memory_order_release);
+    m_knnDeletedCount.store(0, std::memory_order_release);
+    m_options.m_vectorSize = count;
+    if (m_options.m_postingStore)
+        m_managedNextID = count;
+    m_topIndex.reset();
+    m_extraSearchers.clear();
+    m_knnMode.store(true, std::memory_order_release);
+    m_options.m_inKnnStage = true;
+    m_layerLockEnabled.store(true, std::memory_order_release);
+    m_bReady = true;
+
+    if (!m_options.m_postingStore && !m_options.m_indexDirectory.empty() && !m_options.m_noOutput)
+    {
+        {
+            std::lock_guard<std::mutex> walLock(m_knnWalMutex);
+            CloseKnnWalLocked();
+#ifndef _MSC_VER
+            const std::string walPath = m_options.m_indexDirectory + FolderSep + "knn_wal.bin";
+            const int fd = ::open(walPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd < 0)
+                return ErrorCode::FailedCreateFile;
+            const int syncRes = ::fsync(fd);
+            ::close(fd);
+            if (syncRes != 0)
+                return ErrorCode::DiskIOFail;
+#endif
+        }
+        ret = SaveIndex(m_options.m_indexDirectory, nullptr, true);
+        if (ret != ErrorCode::Success)
+            return ret;
+#ifndef _MSC_VER
+        if ((ret = SyncLayerPath(m_options.m_indexDirectory + FolderSep + "knn_vectors.bin")) != ErrorCode::Success ||
+            (ret = SyncLayerPath(m_options.m_indexDirectory + FolderSep + "knn_deleted.bin")) != ErrorCode::Success ||
+            (ret = SyncLayerPath(m_options.m_indexDirectory + FolderSep + "indexloader.ini")) != ErrorCode::Success ||
+            (ret = SyncLayerPath(m_options.m_indexDirectory)) != ErrorCode::Success)
+        {
+            return ret;
+        }
+#endif
+    }
+
+    StartLayerResizeWorker();
+    return ErrorCode::Success;
+}
+
+template <typename T>
+ErrorCode Index<T>::SearchKnnIndex(QueryResult& p_query, SearchStats* p_stats, bool p_searchDeleted,
+                                   const std::function<bool(const ByteArray&)>& p_filterFunc) const
+{
+    const auto start = std::chrono::high_resolution_clock::now();
+    const int targetNum = p_query.GetResultNum();
+    p_query.Reset();
+    if (targetNum <= 0)
+        return ErrorCode::Success;
+
+    auto* p_queryResults = reinterpret_cast<COMMON::QueryResultSet<T>*>(&p_query);
+    if (m_pQuantizer && !p_queryResults->HasQuantizedTarget())
+    {
+        p_queryResults->SetTarget(static_cast<const T*>(p_query.GetTarget()), m_pQuantizer);
+    }
+    const T* target = p_queryResults->GetQuantizedTarget();
+    const DimensionType storedDim =
+        m_pQuantizer ? static_cast<DimensionType>(m_pQuantizer->GetNumSubvectors()) : m_options.m_dim;
+
+    int scanned = 0;
+    {
+        std::shared_lock<std::shared_mutex> knnLock(m_knnMutex);
+        const SizeType count = m_knnCount.load(std::memory_order_acquire);
+        for (SizeType vid = 0; vid < count; ++vid)
+        {
+            if (!p_searchDeleted && (*m_knnDeleted[vid]) != 0)
+                continue;
+            if (p_filterFunc != nullptr && (m_pMetadata == nullptr || !m_pMetadata->CheckFilter(vid, p_filterFunc)))
+                continue;
+            const float dist = m_fComputeDistance(target, m_knnVectors[vid], storedDim);
+            p_queryResults->AddPoint(vid, dist, ByteArray::c_empty);
+            ++scanned;
+        }
+        p_queryResults->SortResult();
+        if (p_query.WithVec())
+        {
+            const std::size_t vecBytes = static_cast<std::size_t>(storedDim) * sizeof(T);
+            for (int i = 0; i < targetNum; ++i)
+            {
+                BasicResult* res = p_query.GetResult(i);
+                if (res == nullptr || res->VID < 0)
+                    break;
+                ByteArray vec = ByteArray::Alloc(vecBytes);
+                std::memcpy(vec.Data(), m_knnVectors[res->VID], vecBytes);
+                p_query.SetVec(i, std::move(vec));
+            }
+        }
+    }
+
+    for (int i = 0; i < targetNum; ++i)
+    {
+        BasicResult* res = p_query.GetResult(i);
+        if (res == nullptr || res->VID < 0)
+            break;
+        res->RelaxedMono = true;
+        if (p_query.WithMeta() && m_pMetadata != nullptr)
+        {
+            p_query.SetMetadata(i, m_pMetadata->GetMetadataCopy(res->VID));
+        }
+    }
+    p_query.SetScanned(scanned);
+    if (p_stats != nullptr)
+    {
+        const auto finish = std::chrono::high_resolution_clock::now();
+        p_stats->m_totalSearchLatency =
+            std::chrono::duration_cast<std::chrono::microseconds>(finish - start).count() / 1000.0;
+        p_stats->m_totalLatency = p_stats->m_totalSearchLatency;
+        p_stats->m_check = scanned;
+        p_stats->m_diskIOCount = 0;
+        p_stats->m_diskReadLatency = 0;
+    }
+    return ErrorCode::Success;
+}
+
+template <typename T> ErrorCode Index<T>::PromoteKnnToSpann()
+{
+    std::unique_lock<std::mutex> coordinator(m_resizeMutex);
+    COMMON::ResidentMemory::Scope residentScope(m_residentAccount);
+
+    SizeType snapEnd = 0;
+    bool hasDeletedGap = false;
+    DimensionType storedDim = 0;
+    std::vector<SizeType> snapGlobalIDs;
+    std::vector<SizeType> snapDeletedIDs;
+    ByteArray snapBytes;
+
+    // Phase 1: Snapshot Stage-0 KNN vectors without blocking concurrent queries or subsequent writes.
+    {
+        LayerReadLock topology(m_layerMutex, m_layerLockEnabled);
+        if (!m_bReady || !m_knnMode.load(std::memory_order_acquire) || m_options.m_knnThreshold <= 0)
+            return ErrorCode::Success;
+        std::unique_lock<std::shared_mutex> knnLock(m_knnMutex);
+        snapEnd = m_knnCount.load(std::memory_order_acquire);
+        const SizeType liveEstimate = snapEnd - m_knnDeletedCount.load(std::memory_order_acquire);
+        if (liveEstimate < m_options.m_knnThreshold || liveEstimate <= 0)
+            return ErrorCode::Success;
+
+        storedDim = m_pQuantizer ? static_cast<DimensionType>(m_pQuantizer->GetNumSubvectors()) : m_options.m_dim;
+        const std::size_t vecBytes = static_cast<std::size_t>(storedDim) * sizeof(T);
+        try
+        {
+            snapGlobalIDs.reserve(static_cast<std::size_t>(liveEstimate));
+            for (SizeType vid = 0; vid < snapEnd; ++vid)
+            {
+                if ((*m_knnDeleted[vid]) == 0)
+                    snapGlobalIDs.push_back(vid);
+                else
+                    snapDeletedIDs.push_back(vid);
+            }
+            if (static_cast<SizeType>(snapGlobalIDs.size()) < m_options.m_knnThreshold)
+                return ErrorCode::Success;
+            hasDeletedGap = (static_cast<SizeType>(snapGlobalIDs.size()) != snapEnd);
+            snapBytes = ByteArray::Alloc(snapGlobalIDs.size() * vecBytes);
+            for (std::size_t i = 0; i < snapGlobalIDs.size(); ++i)
+            {
+                std::memcpy(snapBytes.Data() + i * vecBytes, m_knnVectors[snapGlobalIDs[i]], vecBytes);
+            }
+            m_knnPromotionLog.clear();
+        }
+        catch (const std::bad_alloc&)
+        {
+            return ErrorCode::MemoryOverFlow;
+        }
+        m_promotingFromKnn.store(true, std::memory_order_release);
+    }
+
+    const bool managed = (m_options.m_postingStore != nullptr);
+    const std::filesystem::path baseDir =
+        m_options.m_indexDirectory.empty()
+            ? (std::filesystem::temp_directory_path() /
+               ("sptag_knn_promote_" + std::to_string(reinterpret_cast<std::uintptr_t>(this))))
+            : std::filesystem::path(m_options.m_indexDirectory);
+    const std::filesystem::path workDir = managed ? (baseDir / "_knn_promote") : baseDir;
+    const std::filesystem::path globalIdFile = workDir / "_knn_global_ids.bin";
+    bool cutoverSucceeded = false;
+    std::unique_ptr<Index<T>> candidateHolder;
+
+    auto wipeManagedStagingPostings = [&]() {
+        if (managed && m_options.m_postingStore && m_options.m_maxID > 0)
+        {
+            const SizeType bound =
+                (std::min)(m_options.m_maxID, m_knnCount.load(std::memory_order_acquire) + 1);
+            for (int l = 0; l < m_options.m_layers; ++l)
+            {
+                const SizeType rangeStart = static_cast<SizeType>(l) * m_options.m_maxID;
+                (void)m_options.m_postingStore->DeleteRange(rangeStart, rangeStart + bound);
+            }
+        }
+    };
+
+    auto cleanupFailure = [&]() {
+        candidateHolder.reset();
+        wipeManagedStagingPostings();
+        m_promotingFromKnn.store(false, std::memory_order_release);
+        std::unique_lock<std::shared_mutex> knnLock(m_knnMutex);
+        m_knnPromotionLog.clear();
+        std::error_code ec;
+        std::filesystem::remove(globalIdFile, ec);
+        if (managed || m_options.m_indexDirectory.empty())
+        {
+            std::filesystem::remove_all(workDir, ec);
+        }
+    };
+
+    try
+    {
+        std::error_code fsErr;
+        std::filesystem::create_directories(workDir, fsErr);
+        if (fsErr)
+        {
+            cleanupFailure();
+            return ErrorCode::FailedCreateFile;
+        }
+        if (managed)
+        {
+            wipeManagedStagingPostings();
+        }
+        else if (!m_options.m_indexDirectory.empty())
+        {
+            // Clean any incomplete artifacts from an interrupted earlier promotion while InKnnStage=true.
+            std::filesystem::remove_all(workDir / m_options.m_headIndexFolder, fsErr);
+            std::filesystem::remove(workDir / m_options.m_headIDFile, fsErr);
+            std::filesystem::remove(workDir / m_options.m_headVectorFile, fsErr);
+            std::filesystem::remove(workDir / "indexloader.ini.promote_tmp", fsErr);
+            for (int l = 0; l < m_options.m_layers; ++l)
+            {
+                std::filesystem::remove(workDir / (m_options.m_deleteIDFile + "_" + std::to_string(l)), fsErr);
+                std::filesystem::remove_all(workDir / (m_options.m_ssdMappingFile + "_" + std::to_string(l)), fsErr);
+                std::filesystem::remove(
+                    workDir / (m_options.m_ssdMappingFile + "_" + std::to_string(l) + "_postings"), fsErr);
+                std::filesystem::remove(
+                    workDir / (m_options.m_ssdMappingFile + "_" + std::to_string(l) + "_postings_blockpool"), fsErr);
+            }
+            std::filesystem::remove_all(workDir / m_options.m_ssdMappingFile, fsErr);
+        }
+
+        // Phase 2: Build staging Head + Posting candidate and catch up concurrent delta inserts lock-free.
+        candidateHolder = std::make_unique<Index<T>>();
+        Index<T>& candidate = *candidateHolder;
+        candidate.m_options = m_options;
+        candidate.m_options.m_knnThreshold = 0;
+        candidate.m_options.m_inKnnStage = false;
+        candidate.m_options.m_resumeLayer = -1;
+        candidate.m_options.m_recovery = false;
+        candidate.m_options.m_selectHead = true;
+        candidate.m_options.m_buildHead = true;
+        candidate.m_options.m_enableSSD = true;
+        candidate.m_options.m_buildSsdIndex = true;
+        candidate.m_options.m_noOutput = false;
+        candidate.m_options.Assign(candidate.m_options.m_indexDirectory, workDir.string());
+        candidate.m_options.m_vectorSize = snapEnd;
+        candidate.m_iDataBlockSize = this->m_iDataBlockSize;
+        candidate.m_iDataCapacity = this->m_iDataCapacity;
+        for (const auto& kv : m_topParameters)
+        {
+            candidate.m_topParameters[kv.first] = kv.second;
+        }
+        candidate.m_fComputeDistance = m_fComputeDistance;
+        candidate.m_iBaseSquare = m_iBaseSquare;
+        if (m_pQuantizer)
+        {
+            candidate.SetQuantizer(m_pQuantizer);
+        }
+        if (managed)
+        {
+            const ErrorCode storeStatus = candidate.SetPostingStore(m_options.m_postingStore);
+            if (storeStatus != ErrorCode::Success)
+            {
+                cleanupFailure();
+                return storeStatus;
+            }
+        }
+        if (hasDeletedGap)
+        {
+            COMMON::Dataset<SizeType> idDataset(static_cast<SizeType>(snapGlobalIDs.size()), 1,
+                                                this->m_iDataBlockSize, this->m_iDataCapacity,
+                                                snapGlobalIDs.data(), true);
+            if (idDataset.Save(globalIdFile.string()) != ErrorCode::Success)
+            {
+                cleanupFailure();
+                return ErrorCode::FailedCreateFile;
+            }
+            candidate.m_options.Assign(candidate.m_options.m_globalIDPath, globalIdFile.string());
+        }
+        else
+        {
+            candidate.m_options.Assign(candidate.m_options.m_globalIDPath, std::string());
+        }
+
+        const VectorValueType readerValueType = m_pQuantizer ? VectorValueType::UInt8 : GetEnumValueType<T>();
+        auto snapVectorSet = std::make_shared<BasicVectorSet>(snapBytes, GetEnumValueType<T>(), storedDim,
+                                                              static_cast<SizeType>(snapGlobalIDs.size()));
+        auto readerOptions = std::make_shared<Helper::ReaderOptions>(
+            readerValueType, storedDim, VectorFileType::DEFAULT, m_options.m_vectorDelimiter,
+            m_options.m_iSSDNumberOfThreads, true);
+        std::shared_ptr<Helper::VectorSetReader> snapReader =
+            std::make_shared<Helper::MemoryVectorReader>(readerOptions, snapVectorSet);
+
+        ErrorCode ret = candidate.BuildIndexInternal(snapReader, readerOptions);
+        snapReader.reset();
+        snapVectorSet.reset();
+        snapBytes.Clear();
+        std::filesystem::remove(globalIdFile, fsErr);
+        candidate.m_options.Assign(candidate.m_options.m_globalIDPath, std::string());
+        if (ret != ErrorCode::Success)
+        {
+            cleanupFailure();
+            return ret;
+        }
+        if (m_options.m_distributedVersionMap)
+        {
+            for (SizeType delVID : snapDeletedIDs)
+            {
+                (void)candidate.DeleteIndex(delVID, 0);
+            }
+        }
+        candidate.m_options.m_vectorSize = snapEnd;
+        candidate.m_managedNextID = snapEnd;
+
+        const std::size_t vecBytes = static_cast<std::size_t>(storedDim) * sizeof(T);
+        auto catchUpInserts = [&](SizeType fromVID, SizeType toVID) -> ErrorCode {
+            constexpr SizeType kChunk = 256;
+            for (SizeType cur = fromVID; cur < toVID; cur += kChunk)
+            {
+                const SizeType batch = (std::min)(kChunk, toVID - cur);
+                ByteArray batchBytes = ByteArray::Alloc(static_cast<std::size_t>(batch) * vecBytes);
+                std::vector<SizeType> deletedInBatch;
+                {
+                    std::shared_lock<std::shared_mutex> knnLock(m_knnMutex);
+                    for (SizeType i = 0; i < batch; ++i)
+                    {
+                        const SizeType vid = cur + i;
+                        std::memcpy(batchBytes.Data() + static_cast<std::size_t>(i) * vecBytes, m_knnVectors[vid],
+                                    vecBytes);
+                        if ((*m_knnDeleted[vid]) != 0)
+                            deletedInBatch.push_back(vid);
+                    }
+                }
+                std::shared_ptr<VectorSet> batchSet =
+                    std::make_shared<BasicVectorSet>(batchBytes, GetEnumValueType<T>(), storedDim, batch);
+                auto ws = candidate.m_workSpaceFactory->GetWorkSpace();
+                if (!ws)
+                {
+                    ws.reset(new ExtraWorkSpace());
+                    candidate.InitWorkSpace(ws.get(), false);
+                }
+                else
+                {
+                    candidate.InitWorkSpace(ws.get(), true);
+                }
+                ws->Deduper().clear();
+                ws->m_postingIDs.clear();
+                candidate.m_options.m_vectorSize = cur + batch;
+                candidate.m_managedNextID = cur + batch;
+                const ErrorCode addRet = candidate.m_extraSearchers[0]->AddIndex(ws.get(), batchSet, cur);
+                candidate.m_workSpaceFactory->ReturnWorkSpace(std::move(ws));
+                if (addRet != ErrorCode::Success)
+                    return addRet;
+                for (SizeType delVID : deletedInBatch)
+                {
+                    (void)candidate.DeleteIndex(delVID, 0);
+                }
+            }
+            return ErrorCode::Success;
+        };
+
+        SizeType caughtUp = snapEnd;
+        while (true)
+        {
+            const SizeType latest = m_knnCount.load(std::memory_order_acquire);
+            if (latest - caughtUp <= 64)
+                break;
+            if ((ret = catchUpInserts(caughtUp, latest)) != ErrorCode::Success)
+            {
+                cleanupFailure();
+                return ret;
+            }
+            caughtUp = latest;
+        }
+
+        // Phase 3: Brief mutation fence + microsecond atomic topology swap (queries remain unblocked until swap).
+        const auto timeout = std::chrono::seconds((std::max)(1, m_options.m_layerResizeTimeoutSeconds));
+        std::unique_lock<LayerMutex> mutations(m_checkPointLock, std::defer_lock);
+        if (!mutations.try_lock_for(timeout))
+        {
+            cleanupFailure();
+            return ErrorCode::Fail;
+        }
+        LayerReadLock mutationContext(m_checkPointLock, true, true);
+
+        const SizeType finalEnd = m_knnCount.load(std::memory_order_acquire);
+        if (caughtUp < finalEnd)
+        {
+            if ((ret = catchUpInserts(caughtUp, finalEnd)) != ErrorCode::Success)
+            {
+                cleanupFailure();
+                return ret;
+            }
+            caughtUp = finalEnd;
+        }
+
+        COMMON::ResidentVector<KnnPromotionLogEntry> logSnapshot{
+            COMMON::ResidentAllocator<KnnPromotionLogEntry>(m_residentAccount)};
+        {
+            std::unique_lock<std::shared_mutex> knnLock(m_knnMutex);
+            logSnapshot.swap(m_knnPromotionLog);
+        }
+        for (const auto& entry : logSnapshot)
+        {
+            if (entry.op == kKnnWalOpDelete)
+                (void)candidate.DeleteIndex(entry.vid, 0);
+            else if (entry.op == kKnnWalOpReset)
+                (void)candidate.ResetIndex(entry.vid, 0);
+        }
+
+        while (!candidate.PostingMaintenanceFinished())
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (managed && candidate.m_topIndex)
+        {
+            if ((ret = candidate.m_topIndex->DrainUpdates()) != ErrorCode::Success)
+            {
+                cleanupFailure();
+                return ret;
+            }
+        }
+        if ((ret = candidate.GetUpdateStatus()) != ErrorCode::Success)
+        {
+            cleanupFailure();
+            return ret;
+        }
+
+        candidate.m_options.m_vectorSize = finalEnd;
+        candidate.m_managedNextID = finalEnd;
+        candidate.m_options.m_knnThreshold = m_options.m_knnThreshold;
+        candidate.m_options.m_inKnnStage = false;
+        candidate.m_pMetadata = m_pMetadata;
+        candidate.m_pMetaToVec = m_pMetaToVec;
+        candidate.m_sMetadataFile = m_sMetadataFile;
+        candidate.m_sMetadataIndexFile = m_sMetadataIndexFile;
+
+        std::filesystem::path pendingConfigPath;
+        if (!managed && !m_options.m_indexDirectory.empty())
+        {
+            auto headFiles = candidate.m_topIndex->GetIndexFiles();
+            std::vector<std::shared_ptr<Helper::DiskIO>> headStreams;
+            const std::filesystem::path headDir = baseDir / m_options.m_headIndexFolder;
+            std::filesystem::create_directories(headDir, fsErr);
+            for (const auto& f : *headFiles)
+            {
+                auto out = f_createIO();
+                if (!out || !out->Initialize((headDir / f).string().c_str(), std::ios::binary | std::ios::out))
+                {
+                    cleanupFailure();
+                    return ErrorCode::FailedCreateFile;
+                }
+                headStreams.push_back(std::move(out));
+            }
+            if ((ret = candidate.m_topIndex->SaveIndexData(headStreams)) != ErrorCode::Success)
+            {
+                cleanupFailure();
+                return ret;
+            }
+            headStreams.clear();
+            if ((ret = candidate.m_topLocalToGlobalID.Save((baseDir / m_options.m_headIDFile).string())) !=
+                ErrorCode::Success)
+            {
+                cleanupFailure();
+                return ret;
+            }
+            for (auto& searcher : candidate.m_extraSearchers)
+            {
+                if ((ret = searcher->Checkpoint(m_options.m_indexDirectory)) != ErrorCode::Success)
+                {
+                    cleanupFailure();
+                    return ret;
+                }
+            }
+            if (candidate.m_options.m_shareDB && candidate.m_db)
+            {
+                if ((ret = candidate.m_db->Checkpoint(m_options.m_indexDirectory)) != ErrorCode::Success)
+                {
+                    cleanupFailure();
+                    return ret;
+                }
+            }
+            if (m_pMetadata)
+            {
+                auto metaOut = f_createIO(), metaIdxOut = f_createIO();
+                if (!metaOut || !metaIdxOut ||
+                    !metaOut->Initialize((baseDir / m_sMetadataFile).string().c_str(),
+                                         std::ios::binary | std::ios::out) ||
+                    !metaIdxOut->Initialize((baseDir / m_sMetadataIndexFile).string().c_str(),
+                                            std::ios::binary | std::ios::out) ||
+                    (ret = m_pMetadata->SaveMetadata(metaOut, metaIdxOut)) != ErrorCode::Success)
+                {
+                    cleanupFailure();
+                    return ErrorCode::FailedCreateFile;
+                }
+            }
+            pendingConfigPath = baseDir / "indexloader.ini.promote_tmp";
+            auto cfgOut = f_createIO();
+            if (!cfgOut || !cfgOut->Initialize(pendingConfigPath.string().c_str(), std::ios::out))
+            {
+                cleanupFailure();
+                return ErrorCode::FailedCreateFile;
+            }
+            if ((ret = candidate.SaveIndexConfig(cfgOut)) != ErrorCode::Success)
+            {
+                cleanupFailure();
+                return ret;
+            }
+            cfgOut.reset();
+#ifndef _MSC_VER
+            (void)SyncLayerPath(pendingConfigPath.string());
+            (void)SyncLayerPath(baseDir.string());
+#endif
+        }
+
+        std::unique_lock<LayerMutex> topology(m_layerMutex, std::defer_lock);
+        if (!topology.try_lock_for(timeout))
+        {
+            cleanupFailure();
+            return ErrorCode::Fail;
+        }
+        LayerReadLock exclusiveContext(m_layerMutex, true, true, true);
+
+        if (!pendingConfigPath.empty())
+        {
+            std::filesystem::rename(pendingConfigPath, baseDir / "indexloader.ini", fsErr);
+            if (fsErr)
+            {
+                cleanupFailure();
+                return ErrorCode::DiskIOFail;
+            }
+#ifndef _MSC_VER
+            (void)SyncLayerPath(baseDir.string());
+#endif
+        }
+
+        m_topIndex.swap(candidate.m_topIndex);
+        m_topLocalToGlobalID.Swap(candidate.m_topLocalToGlobalID);
+        m_topGlobalToLocalID.swap(candidate.m_topGlobalToLocalID);
+        m_extraSearchers.swap(candidate.m_extraSearchers);
+        if (!managed)
+        {
+            m_db.swap(candidate.m_db);
+        }
+        if (m_freeWorkSpaceIds == nullptr && candidate.m_freeWorkSpaceIds != nullptr)
+        {
+            m_freeWorkSpaceIds = candidate.m_freeWorkSpaceIds;
+            m_workspaceCount = candidate.m_workspaceCount.load();
+        }
+        m_options.m_vectorSize = finalEnd;
+        if (managed)
+            m_managedNextID = finalEnd;
+        m_options.m_inKnnStage = false;
+        if (m_topIndex)
+        {
+            Helper::Convert::ConvertStringTo<int>(m_topIndex->GetParameter("HashTableExponent").c_str(),
+                                                  m_options.m_hashExp);
+        }
+        for (auto& searcher : m_extraSearchers)
+        {
+            auto dynamic = std::static_pointer_cast<ExtraDynamicSearcher<T>>(searcher);
+            if (dynamic->GetHeadIndex() != this)
+                dynamic->RebindHeadIndex(this, m_options);
+        }
+        candidate.m_extraSearchers.clear();
+        candidate.m_topIndex.reset();
+
+        m_knnMode.store(false, std::memory_order_release);
+        m_promotingFromKnn.store(false, std::memory_order_release);
+        m_topologyGeneration.fetch_add(1, std::memory_order_acq_rel);
+        cutoverSucceeded = true;
+
+        {
+            std::unique_lock<std::shared_mutex> knnLock(m_knnMutex);
+            COMMON::Dataset<T> emptyVectors;
+            COMMON::Dataset<std::uint8_t> emptyDeleted;
+            m_knnVectors.Swap(emptyVectors);
+            m_knnDeleted.Swap(emptyDeleted);
+            m_knnPromotionLog.clear();
+            m_knnPromotionLog.shrink_to_fit();
+        }
+    }
+    catch (const std::bad_alloc&)
+    {
+        if (!cutoverSucceeded)
+            cleanupFailure();
+        return ErrorCode::MemoryOverFlow;
+    }
+    catch (const std::exception& ex)
+    {
+        SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "KNN-to-SPANN promotion failed: %s\n", ex.what());
+        if (!cutoverSucceeded)
+            cleanupFailure();
+        return ErrorCode::Fail;
+    }
+
+    {
+        std::lock_guard<std::mutex> walLock(m_knnWalMutex);
+        CloseKnnWalLocked();
+    }
+    std::error_code fsErr;
+    if (!m_options.m_indexDirectory.empty())
+    {
+        std::filesystem::remove(baseDir / "knn_wal.bin", fsErr);
+        std::filesystem::remove(baseDir / "knn_vectors.bin", fsErr);
+        std::filesystem::remove(baseDir / "knn_deleted.bin", fsErr);
+    }
+    if (managed || m_options.m_indexDirectory.empty())
+    {
+        std::filesystem::remove_all(workDir, fsErr);
+    }
+    if (m_options.m_enableDynamicLayers)
+    {
+        RequestLayerResize();
+    }
+    SPTAGLIB_LOG(Helper::LogLevel::LL_Info,
+                 "[KNN-PROMOTE] Promoted Stage-0 KNN index to SPANN Head+Posting (vectors=%d, heads=%d).\n",
+                 static_cast<int>(m_options.m_vectorSize), m_topIndex ? m_topIndex->GetNumSamples() : 0);
+    return ErrorCode::Success;
 }
 
 template <typename T> void Index<T>::RequestLayerResize()
@@ -900,7 +1920,7 @@ template <typename T> void Index<T>::SetQuantizer(std::shared_ptr<SPTAG::COMMON:
         throw std::invalid_argument("Managed resident accounting requires a resident-aware quantizer");
     LayerReadLock mutations(m_checkPointLock, m_layerLockEnabled);
     LayerReadLock topology(m_layerMutex, m_layerLockEnabled);
-    if (m_layerLockEnabled && quantizer && m_bReady) {
+    if ((m_options.m_enableDynamicLayers || !m_options.m_layerStoragePrefixes.empty()) && quantizer && m_bReady) {
         SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Cannot attach a quantizer to an active dynamic-layer index.\n");
         return;
     }
@@ -930,7 +1950,8 @@ template <typename T> ErrorCode Index<T>::LoadConfig(Helper::IniReader &p_reader
 {
     IndexAlgoType algoType = p_reader.GetParameter("Base", "IndexAlgoType", IndexAlgoType::Undefined);
     VectorValueType valueType = p_reader.GetParameter("Base", "ValueType", VectorValueType::Undefined);
-    if ((m_topIndex = CreateInstance(algoType, valueType)) == nullptr)
+    const bool inKnnStage = p_reader.GetParameter("BuildSSDIndex", "InKnnStage", false);
+    if (!inKnnStage && (m_topIndex = CreateInstance(algoType, valueType)) == nullptr)
         return ErrorCode::FailedParseValue;
 
     std::string sections[] = {"Base", "SelectHead", "BuildHead", "BuildSSDIndex"};
@@ -947,12 +1968,19 @@ template <typename T> ErrorCode Index<T>::LoadConfig(Helper::IniReader &p_reader
     if (m_pQuantizer)
     {
         m_pQuantizer->SetEnableADC(m_options.m_enableADC);
+        m_fComputeDistance = m_pQuantizer->DistanceCalcSelector<T>(m_options.m_distCalcMethod);
+        m_iBaseSquare = (m_options.m_distCalcMethod != DistCalcMethod::L2)
+                            ? m_pQuantizer->GetBase() * m_pQuantizer->GetBase()
+                            : 1;
     }
 
     auto ret = ValidateDynamicLayers();
-    if (ret == ErrorCode::Success && (m_options.m_enableDynamicLayers || !m_options.m_layerStoragePrefixes.empty())) {
+    if (ret == ErrorCode::Success &&
+        (m_options.m_enableDynamicLayers || !m_options.m_layerStoragePrefixes.empty() || m_options.m_inKnnStage ||
+         m_options.m_knnThreshold > 0)) {
         m_layerLockEnabled = true;
     }
+    m_knnMode.store(m_options.m_inKnnStage, std::memory_order_release);
     this->m_iDataBlockSize = m_options.m_datasetRowsInBlock;
     this->m_iDataCapacity = (std::max)(this->m_iDataCapacity, m_options.m_maxID);
     return ret;
@@ -962,6 +1990,39 @@ template <typename T> ErrorCode Index<T>::LoadIndexDataFromMemory(const std::vec
 {
     auto validation = ValidateDynamicLayers();
     if (validation != ErrorCode::Success) return validation;
+    if (m_options.m_inKnnStage)
+    {
+        if (p_indexBlobs.size() < 2)
+            return ErrorCode::FailedParseValue;
+        const SizeType blockRows = KnnDatasetBlockRows(m_options);
+        const SizeType capacity = KnnDatasetCapacity(m_options);
+        m_knnVectors.SetName("KnnVectors");
+        m_knnDeleted.SetName("KnnDeleted");
+        m_knnDeleted.SetDefaultValue(0);
+        if (m_knnVectors.Load(reinterpret_cast<char*>(p_indexBlobs[0].Data()), blockRows, capacity) !=
+                ErrorCode::Success ||
+            m_knnDeleted.Load(reinterpret_cast<char*>(p_indexBlobs[1].Data()), blockRows, capacity) !=
+                ErrorCode::Success)
+        {
+            return ErrorCode::Fail;
+        }
+        SizeType deleted = 0;
+        for (SizeType i = 0; i < m_knnDeleted.R(); ++i)
+        {
+            if ((*m_knnDeleted[i]) != 0)
+                ++deleted;
+        }
+        m_knnCount.store(m_knnVectors.R(), std::memory_order_release);
+        m_knnDeletedCount.store(deleted, std::memory_order_release);
+        m_options.m_vectorSize = m_knnVectors.R();
+        if (m_options.m_postingStore)
+            m_managedNextID = m_knnVectors.R();
+        m_knnMode.store(true, std::memory_order_release);
+        m_layerLockEnabled.store(true, std::memory_order_release);
+        StartLayerResizeWorker();
+        RequestKnnPromotionIfNeeded();
+        return ErrorCode::Success;
+    }
     /** Need to modify **/
     m_topIndex->SetQuantizer(m_pQuantizer);
 
@@ -1024,6 +2085,46 @@ ErrorCode Index<T>::LoadIndexData(const std::vector<std::shared_ptr<Helper::Disk
 {
     auto validation = ValidateDynamicLayers();
     if (validation != ErrorCode::Success) return validation;
+    if (m_options.m_inKnnStage)
+    {
+        if (p_indexStreams.size() < 2 || !p_indexStreams[0] || !p_indexStreams[1])
+            return ErrorCode::FailedOpenFile;
+        const SizeType blockRows = KnnDatasetBlockRows(m_options);
+        const SizeType capacity = KnnDatasetCapacity(m_options, m_options.m_vectorSize);
+        m_knnVectors.SetName("KnnVectors");
+        m_knnDeleted.SetName("KnnDeleted");
+        m_knnDeleted.SetDefaultValue(0);
+        if (m_knnVectors.Load(p_indexStreams[0], blockRows, capacity) != ErrorCode::Success ||
+            m_knnDeleted.Load(p_indexStreams[1], blockRows, capacity) != ErrorCode::Success)
+        {
+            return ErrorCode::Fail;
+        }
+        if (m_knnDeleted.R() < m_knnVectors.R())
+        {
+            if (m_knnDeleted.AddBatch(m_knnVectors.R() - m_knnDeleted.R()) != ErrorCode::Success)
+                return ErrorCode::MemoryOverFlow;
+        }
+        SizeType deleted = 0;
+        for (SizeType i = 0; i < m_knnVectors.R(); ++i)
+        {
+            if ((*m_knnDeleted[i]) != 0)
+                ++deleted;
+        }
+        m_knnCount.store(m_knnVectors.R(), std::memory_order_release);
+        m_knnDeletedCount.store(deleted, std::memory_order_release);
+        ErrorCode walStatus = ReplayKnnWal();
+        if (walStatus != ErrorCode::Success)
+            return walStatus;
+        m_options.m_vectorSize = m_knnCount.load(std::memory_order_acquire);
+        if (m_options.m_postingStore)
+            m_managedNextID = m_options.m_vectorSize;
+        m_knnMode.store(true, std::memory_order_release);
+        m_layerLockEnabled.store(true, std::memory_order_release);
+        m_bReady = true;
+        StartLayerResizeWorker();
+        RequestKnnPromotionIfNeeded();
+        return ErrorCode::Success;
+    }
     m_topIndex->SetQuantizer(m_pQuantizer);
 
     if (!m_options.m_persistentBufferPath.empty() && !direxists(m_options.m_persistentBufferPath.c_str()))
@@ -1149,12 +2250,27 @@ template <typename T> ErrorCode Index<T>::SaveConfig(std::shared_ptr<Helper::Dis
 #include "inc/Core/SPANN/ParameterDefinitionList.h"
 #undef DefineBuildHeadParameter
 
-    m_topIndex->SaveConfig(p_configOut);
+    if (m_knnMode.load(std::memory_order_acquire) || m_topIndex == nullptr)
+    {
+        for (const auto &kv : m_topParameters)
+        {
+            IOSTRING(p_configOut, WriteString,
+                     (COMMON::UnmanagedString(kv.first) + "=" + COMMON::UnmanagedString(kv.second) + "\n").c_str());
+        }
+        savedOptions.m_inKnnStage = m_knnMode.load(std::memory_order_acquire);
+        if (!m_options.m_postingStore)
+            savedOptions.m_vectorSize = m_knnCount.load(std::memory_order_acquire);
+    }
+    else
+    {
+        m_topIndex->SaveConfig(p_configOut);
 
-    Helper::Convert::ConvertStringTo<int>(m_topIndex->GetParameter("HashTableExponent").c_str(),
-                                          savedOptions.m_hashExp);
-    if (!m_options.m_postingStore)
-        m_options.m_hashExp = savedOptions.m_hashExp;
+        Helper::Convert::ConvertStringTo<int>(m_topIndex->GetParameter("HashTableExponent").c_str(),
+                                              savedOptions.m_hashExp);
+        if (!m_options.m_postingStore)
+            m_options.m_hashExp = savedOptions.m_hashExp;
+        savedOptions.m_inKnnStage = false;
+    }
     IOSTRING(p_configOut, WriteString, "[BuildSSDIndex]\n");
 #define DefineSSDParameter(VarName, VarType, DefaultValue, RepresentStr)                                               \
     IOSTRING(p_configOut, WriteString,                                                                                 \
@@ -1172,6 +2288,41 @@ template <typename T> ErrorCode Index<T>::SaveConfig(std::shared_ptr<Helper::Dis
 template <typename T>
 ErrorCode Index<T>::SaveIndexData(const std::vector<std::shared_ptr<Helper::DiskIO>> &p_indexStreams)
 {
+    if (m_knnMode.load(std::memory_order_acquire))
+    {
+        LayerReadLock mutations(m_checkPointLock, m_layerLockEnabled);
+        LayerReadLock topology(m_layerMutex, m_layerLockEnabled);
+        if (m_knnMode.load(std::memory_order_acquire))
+        {
+            if (p_indexStreams.size() < 2 || !p_indexStreams[0] || !p_indexStreams[1])
+                return ErrorCode::FailedCreateFile;
+            std::shared_lock<std::shared_mutex> knnLock(m_knnMutex);
+            ErrorCode ret = m_knnVectors.Save(p_indexStreams[0]);
+            if (ret != ErrorCode::Success)
+                return ret;
+            ret = m_knnDeleted.Save(p_indexStreams[1]);
+            if (ret != ErrorCode::Success)
+                return ret;
+            if (!m_options.m_postingStore && !m_options.m_indexDirectory.empty())
+            {
+                std::lock_guard<std::mutex> walLock(m_knnWalMutex);
+                CloseKnnWalLocked();
+#ifndef _MSC_VER
+                const std::string walPath = m_options.m_indexDirectory + FolderSep + "knn_wal.bin";
+                if (fileexists(walPath.c_str()))
+                {
+                    const int fd = ::open(walPath.c_str(), O_WRONLY | O_TRUNC);
+                    if (fd >= 0)
+                    {
+                        (void)::fsync(fd);
+                        ::close(fd);
+                    }
+                }
+#endif
+            }
+            return ErrorCode::Success;
+        }
+    }
     if (m_topIndex == nullptr) return ErrorCode::EmptyIndex;
 
     SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "SaveIndexData: waiting for all background jobs to finish...\n");
@@ -1225,6 +2376,8 @@ template <typename T> ErrorCode Index<T>::SearchIndex(QueryResult &p_query, Sear
     LayerReadLock topology(m_layerMutex, m_layerLockEnabled);
     if (!m_bReady)
         return ErrorCode::EmptyIndex;
+    if (m_knnMode.load(std::memory_order_acquire))
+        return SearchKnnIndex(p_query, p_stats, p_searchDeleted);
 
     COMMON::QueryResultSet<T> *p_queryResults;
     if (p_query.GetResultNum() >= m_options.m_searchInternalResultNum)
@@ -1568,11 +2721,42 @@ ErrorCode Index<T>::SearchIndexIterative(QueryResult &p_headQuery, QueryResult &
 template <typename T>
 std::shared_ptr<ResultIterator> Index<T>::GetIterator(const void *p_target, bool p_searchDeleted, std::function<bool(const ByteArray&)> p_filterFunc, int p_maxCheck, int p_maxPostingLimit) const
 {
-    (void)p_searchDeleted;
     std::shared_lock<LayerMutex> topology(m_layerMutex, std::defer_lock);
-    if (m_layerLockEnabled) topology.lock();
+    if (m_layerLockEnabled && !LayerReadLock::IsHeld(m_layerMutex)) topology.lock();
     if (!m_bReady)
         return nullptr;
+    if (m_knnMode.load(std::memory_order_acquire))
+    {
+        LayerReadLock context(m_layerMutex, topology.owns_lock(), true);
+        COMMON::QueryResultSet<T> targetSet(static_cast<const T*>(p_target), 1, false, false);
+        if (m_pQuantizer)
+        {
+            targetSet.SetTarget(static_cast<const T*>(p_target), m_pQuantizer);
+        }
+        const T* target = targetSet.GetQuantizedTarget();
+        const DimensionType storedDim =
+            m_pQuantizer ? static_cast<DimensionType>(m_pQuantizer->GetNumSubvectors()) : m_options.m_dim;
+        std::vector<BasicResult> matches;
+        int scanned = 0;
+        {
+            std::shared_lock<std::shared_mutex> knnLock(m_knnMutex);
+            const SizeType count = m_knnCount.load(std::memory_order_acquire);
+            matches.reserve(static_cast<std::size_t>(count));
+            for (SizeType vid = 0; vid < count; ++vid)
+            {
+                if (!p_searchDeleted && (*m_knnDeleted[vid]) != 0)
+                    continue;
+                if (p_filterFunc != nullptr && (m_pMetadata == nullptr || !m_pMetadata->CheckFilter(vid, p_filterFunc)))
+                    continue;
+                const float dist = m_fComputeDistance(target, m_knnVectors[vid], storedDim);
+                matches.emplace_back(vid, dist);
+                ++scanned;
+            }
+        }
+        std::sort(matches.begin(), matches.end(), COMMON::Compare);
+        return std::make_shared<SPANNKnnResultIterator<T>>(this, p_target, p_searchDeleted, std::move(matches),
+                                                           scanned, std::move(topology));
+    }
     auto extraWorkspace = m_workSpaceFactory->GetWorkSpace();
     if (!extraWorkspace)
     {
@@ -1665,6 +2849,11 @@ ErrorCode Index<T>::SearchIndexWithFilter(QueryResult &p_query, std::function<bo
     }
     if (!m_bReady)
         return ErrorCode::EmptyIndex;
+    {
+        LayerReadLock topology(m_layerMutex, m_layerLockEnabled);
+        if (m_knnMode.load(std::memory_order_acquire))
+            return SearchKnnIndex(p_query, nullptr, p_searchDeleted, filterFunc);
+    }
 
     const int targetNum = p_query.GetResultNum();
     p_query.Reset();
@@ -2149,6 +3338,10 @@ void Index<T>::SelectHeadDynamically(const std::shared_ptr<COMMON::BKTree> p_tre
     SelectHeadDynamicallyInternal(p_tree, 0, opts, p_selected);
     std::sort(p_selected.begin(), p_selected.end());
     p_selected.erase(std::unique(p_selected.begin(), p_selected.end()), p_selected.end());
+    if (p_selected.empty() && p_vectorCount > 0)
+    {
+        p_selected.push_back(0);
+    }
 }
 
 template <typename T>
@@ -2506,6 +3699,14 @@ template <typename T> ErrorCode Index<T>::BuildIndexInternal(std::shared_ptr<Hel
         mkdir(m_options.m_persistentBufferPath.c_str());
     }
 
+    const SizeType initialCount =
+        (vectorReader && vectorReader->GetVectorSet()) ? vectorReader->GetVectorSet()->Count() : 0;
+    if (m_options.m_knnThreshold > 0 && m_options.m_resumeLayer < 0 && m_options.m_globalIDPath.empty() &&
+        initialCount < m_options.m_knnThreshold)
+    {
+        return BuildKnnStage(vectorReader);
+    }
+
     if (m_freeWorkSpaceIds == nullptr) {
         m_freeWorkSpaceIds.reset(new Helper::Concurrent::ConcurrentQueue<int>());
         int maxIOThreads = m_options.GetIOThreadCount();
@@ -2754,6 +3955,13 @@ template <typename T> ErrorCode Index<T>::BuildIndex(bool p_normalized)
     if (m_options.m_vectorPath.empty())
     {
         SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Vector file is empty. Skipping loading.\n");
+        if (m_options.m_knnThreshold > 0)
+        {
+            vectorReader = std::make_shared<Helper::MemoryVectorReader>(
+                vectorOptions, std::make_shared<BasicVectorSet>(ByteArray::c_empty, GetEnumValueType<T>(),
+                                                                static_cast<DimensionType>(dim), 0));
+            m_options.m_vectorSize = 0;
+        }
     }
     else
     {
@@ -2774,11 +3982,16 @@ template <typename T>
 ErrorCode Index<T>::BuildIndex(const void *p_data, SizeType p_vectorNum, DimensionType p_dimension, bool p_normalized,
                                bool p_shareOwnership)
 {
-    if (p_data == nullptr || p_vectorNum == 0 || p_dimension == 0)
+    if (p_dimension == 0 || p_vectorNum < 0 ||
+        ((p_data == nullptr || p_vectorNum == 0) && (m_options.m_knnThreshold <= 0 || p_vectorNum != 0)))
         return ErrorCode::EmptyData;
 
     std::shared_ptr<VectorSet> vectorSet;
-    if (p_shareOwnership)
+    if (p_vectorNum == 0)
+    {
+        vectorSet.reset(new BasicVectorSet(ByteArray::c_empty, GetEnumValueType<T>(), p_dimension, 0));
+    }
+    else if (p_shareOwnership)
     {
         vectorSet.reset(
             new BasicVectorSet(ByteArray((std::uint8_t *)p_data, sizeof(T) * p_vectorNum * p_dimension, false),
@@ -2791,7 +4004,7 @@ ErrorCode Index<T>::BuildIndex(const void *p_data, SizeType p_vectorNum, Dimensi
         vectorSet.reset(new BasicVectorSet(arr, GetEnumValueType<T>(), p_dimension, p_vectorNum));
     }
 
-    if (m_options.m_distCalcMethod == DistCalcMethod::Cosine && !p_normalized && !m_pQuantizer)
+    if (p_vectorNum > 0 && m_options.m_distCalcMethod == DistCalcMethod::Cosine && !p_normalized && !m_pQuantizer)
     {
         vectorSet->Normalize(m_options.m_iSSDNumberOfThreads);
     }
@@ -2817,6 +4030,8 @@ template <typename T> ErrorCode Index<T>::UpdateIndex()
 {
     LayerReadLock mutations(m_checkPointLock, m_layerLockEnabled);
     LayerReadLock topology(m_layerMutex, m_layerLockEnabled);
+    if (m_knnMode.load(std::memory_order_acquire) || !m_topIndex)
+        return ErrorCode::Success;
     m_topIndex->SetParameter("NumberOfThreads", std::to_string(m_options.m_iSSDNumberOfThreads));
     // m_topIndex->SetParameter("MaxCheck", std::to_string(m_options.m_maxCheck));
     // m_topIndex->SetParameter("HashTableExponent", std::to_string(m_options.m_hashExp));
@@ -2980,13 +4195,27 @@ template <typename T> std::string Index<T>::GetParameter(const char *p_param, co
 
 template <typename T> uint64_t Index<T>::ResidentGrowthBytes(SizeType count) const
 {
+    LayerReadLock topology(m_layerMutex, m_layerLockEnabled);
     const auto maximum = (std::numeric_limits<uint64_t>::max)();
     const auto next = static_cast<uint64_t>(m_managedNextID.load());
-    if (!m_options.m_postingStore || !m_topIndex || count <= 0 ||
+    if (!m_options.m_postingStore || count <= 0 ||
         next + static_cast<uint64_t>(count) > static_cast<uint64_t>(m_options.m_maxID))
         return maximum;
     const auto target = static_cast<SizeType>(next + count);
-    if (target < m_topIndex->GetNumSamples())
+    if (m_knnMode.load(std::memory_order_acquire))
+    {
+        try
+        {
+            std::shared_lock<std::shared_mutex> knnLock(m_knnMutex);
+            return COMMON::ResidentAddBytes(m_knnVectors.ResidentGrowthBytes(target),
+                                            m_knnDeleted.ResidentGrowthBytes(target));
+        }
+        catch (const std::bad_alloc &)
+        {
+            return maximum;
+        }
+    }
+    if (!m_topIndex || target < m_topIndex->GetNumSamples())
         return maximum;
     try
     {
@@ -3005,10 +4234,15 @@ template <typename T> uint64_t Index<T>::ResidentGrowthBytes(SizeType count) con
 
 template <typename T> ErrorCode Index<T>::PrepareResidentGrowth(SizeType count)
 {
+    LayerReadLock topology(m_layerMutex, m_layerLockEnabled);
     if (!m_options.m_postingStore || count <= 0)
         return ErrorCode::FailedParseValue;
     const auto target = static_cast<int64_t>(m_managedNextID.load()) + count;
-    if (!m_topIndex || target > m_options.m_maxID || target < m_topIndex->GetNumSamples())
+    if (target > m_options.m_maxID)
+        return ErrorCode::MemoryOverFlow;
+    if (m_knnMode.load(std::memory_order_acquire))
+        return m_bReady ? ErrorCode::Success : ErrorCode::EmptyIndex;
+    if (!m_topIndex || target < m_topIndex->GetNumSamples())
         return ErrorCode::MemoryOverFlow;
     auto status = GetUpdateStatus();
     if (status != ErrorCode::Success)
@@ -3020,7 +4254,12 @@ template <typename T> ErrorCode Index<T>::PrepareResidentGrowth(SizeType count)
 
 template <typename T> ErrorCode Index<T>::PrepareResidentReads()
 {
-    if (!m_options.m_postingStore || m_extraSearchers.empty())
+    LayerReadLock topology(m_layerMutex, m_layerLockEnabled);
+    if (!m_options.m_postingStore)
+        return ErrorCode::Undefined;
+    if (m_knnMode.load(std::memory_order_acquire))
+        return m_bReady ? ErrorCode::Success : ErrorCode::Undefined;
+    if (m_extraSearchers.empty())
         return ErrorCode::Undefined;
     std::vector<SizeType> heads;
     for (size_t layer = 0; layer < m_extraSearchers.size(); ++layer)
@@ -3046,7 +4285,9 @@ template <typename T> ErrorCode Index<T>::PrepareResidentReads()
 
 template <typename T> ErrorCode Index<T>::ReserveVectorIDs(SizeType count, SizeType limit, SizeType &first)
 {
-    if (!m_options.m_postingStore || m_extraSearchers.empty() || count <= 0)
+    LayerReadLock topology(m_layerMutex, m_layerLockEnabled);
+    if (!m_options.m_postingStore || (!m_knnMode.load(std::memory_order_acquire) && m_extraSearchers.empty()) ||
+        count <= 0)
         return ErrorCode::FailedParseValue;
     std::lock_guard<std::mutex> lock(m_dataAddLock);
     const auto begin = m_managedNextID.load();
@@ -3060,8 +4301,51 @@ template <typename T> ErrorCode Index<T>::ReserveVectorIDs(SizeType count, SizeT
 template <typename T>
 ErrorCode Index<T>::InsertAt(const void *data, SizeType count, DimensionType dimension, SizeType first)
 {
-    if (!m_options.m_postingStore || m_extraSearchers.empty() || !data || count <= 0 || first < 0 ||
-        dimension != GetFeatureDim() || static_cast<int64_t>(first) + count > m_managedNextID.load())
+    LayerReadLock mutationGate(m_checkPointLock, m_layerLockEnabled);
+    LayerReadLock topology(m_layerMutex, m_layerLockEnabled);
+    if (!m_options.m_postingStore || !data || count <= 0 || first < 0 || dimension != GetFeatureDim() ||
+        static_cast<int64_t>(first) + count > m_managedNextID.load())
+        return ErrorCode::FailedParseValue;
+    if (m_knnMode.load(std::memory_order_acquire))
+    {
+        const std::size_t vecBytes = static_cast<std::size_t>(dimension) * sizeof(T);
+        ByteArray copy = ByteArray::Alloc(static_cast<std::size_t>(count) * vecBytes);
+        std::memcpy(copy.Data(), data, copy.Length());
+        BasicVectorSet vectors(copy, GetEnumValueType<T>(), dimension, count);
+        if (m_options.m_distCalcMethod == DistCalcMethod::Cosine && !m_pQuantizer)
+            vectors.Normalize(1);
+        {
+            std::unique_lock<std::shared_mutex> knnLock(m_knnMutex);
+            const SizeType targetRows = first + count;
+            if (targetRows > m_knnVectors.R())
+            {
+                const SizeType delta = targetRows - m_knnVectors.R();
+                ErrorCode ret = m_knnVectors.AddBatch(delta);
+                if (ret != ErrorCode::Success)
+                    return ret;
+                ret = m_knnDeleted.AddBatch(delta);
+                if (ret != ErrorCode::Success)
+                    return ret;
+            }
+            const SizeType prevCount = m_knnCount.load(std::memory_order_acquire);
+            for (SizeType i = 0; i < count; ++i)
+            {
+                const SizeType vid = first + i;
+                std::memcpy(m_knnVectors[vid], vectors.GetVector(i), vecBytes);
+                if (vid < prevCount && (*m_knnDeleted[vid]) != 0)
+                {
+                    m_knnDeletedCount.fetch_sub(1, std::memory_order_acq_rel);
+                }
+                *m_knnDeleted[vid] = 0;
+            }
+            if (targetRows > prevCount)
+                m_knnCount.store(targetRows, std::memory_order_release);
+            m_options.m_vectorSize = m_knnCount.load(std::memory_order_relaxed);
+        }
+        RequestKnnPromotionIfNeeded();
+        return ErrorCode::Success;
+    }
+    if (m_extraSearchers.empty())
         return ErrorCode::FailedParseValue;
     auto copy = ByteArray::Alloc(static_cast<size_t>(count) * dimension * sizeof(T));
     memcpy(copy.Data(), data, copy.Length());
@@ -3093,15 +4377,107 @@ ErrorCode Index<T>::AddIndex(const void *p_data, SizeType p_vectorNum, Dimension
 {
     LayerReadLock mutationGate(m_checkPointLock, m_layerLockEnabled);
     LayerReadLock topology(m_layerMutex, m_layerLockEnabled);
+    if (p_data == nullptr || p_vectorNum <= 0 || p_dimension == 0)
+        return ErrorCode::EmptyData;
+    if (p_dimension != GetFeatureDim())
+        return ErrorCode::DimensionSizeMismatch;
+
+    if (m_knnMode.load(std::memory_order_acquire))
+    {
+        if (!m_bReady)
+            return ErrorCode::EmptyIndex;
+        const std::size_t vecBytes = static_cast<std::size_t>(p_dimension) * sizeof(T);
+        const std::size_t totalBytes = static_cast<std::size_t>(p_vectorNum) * vecBytes;
+        std::shared_ptr<VectorSet> vectorSet;
+        if (m_options.m_distCalcMethod == DistCalcMethod::Cosine && !p_normalized && !m_pQuantizer)
+        {
+            ByteArray arr = ByteArray::Alloc(totalBytes);
+            std::memcpy(arr.Data(), p_data, totalBytes);
+            vectorSet.reset(new BasicVectorSet(arr, GetEnumValueType<T>(), p_dimension, p_vectorNum));
+            const int base = COMMON::Utils::GetBase<T>();
+            for (SizeType i = 0; i < p_vectorNum; ++i)
+            {
+                COMMON::Utils::Normalize(static_cast<T*>(vectorSet->GetVector(i)), p_dimension, base);
+            }
+        }
+        else
+        {
+            vectorSet.reset(new BasicVectorSet(
+                ByteArray(static_cast<std::uint8_t*>(const_cast<void*>(p_data)), totalBytes, false),
+                GetEnumValueType<T>(), p_dimension, p_vectorNum));
+        }
+
+        SizeType begin = 0;
+        {
+            std::lock_guard<std::mutex> dataAddLock(m_dataAddLock);
+            begin = m_options.m_vectorSize;
+            if (p_vectorNum > m_options.m_maxID || begin > m_options.m_maxID - p_vectorNum)
+            {
+                SPTAGLIB_LOG(Helper::LogLevel::LL_Error,
+                             "Dynamic insert exceeds the configured global VID namespace.\n");
+                return ErrorCode::Key_OverFlow;
+            }
+            const SizeType end = begin + p_vectorNum;
+            {
+                std::unique_lock<std::shared_mutex> knnLock(m_knnMutex);
+                if (end > m_knnVectors.R())
+                {
+                    const SizeType delta = end - m_knnVectors.R();
+                    ErrorCode ret = m_knnVectors.AddBatch(delta);
+                    if (ret != ErrorCode::Success)
+                        return ret;
+                    ret = m_knnDeleted.AddBatch(delta);
+                    if (ret != ErrorCode::Success)
+                        return ret;
+                }
+                for (SizeType i = 0; i < p_vectorNum; ++i)
+                {
+                    std::memcpy(m_knnVectors[begin + i], vectorSet->GetVector(i), vecBytes);
+                    *m_knnDeleted[begin + i] = 0;
+                }
+                m_knnCount.store(end, std::memory_order_release);
+            }
+            if (m_pMetadata != nullptr)
+            {
+                if (p_metadataSet != nullptr)
+                {
+                    m_pMetadata->AddBatch(*p_metadataSet);
+                    if (HasMetaMapping())
+                    {
+                        for (SizeType i = begin; i < end; ++i)
+                        {
+                            ByteArray meta = m_pMetadata->GetMetadata(i);
+                            std::string metastr(reinterpret_cast<char*>(meta.Data()), meta.Length());
+                            UpdateMetaMapping(metastr, i);
+                        }
+                    }
+                }
+                else
+                {
+                    for (SizeType i = begin; i < end; ++i)
+                        m_pMetadata->Add(ByteArray::c_empty);
+                }
+            }
+            m_options.m_vectorSize = end;
+            const ErrorCode walRet = AppendKnnWalRecord(kKnnWalOpAdd, begin, p_vectorNum, vectorSet->GetData(),
+                                                        static_cast<std::uint32_t>(totalBytes));
+            if (walRet != ErrorCode::Success)
+                return walRet;
+        }
+        if (VID != nullptr)
+        {
+            for (SizeType i = 0; i < p_vectorNum; ++i)
+                VID[i] = begin + i;
+        }
+        RequestKnnPromotionIfNeeded();
+        return ErrorCode::Success;
+    }
+
     if ((m_options.m_storage == Storage::STATIC) || m_extraSearchers.size() == 0)
     {
         SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Only Support KV Extra Update\n");
         return ErrorCode::Fail;
     }
-    if (p_data == nullptr || p_vectorNum == 0 || p_dimension == 0)
-        return ErrorCode::EmptyData;
-    if (p_dimension != GetFeatureDim())
-        return ErrorCode::DimensionSizeMismatch;
 
     LayerReadLock lock(m_checkPointLock, true);
 
@@ -3240,6 +4616,8 @@ ErrorCode Index<T>::Check()
     }
     LayerReadLock mutations(m_checkPointLock, m_layerLockEnabled);
     LayerReadLock topology(m_layerMutex, m_layerLockEnabled);
+    if (m_knnMode.load(std::memory_order_acquire))
+        return m_bReady ? ErrorCode::Success : ErrorCode::EmptyIndex;
     //if ((ret = m_topIndex->Check()) != ErrorCode::Success)
     //    return ret;
 
@@ -3296,8 +4674,22 @@ ErrorCode Index<T>::Check()
 
 template <typename T> ErrorCode Index<T>::DeleteIndex(const SizeType &p_id, int tolayer)
 {
+    LayerReadLock mutations(m_checkPointLock, m_layerLockEnabled);
     LayerReadLock topology(m_layerMutex, m_layerLockEnabled);
     std::shared_lock<std::shared_timed_mutex> sharedlock(m_dataDeleteLock);
+    if (m_knnMode.load(std::memory_order_acquire))
+    {
+        {
+            std::unique_lock<std::shared_mutex> knnLock(m_knnMutex);
+            if (p_id < 0 || p_id >= m_knnCount.load(std::memory_order_acquire) || (*m_knnDeleted[p_id]) != 0)
+                return ErrorCode::VectorNotFound;
+            *m_knnDeleted[p_id] = 1;
+            m_knnDeletedCount.fetch_add(1, std::memory_order_acq_rel);
+            if (m_promotingFromKnn.load(std::memory_order_acquire))
+                m_knnPromotionLog.push_back(KnnPromotionLogEntry{kKnnWalOpDelete, p_id});
+        }
+        return AppendKnnWalRecord(kKnnWalOpDelete, p_id, 1, nullptr, 0);
+    }
     if (tolayer >= m_extraSearchers.size()) {
         auto it = m_topGlobalToLocalID.find(p_id);
         if (it == m_topGlobalToLocalID.end())
@@ -3319,8 +4711,28 @@ template <typename T> ErrorCode Index<T>::DeleteIndex(const SizeType &p_id, int 
 
 template <typename T> ErrorCode Index<T>::ResetIndex(const SizeType& p_id, int tolayer)
 {
+    LayerReadLock mutations(m_checkPointLock, m_layerLockEnabled);
     LayerReadLock topology(m_layerMutex, m_layerLockEnabled);
     std::shared_lock<std::shared_timed_mutex> sharedlock(m_dataDeleteLock);
+    if (m_knnMode.load(std::memory_order_acquire))
+    {
+        {
+            std::unique_lock<std::shared_mutex> knnLock(m_knnMutex);
+            if (p_id < 0 || p_id >= m_knnCount.load(std::memory_order_acquire))
+                return ErrorCode::VectorNotFound;
+            if ((*m_knnDeleted[p_id]) != 0)
+            {
+                *m_knnDeleted[p_id] = 0;
+                m_knnDeletedCount.fetch_sub(1, std::memory_order_acq_rel);
+            }
+            if (m_promotingFromKnn.load(std::memory_order_acquire))
+                m_knnPromotionLog.push_back(KnnPromotionLogEntry{kKnnWalOpReset, p_id});
+        }
+        const ErrorCode walRet = AppendKnnWalRecord(kKnnWalOpReset, p_id, 1, nullptr, 0);
+        if (walRet == ErrorCode::Success)
+            RequestKnnPromotionIfNeeded();
+        return walRet;
+    }
     if (tolayer >= m_extraSearchers.size()) {
         auto it = m_topGlobalToLocalID.find(p_id);
         if (it != m_topGlobalToLocalID.end())
@@ -3359,9 +4771,40 @@ template <typename T> ErrorCode Index<T>::DeleteIndex(const void *p_vectors, Siz
     }
 
     for (int i = 0; i < p_vectorNum; i++) {
+        if (m_knnMode.load(std::memory_order_acquire))
+        {
+            SizeType matchedVID = -1;
+            const std::size_t vecBytes = sizeof(T) * static_cast<std::size_t>(p_dimension);
+            {
+                std::shared_lock<std::shared_mutex> knnLock(m_knnMutex);
+                for (SizeType vid = 0; vid < m_knnCount; ++vid)
+                {
+                    if (m_knnDeleted.R() > vid && m_knnDeleted[vid][0] != 0)
+                        continue;
+                    if (std::memcmp(m_knnVectors[vid], vectorSet->GetVector(i), vecBytes) == 0)
+                    {
+                        matchedVID = vid;
+                        break;
+                    }
+                }
+            }
+            if (matchedVID < 0)
+            {
+                QueryResult queryResults(vectorSet->GetVector(i), 1, false);
+                SearchKnnIndex(queryResults, nullptr, false);
+                if (queryResults.GetResult(0)->VID >= 0 && queryResults.GetResult(0)->Dist < Epsilon)
+                    matchedVID = queryResults.GetResult(0)->VID;
+            }
+            if (matchedVID >= 0)
+                DeleteIndex(matchedVID);
+            else
+                return ErrorCode::VectorNotFound;
+            continue;
+        }
+
         QueryResult queryResults(vectorSet->GetVector(i), 1, false);
         SearchHeadIndex(queryResults, 0);
-        if (queryResults.GetResult(0)->Dist < Epsilon)
+        if (queryResults.GetResult(0)->VID >= 0 && queryResults.GetResult(0)->Dist < Epsilon)
         {
             DeleteIndex(queryResults.GetResult(0)->VID);
         }

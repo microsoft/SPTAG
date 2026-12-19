@@ -43,6 +43,11 @@ public:
 #endif
 
 protected:
+	ResultIterator(const void* p_target, bool p_searchDeleted)
+		: m_index(nullptr), m_target(p_target), m_workspace(nullptr), m_searchDeleted(p_searchDeleted), m_isFirstResult(true)
+	{
+	}
+
 	const VectorIndex* m_index;
 	const void* m_target;
 	ByteArray m_byte_target;

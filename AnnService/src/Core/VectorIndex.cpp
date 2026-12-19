@@ -342,7 +342,7 @@ ErrorCode VectorIndex::SaveIndex(std::string &p_config, const std::vector<ByteAr
     std::unique_ptr<SaveOperationGuard> operation;
     auto guardStatus = AcquireSaveGuard(operation);
     if (guardStatus != ErrorCode::Success) return guardStatus;
-    if (!m_bReady || GetNumSamples() - GetNumDeleted() == 0)
+    if (!m_bReady || (!IsInKnnStage() && GetNumSamples() - GetNumDeleted() == 0))
         return ErrorCode::EmptyIndex;
 
     ErrorCode ret = ErrorCode::Success;
@@ -406,7 +406,8 @@ ErrorCode VectorIndex::SaveIndex(const std::string &p_folderPath, std::vector<Si
     if (guardStatus != ErrorCode::Success) return guardStatus;
     SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "SaveIndex(%s) begin...ready:%d GetNumSamples():%d GetNumDeleted():%d\n",
                  p_folderPath.c_str(), m_bReady, GetNumSamples(), GetNumDeleted());
-    if (!m_bReady || GetNumSamples() == 0 || (!p_allowFullyDeleted && GetNumSamples() - GetNumDeleted() == 0))
+    if (!m_bReady || (!IsInKnnStage() && GetNumSamples() == 0) ||
+        (!p_allowFullyDeleted && !IsInKnnStage() && GetNumSamples() - GetNumDeleted() == 0))
         return ErrorCode::EmptyIndex;
 
     if (GetIndexAlgoType() == IndexAlgoType::SPANN && GetParameter("IndexDirectory", "Base") != p_folderPath)
@@ -498,7 +499,7 @@ ErrorCode VectorIndex::SaveIndexToFile(const std::string &p_file, IAbortOperatio
     std::unique_ptr<SaveOperationGuard> operation;
     auto guardStatus = AcquireSaveGuard(operation);
     if (guardStatus != ErrorCode::Success) return guardStatus;
-    if (!m_bReady || GetNumSamples() - GetNumDeleted() == 0)
+    if (!m_bReady || (!IsInKnnStage() && GetNumSamples() - GetNumDeleted() == 0))
         return ErrorCode::EmptyIndex;
 
     auto fp = SPTAG::f_createIO();

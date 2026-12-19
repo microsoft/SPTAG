@@ -254,13 +254,14 @@ bool RemoteTenantRequest::Valid() const
         return vectors.Length() == 0 && dimension == 0 && count == 0 && k == 0 &&
                valueType == VectorValueType::Undefined && metric == DistCalcMethod::Undefined &&
                (operation == TenantOperation::Delete ? vectorID == -1 : vectorID >= 0);
-    if (dimension <= 0 || count <= 0 || GetValueTypeSize(valueType) == 0 || vectorID != -1 || !vectors.Data() ||
+    if (dimension <= 0 || GetValueTypeSize(valueType) == 0 || vectorID != -1 ||
+        count < (operation == TenantOperation::Create ? 0 : 1) || (count > 0 && !vectors.Data()) ||
         static_cast<std::uint64_t>(dimension) * count * GetValueTypeSize(valueType) != vectors.Length())
         return false;
     switch (operation)
     {
     case TenantOperation::Create:
-        return count >= 64 && k == 0 && (metric == DistCalcMethod::L2 || metric == DistCalcMethod::Cosine);
+        return k == 0 && (metric == DistCalcMethod::L2 || metric == DistCalcMethod::Cosine);
     case TenantOperation::Insert:
         return k == 0 && metric == DistCalcMethod::Undefined;
     case TenantOperation::Search:
@@ -330,8 +331,9 @@ bool RemoteTenantRequest::Read(const std::uint8_t *body, size_t size)
     request.vectors = ByteArray(const_cast<std::uint8_t *>(body + size - vectorLength), vectorLength, false);
     if (!request.Valid())
         return false;
-    request.vectors = ByteArray::Alloc(vectorLength);
-    reader.Bytes(request.vectors.Data(), vectorLength);
+    request.vectors = vectorLength > 0 ? ByteArray::Alloc(vectorLength) : ByteArray::c_empty;
+    if (vectorLength > 0)
+        reader.Bytes(request.vectors.Data(), vectorLength);
     *this = std::move(request);
     return true;
 }

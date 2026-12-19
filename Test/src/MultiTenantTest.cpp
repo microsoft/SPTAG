@@ -1360,6 +1360,21 @@ BOOST_AUTO_TEST_CASE(TenantWireBoundsAndRoundTrip)
     request.metric = DistCalcMethod::Undefined;
     BOOST_CHECK(!request.Write(body));
 
+    Socket::RemoteTenantRequest zeroSeedCreate;
+    zeroSeedCreate.operation = Socket::TenantOperation::Create;
+    zeroSeedCreate.tenant = "empty-knn-tenant";
+    zeroSeedCreate.valueType = VectorValueType::Float;
+    zeroSeedCreate.metric = DistCalcMethod::Cosine;
+    zeroSeedCreate.dimension = 8;
+    zeroSeedCreate.count = 0;
+    zeroSeedCreate.vectors = ByteArray::c_empty;
+    BOOST_REQUIRE(zeroSeedCreate.Write(body));
+    BOOST_REQUIRE(decoded.Read(body.Data(), body.Length()));
+    BOOST_CHECK_EQUAL(decoded.tenant, "empty-knn-tenant");
+    BOOST_CHECK_EQUAL(decoded.count, 0);
+    BOOST_CHECK_EQUAL(decoded.dimension, 8);
+    BOOST_CHECK_EQUAL(decoded.vectors.Length(), 0U);
+
     Socket::RemoteTenantResult result;
     result.status = ErrorCode::Success;
     result.count = 1;
@@ -3247,6 +3262,205 @@ BOOST_AUTO_TEST_CASE(RaBitQQuantizedTenantLifecycleAndValidation)
 #endif
     RequireSuccess(node->Close());
 }
+
+BOOST_AUTO_TEST_CASE(AdaptiveKnnTenantZeroAndTinySeedPromotionUnloadAndRecovery)
+{
+    TemporaryNode directory;
+    TenantIndexManager::Limits limits;
+    limits.knnThreshold = 96;
+    limits.maxResidentTenants = 2;
+    limits.autoCheckpoint = false;
+    auto node = OpenNode(directory.root, limits);
+
+    const DimensionType dim = 8;
+    auto makeClustered = [&](SizeType startIdx, SizeType count) {
+        if (count <= 0)
+            return ByteArray::c_empty;
+        auto arr = ByteArray::Alloc(static_cast<size_t>(count) * dim * sizeof(float));
+        auto *out = reinterpret_cast<float *>(arr.Data());
+        for (SizeType i = 0; i < count; ++i)
+        {
+            const SizeType idx = startIdx + i;
+            for (DimensionType d = 0; d < dim; ++d)
+                out[static_cast<size_t>(i) * dim + d] =
+                    static_cast<float>(idx * 19 + d) + (d == (idx % dim) ? 30.0f : 0.0f);
+        }
+        return arr;
+    };
+
+    // Per-tenant explicit KnnThreshold=0 still enforces minimum 64 seed vectors.
+    Helper::IniReader disableKnn;
+    disableKnn.SetParameter("BuildSSDIndex", "KnnThreshold", "0");
+    BOOST_CHECK(node->Create("no-knn-tiny", VectorValueType::Float, dim, DistCalcMethod::L2, makeClustered(0, 12), 12,
+                             IndexAlgoType::BKT, 1, &disableKnn) == ErrorCode::FailedParseValue);
+
+    // 0-vector and <64-vector tenant creation succeed when KnnThreshold > 0.
+    RequireSuccess(node->Create("T0", VectorValueType::Float, dim, DistCalcMethod::L2, ByteArray::c_empty, 0));
+    RequireSuccess(node->Create("T1", VectorValueType::Float, dim, DistCalcMethod::L2, makeClustered(0, 12), 12));
+
+    std::vector<BasicResult> results;
+    RequireSuccess(node->Search("T0", makeClustered(0, 1), 5, results));
+    BOOST_CHECK_EQUAL(results.size(), 5U);
+    for (const auto &r : results)
+        BOOST_CHECK_EQUAL(r.VID, -1);
+
+    RequireSuccess(node->Search("T1", makeClustered(7, 1), 3, results));
+    BOOST_REQUIRE_GE(results.size(), 1U);
+    BOOST_CHECK_EQUAL(results[0].VID, 7);
+
+    // Insert 10 vectors into T0, delete VID 3, Unload (KNN snapshot), and reload via Search.
+    SizeType firstID = -1;
+    RequireSuccess(node->Insert("T0", makeClustered(0, 10), 10, firstID));
+    BOOST_CHECK_EQUAL(firstID, 0);
+    RequireSuccess(node->DeleteVector("T0", 3));
+    RequireSuccess(node->Unload("T0"));
+    RequireSuccess(node->Search("T0", makeClustered(3, 1), 3, results));
+    BOOST_REQUIRE(!results.empty());
+    for (const auto &r : results)
+        BOOST_CHECK_NE(r.VID, 3);
+    RequireSuccess(node->Search("T0", makeClustered(6, 1), 3, results));
+    BOOST_CHECK_EQUAL(results[0].VID, 6);
+
+    // Insert more into T0 (still < 96) and reopen WITHOUT Checkpoint to test KNN-stage WAL replay.
+    RequireSuccess(node->Insert("T0", makeClustered(10, 8), 8, firstID));
+    BOOST_CHECK_EQUAL(firstID, 10);
+    node.reset();
+    node = OpenNode(directory.root, limits);
+    RequireSuccess(node->Search("T0", makeClustered(15, 1), 3, results));
+    BOOST_REQUIRE(!results.empty());
+    BOOST_CHECK_EQUAL(results[0].VID, 15);
+
+    // Concurrently search and insert into T1 across KnnThreshold=96 (12 -> 144 vectors) to trigger async promotion.
+    Helper::IniReader fastPromoteCfg;
+    fastPromoteCfg.SetParameter("BuildSSDIndex", "InternalResultNum", "32");
+    fastPromoteCfg.SetParameter("BuildSSDIndex", "SearchInternalResultNum", "32");
+    fastPromoteCfg.SetParameter("BuildSSDIndex", "MaxCheck", "1024");
+    RequireSuccess(node->Create("T2", VectorValueType::Float, dim, DistCalcMethod::L2, makeClustered(0, 16), 16,
+                                IndexAlgoType::BKT, 1, &fastPromoteCfg));
+
+    std::atomic<bool> stopSearch{false};
+    std::atomic<bool> searchFailed{false};
+    std::vector<std::thread> searchers;
+    for (int t = 0; t < 2; ++t)
+    {
+        searchers.emplace_back([&, t]() {
+            SizeType step = 0;
+            std::vector<BasicResult> localRes;
+            while (!stopSearch.load(std::memory_order_acquire))
+            {
+                if (node->Search("T2", makeClustered((t * 5 + step++) % 16, 1), 4, localRes) != ErrorCode::Success ||
+                    localRes.empty())
+                {
+                    searchFailed.store(true, std::memory_order_release);
+                    break;
+                }
+            }
+        });
+    }
+
+    for (SizeType offset = 16; offset < 144; offset += 8)
+    {
+        RequireSuccess(node->Insert("T2", makeClustered(offset, 8), 8, firstID));
+        BOOST_CHECK_EQUAL(firstID, offset);
+        if (offset == 88)
+            RequireSuccess(node->DeleteVector("T2", 20));
+    }
+
+    stopSearch.store(true, std::memory_order_release);
+    for (auto &th : searchers)
+        th.join();
+    BOOST_CHECK(!searchFailed.load());
+
+    // Checkpoint drains background promotion and persists the promoted Head+Posting snapshot.
+    RequireSuccess(node->Checkpoint());
+    RequireSuccess(node->Unload("T2"));
+    RequireSuccess(node->Search("T2", makeClustered(20, 1), 5, results));
+    for (const auto &r : results)
+        BOOST_CHECK_NE(r.VID, 20);
+
+    SizeType hitCount = 0;
+    for (SizeType idx : {0, 15, 64, 96, 120, 143})
+    {
+        RequireSuccess(node->Search("T2", makeClustered(idx, 1), 5, results));
+        BOOST_REQUIRE(!results.empty());
+        if (results[0].VID == idx)
+            ++hitCount;
+    }
+    BOOST_CHECK_GE(hitCount, 5);
+
+    // Delete 80 vectors so T2 live count drops below 96; verify it keeps serving cleanly without reverse downgrade.
+    for (SizeType vid = 30; vid < 110; ++vid)
+        RequireSuccess(node->DeleteVector("T2", vid));
+
+    // Reopen WITHOUT Checkpoint so dirty WAL replay runs across promoted state + deletes.
+    node.reset();
+    node = OpenNode(directory.root, limits);
+    RequireSuccess(node->Search("T2", makeClustered(140, 1), 5, results));
+    BOOST_REQUIRE(!results.empty());
+    BOOST_CHECK_EQUAL(results[0].VID, 140);
+    RequireSuccess(node->Close());
+}
+
+#ifdef RABITQ
+BOOST_AUTO_TEST_CASE(AdaptiveKnnRaBitQSmallTenantPromotionAndRecovery)
+{
+    TemporaryNode directory;
+    TenantIndexManager::Limits limits;
+    limits.knnThreshold = 80;
+    limits.maxResidentTenants = 2;
+    limits.autoCheckpoint = false;
+    auto node = OpenNode(directory.root, limits);
+
+    const DimensionType dim = 16;
+    auto makeClustered = [&](SizeType startIdx, SizeType count) {
+        auto arr = ByteArray::Alloc(static_cast<size_t>(count) * dim * sizeof(float));
+        auto *out = reinterpret_cast<float *>(arr.Data());
+        for (SizeType i = 0; i < count; ++i)
+        {
+            const SizeType idx = startIdx + i;
+            for (DimensionType d = 0; d < dim; ++d)
+                out[static_cast<size_t>(i) * dim + d] =
+                    static_cast<float>(idx * 13) + (d == (idx % dim) ? 15.0f : 0.25f * static_cast<float>(d));
+        }
+        return arr;
+    };
+
+    Helper::IniReader rabitq;
+    rabitq.SetParameter("Quantizer", "QuantizerType", "RaBitQ");
+    rabitq.SetParameter("Quantizer", "Bits", "8");
+    rabitq.SetParameter("Quantizer", "EnableADC", "true");
+    rabitq.SetParameter("BuildSSDIndex", "InternalResultNum", "32");
+    rabitq.SetParameter("BuildSSDIndex", "SearchInternalResultNum", "32");
+    rabitq.SetParameter("BuildSSDIndex", "MaxCheck", "1024");
+
+    // RaBitQ still requires >= 1 seed vector to fit rotation/quantizer parameters.
+    BOOST_CHECK(node->Create("RQ0", VectorValueType::Float, dim, DistCalcMethod::L2, ByteArray::c_empty, 0,
+                             IndexAlgoType::BKT, 1, &rabitq) == ErrorCode::FailedParseValue);
+
+    // Create with 8 seed vectors (< 64!) starts in KNN stage with RaBitQ ADC distance.
+    RequireSuccess(node->Create("RQ1", VectorValueType::Float, dim, DistCalcMethod::L2, makeClustered(0, 8), 8,
+                                IndexAlgoType::BKT, 1, &rabitq));
+    std::vector<BasicResult> results;
+    RequireSuccess(node->Search("RQ1", makeClustered(5, 1), 3, results));
+    BOOST_REQUIRE(!results.empty());
+    BOOST_CHECK_EQUAL(results[0].VID, 5);
+
+    // Insert past knnThreshold=80 up to 104 vectors and reopen WITHOUT Checkpoint to test WAL replay across promotion!
+    SizeType firstID = -1;
+    for (SizeType offset = 8; offset < 104; offset += 16)
+    {
+        RequireSuccess(node->Insert("RQ1", makeClustered(offset, 16), 16, firstID));
+        BOOST_CHECK_EQUAL(firstID, offset);
+    }
+
+    node.reset();
+    node = OpenNode(directory.root, limits);
+    RequireSuccess(node->Search("RQ1", makeClustered(96, 1), 5, results));
+    BOOST_REQUIRE(!results.empty());
+    BOOST_CHECK_EQUAL(results[0].VID, 96);
+    RequireSuccess(node->Close());
+}
+#endif
 
 BOOST_AUTO_TEST_SUITE_END()
 #endif
