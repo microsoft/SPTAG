@@ -1,11 +1,11 @@
 {
   "schema_version": 2,
   "comparison_mode": "same-host-base-vs-pr",
-  "recorded_at_utc": "2026-12-18T10:52:38Z",
-  "base_commit": "653cbebb87b18c4fe2ddec25bd02b2c2942ceac0",
-  "base_source_tree_sha256": "ba9e39882580bdc807c06858ce0cd013008d85577a6fcd340cccae740d3da8d6",
-  "base_binary_sha256": "5d594e49833c3278852e715c2229ba39a19165bca4edfa9b39b45b23c71484c8",
-  "source_tree_sha256": "1caf5c31ef09ef3969bd814e1a4ee3f8cf097ddf50e37575b988ee22ebd2a33a",
+  "recorded_at_utc": "2026-12-20T14:48:09Z",
+  "base_commit": "1c0a3b69b6fd8c799c14ee52077ab1248f9f401c",
+  "base_source_tree_sha256": "1caf5c31ef09ef3969bd814e1a4ee3f8cf097ddf50e37575b988ee22ebd2a33a",
+  "base_binary_sha256": "f2a568d48cd92224aee1878995344b309b375cebdbeae4d6dde9465425193765",
+  "source_tree_sha256": "35adbfe0a1782ae9b31fd305cbf56338174e233b327799e0f77b0911e25ae41f",
   "engine_paths": [
     "AnnService",
     "Cargo.toml",
@@ -15,7 +15,7 @@
     "GPUSupport",
     "Wrappers"
   ],
-  "engine_file_count": 101,
+  "engine_file_count": 102,
   "profiles": [
     "sift10m-fileio-layer1-matched",
     "sift10m-fileio-layer2"
@@ -26,8 +26,8 @@
     "logical_cpus": 128,
     "ram_gib": 125.5
   },
-  "binary_sha256": "8a2801f2e0c7aabc9fe5b369eaf24b7c5ad3bb9d86b4d5a9352d27e6583ee348",
-  "count_checker_sha256": "dd15755d401d35d66fff0a66d340a111f68e6304ca47c09ca11b40a4b519a897",
+  "binary_sha256": "1ce66f740829d7a69059f8f2f053a8d36d0ebb283ef8d0fb99b874ac38f5bef6",
+  "count_checker_sha256": "13787c2195c8df8d3c6f7c66f2b68189fe463e4dff248d8854a5dc5bed7ae554",
   "input_checksums": {
     "native_base_sha256": "3f92342f582ebe3aa50751be105791e11894c4caac5b9d3321999457c56b054d",
     "native_queries_sha256": "eca755831fc9a8004e14886df48b81109a8ed3bfc6b632509c93c0460a30d552",
