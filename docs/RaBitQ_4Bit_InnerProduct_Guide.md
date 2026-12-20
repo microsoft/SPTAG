@@ -715,10 +715,11 @@ InternalResultNum=256
 SearchInternalResultNum=256
 SpdkBatchSize=256
 EnableADC=true
-; Optional zero-extra-IO Recall@10 boost (+0.20% ALL, +0.55% BC at SIR=256):
-HeadSearchBeam=384
-QueryRngFactor=2.0
-RabitqLcbWeight=0.5
+; Keep 0 on clean AllowZeroReplica=true static builds (0 split-twin heads);
+; enable (384 / 2.0 / 0.5) when AllowZeroReplica=false or after heavy dynamic split workloads:
+HeadSearchBeam=0
+QueryRngFactor=0
+RabitqLcbWeight=0
 LatencyLimit=50
 AppendThreadNum=48
 MaxCheck=32768
@@ -792,6 +793,32 @@ On top of the `Int8 Head + RaBitQ 2-bit SSD` baseline (`1c0a3b69`), three orthog
 | **Baseline (`Float32`, `1c0a3b69`)** | `655.5 vec/s` (`1.00×`) | `152.55 s` | `264.2 vec/s` (`75.7 s`) | `~1,027 vec/s` (`[1078.7, 1025.5, 978.2]`) |
 | **Optimized (`Float32` Input)** | **`3,021.1 vec/s` (`4.61×`)** | **`33.10 s`** | **`2,292.5 vec/s` (`8.7 s`, `8.68×`)** | **`~3,545 vec/s` (`3.45×`, `[3597.9, 3498.1, 3537.8]`)** |
 | **Optimized (Native Centered `Int8` Input)** | **`2,747.3 vec/s` (`4.19×`)** | **`36.40 s`** | **`1,814.8 vec/s` (`11.0 s`, `6.87×`)** | **`~3,437 vec/s` (`3.35×`, peak `3,713.8 vec/s`)** |
+
+### 7.8 Full-Scale `213.2M` Same-Host Validation (`337 GiB` Index, Per-Socket NUMA `HeadIndex`, and `101×` Dynamic Insert)
+
+Validated end-to-end on `213,188,895` `FBV9 A` vectors (`43,745,955` BKT heads, `nb=32, Iter=1, AllowZeroReplica=true, RNGBackfill=false` -> **`337 GiB` total disk**, `-28.5% / -134 GiB` vs. `471 GiB` `4-bit AZR=true`) on Dual Xeon Gold 6530 (`2` NUMA sockets, `128` threads):
+
+1. **`BuildSSDIndex` Acceleration (`2.42×` Faster)**:
+   * Zero-copy `raw_sample_ptr` + `AVX-512 VNNI` in `approximate_rng_with_options`, lock-free atomic quantizer reads, `O(1)` linear `head_offsets` prefix scan, and per-NUMA-socket local `HeadIndex` replicas cut `9.9M` `BuildSSDIndex` from `1,324.8 s` to **`548.3 s` (`2.42×`)**, with `80%` dynamic bulk-load fill factor reserving `20%` in-page headroom (`0` Day-1 online splits across `100K` inserts).
+2. **`213.2M` `Head` & Stage-1 Search Latency (`13,749` Queries Across All 5 Sets, Identical Recall)**:
+   * Automatic per-socket `MPOL_PREFERRED + MADV_HUGEPAGE` `HeadIndex` replication (`NumaUtils.rs`, `15.6 GiB` `AnonHugePages` per socket) eliminates cross-socket UPI traffic across concurrent search threads:
+
+| Operating Point (`213.2M`, `337 GiB`) | `ALL Recall@10` | **`1T GLAPI Head` (`Base -> Opt`)** | **`32T Head` (`Base -> W3 -> W4_NUMA`)** | **`32T Stage-1` (`Head + Disk + Comp`)** |
+| :--- | :---: | :---: | :---: | :---: |
+| **`MC = 8,192, SIR = 128`** | `84.99%` | `1.29 ms -> 0.74 ms` (**`-42.6%`**) | `2.97 ms -> 2.32 ms` (**`-21.9%`**) | `5.18 ms -> 4.28 ms` (**`-17.4%`**) |
+| **`MC = 16,384, SIR = 256`** | `89.68%` | `2.34 ms -> 1.38 ms` (**`-41.0%`**) | `4.41 ms -> 3.07 ms` (**`-30.4%`**) | `9.34 ms -> 8.16 ms` (**`-12.6%`**) |
+| **`MC = 32,768, SIR = 256` *(Optimal)*** | **`91.363%`** | **`5.52 ms -> 2.32 ms` (`-58.0%`, `2.38×`)** | **`9.65 -> 6.54 -> 5.46 ms` (`-43.4%`)** | **`14.19 ms -> 9.78 ms` (`-31.1%`)** |
+| **`MC = 32,768, SIR = 384`** | **`92.361%`** | `3.91 ms -> 2.40 ms` (**`-38.6%`**) | **`10.19 ms -> 6.80 ms` (`-33.3%`)** | `23.45 ms -> 21.10 ms` (**`-10.0%`**) |
+
+3. **`213.2M -> 213.3M` Dynamic SPFresh Insert (`5 × 20,000 = 100,000` Vectors, `16` Insert Threads)**:
+   * Selecting non-head split medoids under `ExcludeHead=false` (eliminating `8.35M` existing-head domino merge-split cascades), guarding `new_heads_id[k] != head_id` against duplicate-cluster self-split spin loops, preserving exact `Int8` multi-replicas during `2-bit` splits, pooling `16 MiB` `ExtraWorkSpace` buffers, and scaling `AddCountForRebuild` proportionally (`>= 5%` head growth) cut `213.2M` `100K` insert time from **`90.2 minutes` (`18.5 vec/s`) to `53.5 seconds` (`1,869.2 vec/s` = `101.2×` speedup)**:
+
+| `213.2M` Dynamic Insert Arm (`5 × 20K`, `16T`) | **Aggregate Throughput** | **Total Time** | **Batch 1 (`20K`)** | **Batches 1..5 (`vec/s`)** | Post-Insert `QPS` (`MC=4k, IR=128`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Baseline (`1c0a3b69`, `Float32`)** | `18.5 vec/s` (`1.0×`) | `5,413.3 s` (`90.2 min`) | `3.9 vec/s` (`5,129.3 s`) | `[3.9, 534.7, 122.0, 497.6, 471.9]` | `2,008.2` (`15.15 ms`) |
+| **Optimized (`8c61e70`, `Float32`)** | **`1,666.7 vec/s` (`90.2×`)** | **`60.0 s`** | **`1,249.5 vec/s` (`16.0 s`, `320.6×`)** | **`[1249.5, 2651.8, 3638.6, 882.5, 2421.2]`** | **`2,343.0` (`13.14 ms`)** |
+| **Optimized (`8c61e70`, Native `Int8`)** | **`1,869.2 vec/s` (`101.2×`)** | **`53.5 s`** | **`1,140.9 vec/s` (`17.5 s`, `293.1×`)** | **`[1140.9, 2559.4, 1328.7, 2558.5, 3768.5]`** | **`2,350.3` (`13.11 ms`)** |
+
 
 
 
