@@ -611,7 +611,7 @@ BOOST_AUTO_TEST_CASE(AdaptiveKnnConcurrentPromotionAndNoDowngradeOnDelete)
     std::atomic<bool> stopReaders{false};
     std::atomic<bool> failed{false};
     std::vector<std::thread> readers;
-    for (int r = 0; r < 3; ++r)
+    for (int r = 0; r < 8; ++r)
     {
         readers.emplace_back([&, r]() {
             SizeType step = 0;

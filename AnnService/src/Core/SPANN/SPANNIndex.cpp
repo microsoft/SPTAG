@@ -1572,7 +1572,7 @@ ErrorCode Index<T>::SearchKnnIndex(QueryResult& p_query, SearchStats* p_stats, b
 
     int scanned = 0;
     {
-        std::shared_lock<std::shared_mutex> knnLock(m_knnMutex);
+        std::shared_lock<LayerMutex> knnLock(m_knnMutex);
         const SizeType count = m_knnCount.load(std::memory_order_acquire);
         for (SizeType vid = 0; vid < count; ++vid)
         {
@@ -1671,7 +1671,7 @@ template <typename T> ErrorCode Index<T>::PromoteKnnToSpann()
         LayerReadLock topology(m_layerMutex, m_layerLockEnabled);
         if (!m_bReady || !m_knnMode.load(std::memory_order_acquire) || m_options.m_knnThreshold <= 0)
             return ErrorCode::Success;
-        std::unique_lock<std::shared_mutex> knnLock(m_knnMutex);
+        std::unique_lock<LayerMutex> knnLock(m_knnMutex);
         snapEnd = m_knnCount.load(std::memory_order_acquire);
         const SizeType liveEstimate = snapEnd - m_knnDeletedCount.load(std::memory_order_acquire);
         if (liveEstimate < m_options.m_knnThreshold || liveEstimate <= 0)
@@ -1802,7 +1802,7 @@ template <typename T> ErrorCode Index<T>::PromoteKnnToSpann()
             m_knnPromotionInvalidated.store(false, std::memory_order_release);
             promotionFlagGuard.active = false;
             {
-                std::unique_lock<std::shared_mutex> knnLock(m_knnMutex);
+                std::unique_lock<LayerMutex> knnLock(m_knnMutex);
                 std::vector<KnnPromotionLogEntry>{}.swap(m_knnPromotionLog);
             }
             std::error_code ec;
@@ -1978,7 +1978,7 @@ template <typename T> ErrorCode Index<T>::PromoteKnnToSpann()
         auto insertSingleVectorToCandidate = [&](SizeType vid) -> ErrorCode {
             ByteArray singleBytes = ByteArray::Alloc(vecBytes);
             {
-                std::shared_lock<std::shared_mutex> knnLock(m_knnMutex);
+                std::shared_lock<LayerMutex> knnLock(m_knnMutex);
                 std::memcpy(singleBytes.Data(), m_knnVectors[vid], vecBytes);
             }
             std::shared_ptr<VectorSet> singleSet =
@@ -2021,7 +2021,7 @@ template <typename T> ErrorCode Index<T>::PromoteKnnToSpann()
                 std::vector<std::uint8_t> slotStates(static_cast<std::size_t>(batch), kKnnSlotLive);
                 bool hasPending = false;
                 {
-                    std::shared_lock<std::shared_mutex> knnLock(m_knnMutex);
+                    std::shared_lock<LayerMutex> knnLock(m_knnMutex);
                     for (SizeType i = 0; i < batch; ++i)
                     {
                         const SizeType vid = cur + i;
@@ -2143,7 +2143,7 @@ template <typename T> ErrorCode Index<T>::PromoteKnnToSpann()
 
         std::vector<KnnPromotionLogEntry> logSnapshot;
         {
-            std::unique_lock<std::shared_mutex> knnLock(m_knnMutex);
+            std::unique_lock<LayerMutex> knnLock(m_knnMutex);
             logSnapshot.swap(m_knnPromotionLog);
         }
         std::vector<SizeType> populatedPendingVIDs;
@@ -2159,7 +2159,7 @@ template <typename T> ErrorCode Index<T>::PromoteKnnToSpann()
         {
             std::uint8_t st = kKnnSlotDeleted;
             {
-                std::shared_lock<std::shared_mutex> knnLock(m_knnMutex);
+                std::shared_lock<LayerMutex> knnLock(m_knnMutex);
                 st = *m_knnDeleted[pendingVID];
             }
             const bool wasPopulated =
@@ -2550,7 +2550,7 @@ template <typename T> ErrorCode Index<T>::PromoteKnnToSpann()
         cutoverSucceeded = true;
 
         {
-            std::unique_lock<std::shared_mutex> knnLock(m_knnMutex);
+            std::unique_lock<LayerMutex> knnLock(m_knnMutex);
             m_knnVectors.Swap(emptyVectors);
             m_knnDeleted.Swap(emptyDeleted);
             m_knnPromotionLog.swap(emptyPromoLog);
@@ -4202,7 +4202,7 @@ ErrorCode Index<T>::SaveIndexData(const std::vector<std::shared_ptr<Helper::Disk
         {
             if (p_indexStreams.size() < 2 || !p_indexStreams[0] || !p_indexStreams[1])
                 return ErrorCode::FailedCreateFile;
-            std::shared_lock<std::shared_mutex> knnLock(m_knnMutex);
+            std::shared_lock<LayerMutex> knnLock(m_knnMutex);
             if (m_knnStateCorrupted.load(std::memory_order_acquire))
                 return ErrorCode::Fail;
             ErrorCode ret = m_knnVectors.Save(p_indexStreams[0]);
@@ -4652,7 +4652,7 @@ std::shared_ptr<ResultIterator> Index<T>::GetIterator(const void *p_target, bool
         std::vector<BasicResult> matches;
         int scanned = 0;
         {
-            std::shared_lock<std::shared_mutex> knnLock(m_knnMutex);
+            std::shared_lock<LayerMutex> knnLock(m_knnMutex);
             const SizeType count = m_knnCount.load(std::memory_order_acquire);
             matches.reserve(static_cast<std::size_t>(count));
             for (SizeType vid = 0; vid < count; ++vid)
@@ -6143,7 +6143,7 @@ template <typename T> uint64_t Index<T>::ResidentGrowthBytes(SizeType count) con
     {
         try
         {
-            std::shared_lock<std::shared_mutex> knnLock(m_knnMutex);
+            std::shared_lock<LayerMutex> knnLock(m_knnMutex);
             return COMMON::ResidentAddBytes(m_knnVectors.ResidentGrowthBytes(target),
                                             m_knnDeleted.ResidentGrowthBytes(target));
         }
@@ -6259,7 +6259,7 @@ ErrorCode Index<T>::InsertAt(const void *data, SizeType count, DimensionType dim
         if (m_options.m_distCalcMethod == DistCalcMethod::Cosine && !m_pQuantizer)
             vectors.Normalize(1);
         {
-            std::unique_lock<std::shared_mutex> knnLock(m_knnMutex);
+            std::unique_lock<LayerMutex> knnLock(m_knnMutex);
             if (m_knnStateCorrupted.load(std::memory_order_acquire))
                 return ErrorCode::Fail;
             const bool logPromotion = m_promotingFromKnn.load(std::memory_order_acquire);
@@ -6419,7 +6419,7 @@ ErrorCode Index<T>::AddIndex(const void *p_data, SizeType p_vectorNum, Dimension
                 walBytes = static_cast<std::uint32_t>(totalBytes);
             }
 
-            std::unique_lock<std::shared_mutex> knnLock(m_knnMutex);
+            std::unique_lock<LayerMutex> knnLock(m_knnMutex);
             if (m_knnStateCorrupted.load(std::memory_order_acquire))
                 return ErrorCode::Fail;
             begin = (std::max)(m_options.m_vectorSize, m_knnCount.load(std::memory_order_acquire));
@@ -6748,7 +6748,7 @@ template <typename T> ErrorCode Index<T>::DeleteIndex(const SizeType &p_id, int 
         return ErrorCode::Fail;
     if (m_knnMode.load(std::memory_order_acquire))
     {
-        std::unique_lock<std::shared_mutex> knnLock(m_knnMutex);
+        std::unique_lock<LayerMutex> knnLock(m_knnMutex);
         if (m_knnStateCorrupted.load(std::memory_order_acquire))
             return ErrorCode::Fail;
         if (p_id < 0 || p_id >= m_knnCount.load(std::memory_order_acquire) || (*m_knnDeleted[p_id]) != kKnnSlotLive)
@@ -6803,7 +6803,7 @@ template <typename T> ErrorCode Index<T>::ResetIndex(const SizeType& p_id, int t
     if (m_knnMode.load(std::memory_order_acquire))
     {
         {
-            std::unique_lock<std::shared_mutex> knnLock(m_knnMutex);
+            std::unique_lock<LayerMutex> knnLock(m_knnMutex);
             if (m_knnStateCorrupted.load(std::memory_order_acquire))
                 return ErrorCode::Fail;
             if (p_id < 0 || p_id >= m_knnCount.load(std::memory_order_acquire) ||
@@ -6880,7 +6880,7 @@ template <typename T> ErrorCode Index<T>::DeleteIndex(const void *p_vectors, Siz
             SizeType matchedVID = -1;
             const std::size_t vecBytes = sizeof(T) * static_cast<std::size_t>(p_dimension);
             {
-                std::shared_lock<std::shared_mutex> knnLock(m_knnMutex);
+                std::shared_lock<LayerMutex> knnLock(m_knnMutex);
                 if (m_knnStateCorrupted.load(std::memory_order_acquire))
                     return ErrorCode::Fail;
                 for (SizeType vid = 0; vid < m_knnCount; ++vid)

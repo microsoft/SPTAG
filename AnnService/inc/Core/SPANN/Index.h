@@ -150,7 +150,7 @@ namespace SPTAG
             std::atomic_bool m_knnPromotionRequested{false};
             std::atomic_uint64_t m_topologyGeneration{0};
             std::atomic_uint64_t m_configGeneration{0};
-            mutable std::shared_mutex m_knnMutex;
+            mutable LayerMutex m_knnMutex;
             COMMON::Dataset<T> m_knnVectors;
             COMMON::Dataset<std::uint8_t> m_knnDeleted;
             std::atomic<SizeType> m_knnCount{0};
@@ -465,7 +465,7 @@ namespace SPTAG
                 LayerReadLock lock(m_layerMutex, m_layerLockEnabled);
                 if (m_knnMode.load(std::memory_order_acquire))
                 {
-                    std::shared_lock<std::shared_mutex> knnLock(m_knnMutex);
+                    std::shared_lock<LayerMutex> knnLock(m_knnMutex);
                     return idx >= 0 && idx < m_knnCount.load(std::memory_order_acquire) && (*m_knnDeleted[idx]) == 0;
                 }
                 if (layer < m_extraSearchers.size()) return m_extraSearchers[layer]->ContainSample(idx); 
@@ -482,7 +482,7 @@ namespace SPTAG
                 std::shared_ptr<std::vector<std::uint64_t>> buffersize(new std::vector<std::uint64_t>);
                 if (m_knnMode.load(std::memory_order_acquire))
                 {
-                    std::shared_lock<std::shared_mutex> knnLock(m_knnMutex);
+                    std::shared_lock<LayerMutex> knnLock(m_knnMutex);
                     buffersize->push_back(m_knnVectors.BufferSize());
                     buffersize->push_back(m_knnDeleted.BufferSize());
                     return std::move(buffersize);

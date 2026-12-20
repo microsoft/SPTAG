@@ -166,7 +166,7 @@ namespace SPTAG
 					dst->RelaxedMono = true;
 					if (m_withVec && m_spannIndex->m_knnMode.load(std::memory_order_acquire))
 					{
-						std::shared_lock<std::shared_mutex> knnLock(m_spannIndex->m_knnMutex);
+						std::shared_lock<LayerMutex> knnLock(m_spannIndex->m_knnMutex);
 						if (match.VID >= 0 && match.VID < m_spannIndex->m_knnCount.load(std::memory_order_acquire))
 						{
 							ByteArray vec = ByteArray::Alloc(vecBytes);
