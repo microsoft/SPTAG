@@ -2469,7 +2469,15 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
 
         self.stats.split_num.fetch_add(1, Ordering::Relaxed);
 
-        if !disable_reassign {
+        let mixed_multi_replica = opts.replica_count >= 4
+            && self.parent.quantizer_ref().is_some()
+            && self.layer + 1 >= self.parent.extra_layer_count()
+            && self
+                .parent
+                .top_index()
+                .is_some_and(|top| top.get_quantizer().is_none());
+
+        if !disable_reassign && !mixed_multi_replica {
             self.collect_reassign(
                 ws,
                 &head_entry,
