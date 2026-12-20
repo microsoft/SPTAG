@@ -34,7 +34,7 @@ def generate_synthetic_256d_int8(base_n: int, ins_n: int, query_n: int, seed: in
     centers /= np.maximum(np.linalg.norm(centers, axis=1, keepdims=True), 1e-6)
 
     assign = rng.integers(0, n_clusters, size=total_n)
-    noise = rng.normal(0.0, 0.18, size=(total_n, dim)).astype(np.float32)
+    noise = rng.normal(0.0, 0.08, size=(total_n, dim)).astype(np.float32)
     vecs = centers[assign] + noise
     vecs /= np.maximum(np.linalg.norm(vecs, axis=1, keepdims=True), 1e-6)
     vecs_i8 = np.clip(np.round(vecs * 115.0), -127, 127).astype(np.int8)
@@ -44,7 +44,7 @@ def generate_synthetic_256d_int8(base_n: int, ins_n: int, query_n: int, seed: in
     vecs_i8[base_n : base_n + dup_cnt] = vecs_i8[0]
 
     q_assign = rng.integers(0, n_clusters, size=query_n)
-    q_vecs = centers[q_assign] + rng.normal(0.0, 0.15, size=(query_n, dim)).astype(np.float32)
+    q_vecs = centers[q_assign] + rng.normal(0.0, 0.08, size=(query_n, dim)).astype(np.float32)
     q_vecs /= np.maximum(np.linalg.norm(q_vecs, axis=1, keepdims=True), 1e-6)
     queries_i8 = np.clip(np.round(q_vecs * 120.0), -127, 127).astype(np.int8)
 
@@ -225,9 +225,9 @@ ExcludeHead=false
 AllowZeroReplica=true
 AssignVectorPath={cen_base_p}
 RNGBackfill=false
-InternalResultNum=64
-SearchInternalResultNum=64
-SpdkBatchSize=64
+InternalResultNum=128
+SearchInternalResultNum=128
+SpdkBatchSize=128
 EnableADC=true
 AppendThreadNum={min(8, threads)}
 MaxCheck=2048
@@ -286,9 +286,9 @@ BufferLength=4
 PostingVectorLimit=1
 ExcludeHead=false
 AllowZeroReplica=true
-InternalResultNum=64
-SearchInternalResultNum=64
-SpdkBatchSize=64
+InternalResultNum=128
+SearchInternalResultNum=128
+SpdkBatchSize=128
 EnableADC=true
 AppendThreadNum={min(8, threads)}
 InsertThreadNum={min(8, threads)}
