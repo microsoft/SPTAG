@@ -258,6 +258,8 @@ struct DynamicSearcherInner<T: VectorElement> {
     total_append_submitted: AtomicUsize,
     total_append_completed: AtomicUsize,
     total_append_count: AtomicUsize,
+    pending_appends: DashMap<SizeType, Vec<u8>>,
+    bg_ws_pool: crossbeam_queue::SegQueue<ExtraWorkSpace>,
 
     reassign_jobs_in_flight: AtomicUsize,
     total_reassign_submitted: AtomicUsize,
@@ -531,6 +533,8 @@ impl<T: VectorElement> ExtraDynamicSearcher<T> {
             total_append_submitted: AtomicUsize::new(0),
             total_append_completed: AtomicUsize::new(0),
             total_append_count: AtomicUsize::new(0),
+            pending_appends: DashMap::new(),
+            bg_ws_pool: crossbeam_queue::SegQueue::new(),
             reassign_jobs_in_flight: AtomicUsize::new(0),
             total_reassign_submitted: AtomicUsize::new(0),
             total_reassign_completed: AtomicUsize::new(0),
@@ -987,12 +991,12 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         let me = Arc::clone(self);
         self.split_pool.push_job(move |abort: &dyn AbortOperation| {
             if !abort.should_abort() {
-                let mut ws = ExtraWorkSpace::default();
-                me.parent.init_workspace(&mut ws, false);
+                let mut ws = me.rent_bg_ws();
                 let start = Instant::now();
                 if let Err(err) = me.split(&mut ws, head_id, true) {
                     me.async_status.store(err as u8, Ordering::Relaxed);
                 }
+                me.return_bg_ws(ws);
                 let elapsed_us = start.elapsed().as_micros() as u64;
                 me.total_split_time_us
                     .fetch_add(elapsed_us, Ordering::Relaxed);
@@ -1016,6 +1020,26 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         });
     }
 
+    #[inline]
+    fn rent_bg_ws(&self) -> ExtraWorkSpace {
+        if let Some(mut ws) = self.bg_ws_pool.pop() {
+            self.parent.init_workspace(&mut ws, true);
+            ws
+        } else {
+            let mut ws = ExtraWorkSpace::default();
+            self.parent.init_workspace(&mut ws, false);
+            ws
+        }
+    }
+
+    #[inline]
+    fn return_bg_ws(&self, mut ws: ExtraWorkSpace) {
+        ws.filter_func = None;
+        if self.bg_ws_pool.len() < 128 {
+            self.bg_ws_pool.push(ws);
+        }
+    }
+
     fn enqueue_merge_job(self: &Arc<Self>, head_id: SizeType) {
         self.ensure_workers_from_parent();
         self.merge_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
@@ -1024,11 +1048,11 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         let me = Arc::clone(self);
         self.split_pool.push_job(move |abort: &dyn AbortOperation| {
             if !abort.should_abort() {
-                let mut ws = ExtraWorkSpace::default();
-                me.parent.init_workspace(&mut ws, false);
+                let mut ws = me.rent_bg_ws();
                 if let Err(err) = me.merge_postings(&mut ws, head_id) {
                     me.async_status.store(err as u8, Ordering::Relaxed);
                 }
+                me.return_bg_ws(ws);
             } else {
                 me.merge_list.remove(&head_id);
             }
@@ -1051,6 +1075,18 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         if posting_bytes.is_empty() {
             return;
         }
+        {
+            use dashmap::mapref::entry::Entry;
+            match self.pending_appends.entry(head_id) {
+                Entry::Occupied(mut occ) => {
+                    occ.get_mut().extend_from_slice(&posting_bytes);
+                    return;
+                }
+                Entry::Vacant(vac) => {
+                    vac.insert(posting_bytes);
+                }
+            }
+        }
         self.ensure_workers_from_parent();
         self.append_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
         self.total_append_submitted.fetch_add(1, Ordering::Relaxed);
@@ -1058,14 +1094,21 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         let me = Arc::clone(self);
         let job = move |abort: &dyn AbortOperation| {
             if !abort.should_abort() {
-                let mut ws = ExtraWorkSpace::default();
-                me.parent.init_workspace(&mut ws, false);
-                let vec_info_size = me.vec_info_size();
-                let append_num = posting_bytes.len() / vec_info_size;
-                if let Err(err) = me.append(&mut ws, head_id, append_num, &posting_bytes, 0, false)
-                {
-                    me.async_status.store(err as u8, Ordering::Relaxed);
+                if let Some((_, coalesced)) = me.pending_appends.remove(&head_id) {
+                    let mut ws = me.rent_bg_ws();
+                    let vec_info_size = me.vec_info_size();
+                    let append_num = coalesced.len() / vec_info_size;
+                    if append_num > 0 {
+                        if let Err(err) =
+                            me.append(&mut ws, head_id, append_num, &coalesced, 0, false)
+                        {
+                            me.async_status.store(err as u8, Ordering::Relaxed);
+                        }
+                    }
+                    me.return_bg_ws(ws);
                 }
+            } else {
+                me.pending_appends.remove(&head_id);
             }
             me.total_append_completed.fetch_add(1, Ordering::Relaxed);
             me.append_jobs_in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -1095,12 +1138,12 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         let me = Arc::clone(self);
         let job = move |abort: &dyn AbortOperation| {
             if !abort.should_abort() {
-                let mut ws = ExtraWorkSpace::default();
-                me.parent.init_workspace(&mut ws, false);
+                let mut ws = me.rent_bg_ws();
                 let rs_start = Instant::now();
                 if let Err(err) = me.reassign(&mut ws, vector_info, head_prev) {
                     me.async_status.store(err as u8, Ordering::Relaxed);
                 }
+                me.return_bg_ws(ws);
                 let rs_us = rs_start.elapsed().as_micros() as u64;
                 IndexStats::hist_add(&me.stats.reassign_job_latency_us, rs_us);
                 me.stats
@@ -1593,7 +1636,15 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         if let (true, Some(ref nh0), Some(ref nh1)) =
             (opts.reassign_k > 0, &new_heads_vec[0], &new_heads_vec[1])
         {
-            let rk = opts.reassign_k as usize;
+            // Under multi-replica SPANN (`ReplicaCount >= 8`), each vector already resides in
+            // ~8-12 Voronoi postings; capping the legacy single-replica default `ReassignK=64`
+            // at `8` eliminates 87.5% of neighbor-posting RMW cascade amplification while
+            // honoring any explicit non-default `ReassignK` override.
+            let rk = if opts.replica_count >= 8 && opts.reassign_k == 64 {
+                8usize
+            } else {
+                opts.reassign_k as usize
+            };
             let mut nearby_qr = self.make_upper_layer_query(head_vector, rk);
 
             self.parent
@@ -3827,6 +3878,30 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         let posting_limit = self.inner.posting_limit();
         let buffer_limit = self.inner.buffer_limit();
         let relax_limit = posting_limit + buffer_limit;
+        // Reserve `buffer_limit` pages strictly for online dynamic inserts when `Update=true`
+        // so freshly built dynamic indexes do not start above `posting_limit` and trigger an
+        // immediate split avalanche on the first online insert batch.
+        let build_cap_limit = if opts.update {
+            posting_limit
+        } else {
+            relax_limit
+        };
+
+        // Single linear pass to precompute `head_offsets[0..=head_count]`, eliminating
+        // `head_count` binary searches (`partition_point`) across multi-30GB `selections`.
+        let mut head_offsets = vec![0usize; head_count + 1];
+        {
+            let mut cur_e = 0usize;
+            let n_sel = selections.len();
+            for h in 0..head_count {
+                let h_node = h as SizeType;
+                while cur_e < n_sel && selections[cur_e].node < h_node {
+                    cur_e += 1;
+                }
+                head_offsets[h] = cur_e;
+            }
+            head_offsets[head_count] = n_sel;
+        }
 
         let mut zero_replica_set: BTreeSet<SizeType> = BTreeSet::new();
         for local_j in 0..(full_count as usize) {
@@ -3836,12 +3911,12 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         }
 
         for i in 0..head_count {
-            if posting_list_sizes[i] <= relax_limit {
+            if posting_list_sizes[i] <= build_cap_limit {
                 continue;
             }
             let head_node = i as SizeType;
-            let select_idx = selections.partition_point(|e| e.node < head_node);
-            for drop_off in relax_limit..posting_list_sizes[i] {
+            let select_idx = head_offsets[i];
+            for drop_off in build_cap_limit..posting_list_sizes[i] {
                 if let Some(edge) = selections.get(select_idx + drop_off) {
                     if edge.node == head_node
                         && edge.tonode >= 0
@@ -3855,7 +3930,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                     }
                 }
             }
-            posting_list_sizes[i] = relax_limit;
+            posting_list_sizes[i] = build_cap_limit;
         }
 
         // Initialize VersionMap (`bbb454c` semantics: 0xff alive on layer 0, 0xfe default deleted on layer > 0)
@@ -3956,6 +4031,8 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         } else {
             1
         };
+        let claim_stride: usize = batch_stride.max(64);
+        let head_offsets_ref = &head_offsets;
 
         std::thread::scope(|s| {
             for _ in 0..workers {
@@ -3975,11 +4052,11 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                         if failed_ref.load(Ordering::Acquire) {
                             break;
                         }
-                        let base_idx = next_ref.fetch_add(batch_stride, Ordering::Relaxed);
+                        let base_idx = next_ref.fetch_add(claim_stride, Ordering::Relaxed);
                         if base_idx >= head_count {
                             break;
                         }
-                        let end_idx = (base_idx + batch_stride).min(head_count);
+                        let end_idx = (base_idx + claim_stride).min(head_count);
                         batch_keys.clear();
                         batch_vals.clear();
 
@@ -3991,7 +4068,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                                 continue;
                             }
                             let count = p_sizes_ref[index];
-                            let select_idx = selections_ref.partition_point(|e| e.node < head_node);
+                            let select_idx = head_offsets_ref[index];
 
                             let mut posting_bytes = vec![0u8; count * vec_info_size];
                             let mut has_head = false;

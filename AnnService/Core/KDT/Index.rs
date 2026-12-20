@@ -328,7 +328,8 @@ impl<T: VectorElement> KdtInner<T> {
             return;
         }
         let size_per_tree = self.trees.read().size_per_tree();
-        if end - size_per_tree < add_count_for_rebuild {
+        let min_rebuild_delta = add_count_for_rebuild.max(size_per_tree / 20);
+        if end - size_per_tree < min_rebuild_delta {
             return;
         }
         if self
