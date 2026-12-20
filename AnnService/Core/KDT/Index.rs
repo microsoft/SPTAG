@@ -1988,6 +1988,24 @@ impl<T: VectorElement> VectorIndex for KdtIndex<T> {
         Ok(())
     }
 
+    fn search_index_with_max_check(
+        &self,
+        query: &mut QueryResult,
+        max_check: i32,
+        search_deleted: bool,
+    ) -> SptagResult<()> {
+        if !self.is_ready() {
+            return Err(ErrorCode::EmptyIndex);
+        }
+        let mut ws = self.inner.rent_ws(query.result_num, None, max_check);
+        self.inner
+            .search_dispatch(query, &mut ws, search_deleted, None);
+        self.inner.workspace_pool.release(ws);
+        let n = query.result_num;
+        self.inner.populate_metadata(query, n);
+        Ok(())
+    }
+
     fn search_index_with_filter(
         &self,
         query: &mut QueryResult,

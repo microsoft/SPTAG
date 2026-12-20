@@ -438,13 +438,32 @@ impl<T: VectorElement> SharedIndexState<T> {
         to_layer: usize,
         ws_opt: Option<&mut ExtraWorkSpace>,
     ) -> SptagResult<()> {
+        self.search_head_index_internal_mc(query, to_layer, ws_opt, 0)
+    }
+
+    pub fn search_head_index_internal_mc(
+        &self,
+        query: &mut QueryResult,
+        to_layer: usize,
+        ws_opt: Option<&mut ExtraWorkSpace>,
+        max_check_override: i32,
+    ) -> SptagResult<()> {
         let top = self.current_numa_top().ok_or(ErrorCode::EmptyIndex)?;
         let opts_load = self.options.load();
-        let internal_num = opts_load.search_internal_result_num.max(1) as usize;
-        let head_beam = internal_num.max(opts_load.head_search_beam.max(0) as usize);
+        let num_extra_layers = self.extra_searchers.load().len();
+        let need_qt = to_layer < num_extra_layers;
+        let internal_num = if need_qt {
+            opts_load.search_internal_result_num.max(1) as usize
+        } else {
+            query.result_num.max(1)
+        };
+        let head_beam = if max_check_override > 0 && !need_qt {
+            internal_num
+        } else {
+            internal_num.max(opts_load.head_search_beam.max(0) as usize)
+        };
         let mixed_scale = opts_load.mixed_query_scale;
         let quantizer = self.quantizer.load();
-        let num_extra_layers = self.extra_searchers.load().len();
 
         let search_top_ref = |qr: &mut QueryResult,
                               quantizer: &Option<Arc<dyn IQuantizer>>,
@@ -452,9 +471,17 @@ impl<T: VectorElement> SharedIndexState<T> {
                               mixed_scale: f32,
                               need_qt: bool|
          -> SptagResult<()> {
-            search_top_index_mixed(top, qr, quantizer, head_beam, mixed_scale, 0.0, need_qt)
+            search_top_index_mixed_mc(
+                top,
+                qr,
+                quantizer,
+                head_beam,
+                mixed_scale,
+                0.0,
+                need_qt,
+                max_check_override,
+            )
         };
-        let need_qt = to_layer < num_extra_layers;
         if query.result_num >= internal_num {
             search_top_ref(query, &quantizer, head_beam, mixed_scale, need_qt)?;
             {
@@ -517,6 +544,36 @@ pub(crate) fn search_top_index_mixed(
     query_rng_factor: f32,
     need_quantized_target: bool,
 ) -> SptagResult<()> {
+    search_top_index_mixed_mc(
+        top,
+        query,
+        quantizer,
+        head_beam,
+        mixed_query_scale,
+        query_rng_factor,
+        need_quantized_target,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_top_index_mixed_mc(
+    top: &dyn VectorIndex,
+    query: &mut QueryResult,
+    quantizer: &Option<Arc<dyn IQuantizer>>,
+    head_beam: usize,
+    mixed_query_scale: f32,
+    query_rng_factor: f32,
+    need_quantized_target: bool,
+    max_check_override: i32,
+) -> SptagResult<()> {
+    let run_top_search = |qr: &mut QueryResult| -> SptagResult<()> {
+        if max_check_override > 0 {
+            top.search_index_with_max_check(qr, max_check_override, false)
+        } else {
+            top.search_index(qr, false)
+        }
+    };
     let eff_beam = if query_rng_factor > 0.0 {
         head_beam.max(query.result_num.saturating_mul(2))
     } else {
@@ -545,7 +602,7 @@ pub(crate) fn search_top_index_mixed(
             }
             let beam = query.result_num.max(eff_beam);
             let mut i8_qr = QueryResult::new(bytemuck::cast_slice(i8_slice), beam, false);
-            top.search_index(&mut i8_qr, false)?;
+            run_top_search(&mut i8_qr)?;
             let copy_n = query
                 .result_num
                 .min(query.results.len())
@@ -580,7 +637,7 @@ pub(crate) fn search_top_index_mixed(
             let has_q = quantizer.is_some();
             if beam <= query.result_num && !query.with_meta {
                 let prior_qt = query.quantized_target.take();
-                top.search_index(query, false)?;
+                run_top_search(query)?;
                 query.quantized_target = prior_qt;
                 if has_q {
                     let n = query.result_num.min(query.results.len());
@@ -593,7 +650,7 @@ pub(crate) fn search_top_index_mixed(
                 }
             } else {
                 let mut i8_qr = QueryResult::new(&query.target, beam, false);
-                top.search_index(&mut i8_qr, false)?;
+                run_top_search(&mut i8_qr)?;
                 let copy_n = query
                     .result_num
                     .min(query.results.len())
@@ -647,7 +704,7 @@ pub(crate) fn search_top_index_mixed(
         if top.get_quantizer().is_some() {
             beam_qr.quantized_target = query.quantized_target.clone();
         }
-        top.search_index(&mut beam_qr, false)?;
+        run_top_search(&mut beam_qr)?;
         let copy_n = query
             .result_num
             .min(query.results.len())
@@ -662,11 +719,11 @@ pub(crate) fn search_top_index_mixed(
         Ok(())
     } else if top.get_quantizer().is_none() && query.quantized_target.is_some() {
         let saved_qt = query.quantized_target.take();
-        let res = top.search_index(query, false);
+        let res = run_top_search(query);
         query.quantized_target = saved_qt;
         res
     } else {
-        top.search_index(query, false)
+        run_top_search(query)
     }
 }
 
@@ -1184,6 +1241,16 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
     ) -> SptagResult<()> {
         self.search_head_index_internal(query, to_layer, ws)
     }
+
+    fn search_head_index_with_max_check(
+        &self,
+        query: &mut QueryResult,
+        to_layer: usize,
+        ws: Option<&mut ExtraWorkSpace>,
+        max_check: i32,
+    ) -> SptagResult<()> {
+        self.search_head_index_internal_mc(query, to_layer, ws, max_check)
+    }
 }
 
 impl<T: VectorElement> SpannParentOps for WeakParentOps<T> {
@@ -1399,5 +1466,17 @@ impl<T: VectorElement> SpannParentOps for WeakParentOps<T> {
         self.upgrade()
             .ok_or(ErrorCode::EmptyIndex)?
             .search_head_index(query, to_layer, ws)
+    }
+
+    fn search_head_index_with_max_check(
+        &self,
+        query: &mut QueryResult,
+        to_layer: usize,
+        ws: Option<&mut ExtraWorkSpace>,
+        max_check: i32,
+    ) -> SptagResult<()> {
+        self.upgrade()
+            .ok_or(ErrorCode::EmptyIndex)?
+            .search_head_index_with_max_check(query, to_layer, ws, max_check)
     }
 }

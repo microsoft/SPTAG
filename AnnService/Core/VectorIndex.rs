@@ -314,6 +314,16 @@ pub trait VectorIndex: Send + Sync {
     fn delete_index_by_vectors(&self, vectors: &[u8], vector_num: SizeType) -> SptagResult<()>;
 
     fn search_index(&self, query: &mut QueryResult, search_deleted: bool) -> SptagResult<()>;
+
+    fn search_index_with_max_check(
+        &self,
+        query: &mut QueryResult,
+        _max_check: i32,
+        search_deleted: bool,
+    ) -> SptagResult<()> {
+        self.search_index(query, search_deleted)
+    }
+
     fn search_index_with_filter(
         &self,
         query: &mut QueryResult,

@@ -867,8 +867,20 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         check_head_id: SizeType,
     ) -> SptagResult<(bool, Vec<BasicResult>)> {
         let opts = self.parent.options_ref();
-        let cand_num = opts.internal_result_num.max(1) as usize;
         let max_replicas = opts.replica_count.max(1) as usize;
+        let is_bg_reassign = check_head_id >= 0 && raw_assign_vec.is_none();
+        let cand_num = if is_bg_reassign && max_replicas >= 8 {
+            (opts.internal_result_num.max(1) as usize)
+                .min(64)
+                .max(max_replicas)
+        } else {
+            opts.internal_result_num.max(1) as usize
+        };
+        let mc_override = if is_bg_reassign && max_replicas >= 8 {
+            opts.max_check.min(1024)
+        } else {
+            0
+        };
         let rng_factor = opts.rng_factor;
 
         let dist_method = opts.dist_calc_method;
@@ -886,7 +898,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         };
 
         self.parent
-            .search_head_index(&mut qr, self.layer + 1, Some(ws))?;
+            .search_head_index_with_max_check(&mut qr, self.layer + 1, Some(ws), mc_override)?;
 
         let mut selections: Vec<BasicResult> = Vec::with_capacity(max_replicas);
         let mut selected_vecs: Vec<Vec<u8>> = Vec::with_capacity(max_replicas);
@@ -3878,10 +3890,12 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         let posting_limit = self.inner.posting_limit();
         let buffer_limit = self.inner.buffer_limit();
         let relax_limit = posting_limit + buffer_limit;
-        // Reserve `buffer_limit` pages strictly for online dynamic inserts when `Update=true`
-        // so freshly built dynamic indexes do not start above `posting_limit` and trigger an
-        // immediate split avalanche on the first online insert batch.
-        let build_cap_limit = if opts.update {
+        // Use an 80% B-tree-style bulk-load fill factor when `Update=true && AllowZeroReplica=true`
+        // (and `posting_limit` when `Update=true`) so freshly built dynamic postings retain
+        // genuine in-page + `BufferLength` headroom instead of triggering a Day-1 split avalanche.
+        let build_cap_limit = if opts.update && opts.allow_zero_replica {
+            ((posting_limit * 4) / 5).max(2)
+        } else if opts.update {
             posting_limit
         } else {
             relax_limit
