@@ -48,16 +48,29 @@ def generate_synthetic_256d_int8(base_n: int, ins_n: int, query_n: int, seed: in
     q_vecs /= np.maximum(np.linalg.norm(q_vecs, axis=1, keepdims=True), 1e-6)
     queries_i8 = np.clip(np.round(q_vecs * 120.0), -127, 127).astype(np.int8)
 
-    # Exact InnerProduct Top-10 ground truth across total_n after all 5 batches, and initial base_n
+    # Build SPTAG phase-truth layout `[all_phase_ids (i32) | all_phase_dists (f32)]`
+    # for both 1-batch initial build and 5-batch incremental insert!
     q_i32 = queries_i8.astype(np.int32)
-    x_base = vecs_i8[:base_n].astype(np.int32)
-    dots_base = q_i32 @ x_base.T
-    top10_base = np.argpartition(-dots_base, 10, axis=1)[:, :10]
+    x_all = vecs_i8.astype(np.int32)
+    dots_all = q_i32 @ x_all.T
     row_idx = np.arange(query_n)[:, None]
-    order_b = np.argsort(-dots_base[row_idx, top10_base], axis=1)
-    gt_base = top10_base[row_idx, order_b].astype(np.int32)
 
-    return vecs_i8, queries_i8, gt_base
+    def top10_for_prefix(end_n: int):
+        sub = dots_all[:, :end_n]
+        part = np.argpartition(-sub, 10, axis=1)[:, :10]
+        order = np.argsort(-sub[row_idx, part], axis=1)
+        ids = part[row_idx, order].astype(np.int32)
+        dists = (16129.0 - sub[row_idx, ids].astype(np.float32)).astype(np.float32)
+        return ids, dists
+
+    ids0, dists0 = top10_for_prefix(base_n)
+    gt_base_bytes = (
+        struct.pack("<ii", 4 * query_n, 10)
+        + ids0.tobytes() + ids0.tobytes()
+        + dists0.tobytes() + dists0.tobytes()
+    )
+
+    return vecs_i8, queries_i8, gt_base_bytes, top10_for_prefix
 
 
 def main() -> None:
@@ -79,12 +92,26 @@ def main() -> None:
             raise SystemExit(f"Missing required release binary: {b}")
 
     w = args.work_dir.resolve()
+    if w.exists():
+        import shutil
+        shutil.rmtree(w)
     w.mkdir(parents=True, exist_ok=True)
     idx_dir = w / "idx"
     idx_dir.mkdir(parents=True, exist_ok=True)
 
-    vecs_i8, queries_i8, gt_base = generate_synthetic_256d_int8(
+    vecs_i8, queries_i8, gt_base_bytes, top10_for_prefix = generate_synthetic_256d_int8(
         args.base_vectors, args.insert_vectors, args.queries
+    )
+    per_b = args.insert_vectors // args.batches
+    phase_ids, phase_dists = [], []
+    for ph in range(args.batches + 1):
+        pids, pdists = top10_for_prefix(args.base_vectors + ph * per_b)
+        phase_ids.append(pids.tobytes())
+        phase_dists.append(pdists.tobytes())
+    gt_5b_bytes = (
+        struct.pack("<ii", 2 * (args.batches + 1) * args.queries, 10)
+        + b"".join(phase_ids)
+        + b"".join(phase_dists)
     )
     center = np.round(vecs_i8[: args.base_vectors].astype(np.float32).mean(axis=0)).astype(np.int16)
     centered_i8 = np.clip(vecs_i8.astype(np.int16) - center, -128, 127).astype(np.int8)
@@ -95,6 +122,7 @@ def main() -> None:
     q_i8_p = w / "queries_raw.i8bin"
     q_f32_p = w / "queries_unit.fbin"
     gt_base_p = w / "truth_base_k10.bin"
+    gt_5b_p = w / "truth_5b_k10.bin"
     b2_base_p = w / "b2_base.u8bin"
     model_p = w / "rabitq_b2_model.bin"
 
@@ -103,7 +131,8 @@ def main() -> None:
     write_default_bin(cen_all_p, centered_i8)
     write_default_bin(q_i8_p, queries_i8)
     write_default_bin(q_f32_p, (queries_i8.astype(np.float32) / np.float32(127.0)))
-    write_default_bin(gt_base_p, gt_base)
+    gt_base_p.write_bytes(gt_base_bytes)
+    gt_5b_p.write_bytes(gt_5b_bytes)
 
     threads = min(16, os.cpu_count() or 4)
     subprocess.run([
@@ -220,7 +249,7 @@ DisableCheckpoint=true
     ins_ini.write_text(f"""[Benchmark]
 VectorPath={cen_all_p}
 QueryPath={q_f32_p}
-TruthPath=none
+TruthPath={gt_5b_p}
 ForwardVectorPath={raw_all_p}
 RawQueryPath={q_i8_p}
 ForwardValueType=Int8
@@ -282,6 +311,9 @@ DisableCheckpoint=true
 
     i_out = json.loads(ins_json.read_text(encoding="utf-8"))
     b_map = i_out["results"]["benchmark1_insert"]
+    final_b = b_map[f"batch_{args.batches}"]
+    final_r2_key = next(k for k in final_b if k.endswith("_round2"))
+    final_recall = float(final_b[final_r2_key]["recall"]["recallAtK"])
     per_batch_vecs = args.insert_vectors / args.batches
     secs = [float(b_map[f"batch_{i}"]["insert timeSeconds"]) for i in range(1, args.batches + 1)]
     rates = [per_batch_vecs / max(s, 1e-6) for s in secs]
@@ -301,6 +333,7 @@ DisableCheckpoint=true
 
     metrics = {
         "initial_recall_at_10": round(init_recall, 4),
+        "final_recall_at_10": round(final_recall, 4),
         "aggregate_insert_vps": round(agg_vps, 2),
         "batch1_insert_vps": round(rates[0], 2),
         "steady_median_insert_vps": round(steady_vps, 2),

@@ -16,7 +16,14 @@
       "op": ">=",
       "value": 0.90,
       "severity": "hard",
-      "message": "Mixed Int8+RaBitQ 2-bit Recall@10 fell below 0.90"
+      "message": "Mixed Int8+RaBitQ 2-bit initial Recall@10 fell below 0.90"
+    },
+    {
+      "metric": "final_recall_at_10",
+      "op": ">=",
+      "value": 0.90,
+      "severity": "hard",
+      "message": "Mixed Int8+RaBitQ 2-bit post-5-batch incremental Recall@10 fell below 0.90"
     },
     {
       "metric": "head_growth_per_1k_inserts",
