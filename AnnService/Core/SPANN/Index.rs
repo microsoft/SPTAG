@@ -337,6 +337,7 @@ impl<T: VectorElement> SpannIndex<T> {
             });
         }
 
+        self.state.refresh_numa_top_replicas();
         self.state.ready.store(true, Ordering::Release);
         Ok(())
     }
@@ -543,6 +544,7 @@ impl<T: VectorElement> SpannIndex<T> {
         self.state.extra_searchers.store(Vec::new());
         self.state.dynamic_searchers.store(Vec::new());
         self.state.top_index.store(None);
+        self.state.numa_top_replicas.store(Vec::new());
 
         // Optional external global_id_path for layer 0
         let mut cur_local_to_global: Vec<SizeType> = Vec::new();
@@ -572,6 +574,7 @@ impl<T: VectorElement> SpannIndex<T> {
                 .options
                 .update(|og| set_layer_paths(og, layer));
             self.state.top_index.store(None);
+            self.state.numa_top_replicas.store(Vec::new());
 
             let build_res = if layer == 0 {
                 self.build_index_internal_layer(
@@ -661,6 +664,7 @@ impl<T: VectorElement> SpannIndex<T> {
             let _ = self.write_index_ini(Path::new(&final_opts.index_directory));
         }
 
+        self.state.refresh_numa_top_replicas();
         self.state.ready.store(true, Ordering::Release);
         Ok(())
     }
@@ -861,6 +865,9 @@ impl<T: VectorElement> SpannIndex<T> {
             if self.state.top_index.read().is_none() {
                 let head_folder = Path::new(&opts.index_directory).join(&opts.head_index_folder);
                 let loaded_top = load_mem_index_from_folder(&head_folder)?;
+                for (k, v) in self.state.top_parameters.read().iter() {
+                    let _ = loaded_top.set_parameter(k, v, None);
+                }
                 self.state.top_index.store(Some(loaded_top));
             }
             let top_idx = self
@@ -1113,26 +1120,24 @@ impl<T: VectorElement> SpannIndex<T> {
         if !self.state.ready.load(Ordering::Acquire) {
             return Err(ErrorCode::EmptyIndex);
         }
-        let top = self
-            .state
-            .top_index
-            .load()
-            .as_ref()
-            .ok_or(ErrorCode::EmptyIndex)?;
+        let top = self.state.current_numa_top().ok_or(ErrorCode::EmptyIndex)?;
         let opts_load = self.state.options.load();
         let internal_num = opts_load.search_internal_result_num.max(1) as usize;
         let head_beam = internal_num.max(opts_load.head_search_beam.max(0) as usize);
         let mixed_scale = opts_load.mixed_query_scale;
+        let query_rng = opts_load.query_rng_factor;
         let quantizer = self.state.quantizer.load();
 
         let search_start = Instant::now();
         if query.result_num >= internal_num {
             crate::Core::SPANN::shared_index_state::search_top_index_mixed(
-                top.as_ref(),
+                top,
                 query,
                 &quantizer,
                 head_beam,
                 mixed_scale,
+                query_rng,
+                true,
             )?;
             let head_end = Instant::now();
             if let Some(st) = stats.as_deref_mut() {
@@ -1164,11 +1169,13 @@ impl<T: VectorElement> SpannIndex<T> {
             let mut internal_qr = QueryResult::new(&query.target, internal_num, query.with_meta);
             internal_qr.quantized_target = query.quantized_target.clone();
             crate::Core::SPANN::shared_index_state::search_top_index_mixed(
-                top.as_ref(),
+                top,
                 &mut internal_qr,
                 &quantizer,
                 head_beam,
                 mixed_scale,
+                query_rng,
+                true,
             )?;
             let head_end = Instant::now();
             if let Some(st) = stats.as_deref_mut() {
@@ -1382,12 +1389,15 @@ impl<T: VectorElement> SpannIndex<T> {
             *self.state.meta_to_vec.write() = Some(HashMap::new());
         }
         if metadata.is_some() && self.state.metadata.read().is_none() {
-            let existing_sz = self.state.allocator.vector_size().max(0);
-            let mem_meta = MemMetadataSet::new();
-            for _ in 0..existing_sz {
-                mem_meta.add(&[]);
+            let _add_guard = self.state.allocator.lock_add();
+            if self.state.metadata.read().is_none() {
+                let existing_sz = self.state.allocator.vector_size().max(0);
+                let mem_meta = MemMetadataSet::from_raw_parts(
+                    Vec::new(),
+                    vec![0u64; (existing_sz as usize) + 1],
+                )?;
+                self.state.metadata.store(Some(Arc::new(mem_meta)));
             }
-            self.state.metadata.store(Some(Arc::new(mem_meta)));
         }
 
         let (begin, end) = {
@@ -1409,6 +1419,7 @@ impl<T: VectorElement> SpannIndex<T> {
         let vids: Vec<SizeType> = (begin..end).collect();
         let quantizer = self.state.quantizer.read().clone();
 
+        let mut assign_vs_opt: Option<BasicVectorSet> = None;
         let vector_set = if let Some(ref q) = quantizer {
             let sub_dim = q.num_subvectors();
             let sub_u = sub_dim.max(1) as usize;
@@ -1426,29 +1437,49 @@ impl<T: VectorElement> SpannIndex<T> {
                 && (dimension as usize) != rec_sz
             {
                 // Raw Int8 vectors passed into a mixed-precision / quantized Float SPANN index:
-                // convert each Int8 vector to Float32 and quantize into RaBitQ / PQ codes.
+                // keep exact Int8 vectors for lossless HeadIndex routing and quantize into RaBitQ / PQ codes in parallel.
                 let dim_u = dimension as usize;
                 let mut codes = vec![0u8; n * sub_u];
-                let mut f_row = vec![0.0_f32; dim_u];
-                for i in 0..n {
+                let encode_one = |i: usize, dst: &mut [u8]| {
                     let src = &data[i * dim_u..(i + 1) * dim_u];
+                    let mut stack_f = [0.0_f32; 1024];
+                    let mut heap_f: Vec<f32>;
+                    let f_row: &mut [f32] = if dim_u <= 1024 {
+                        &mut stack_f[..dim_u]
+                    } else {
+                        heap_f = vec![0.0_f32; dim_u];
+                        &mut heap_f[..]
+                    };
                     for d in 0..dim_u {
                         f_row[d] = ((src[d] as i8) as f32) / 127.0;
                     }
                     if method == DistCalcMethod::Cosine && !normalized {
                         let norm = f_row.iter().map(|&v| v * v).sum::<f32>().sqrt();
                         if norm > 0.0 {
-                            for v in &mut f_row {
+                            for v in f_row.iter_mut() {
                                 *v /= norm;
                             }
                         }
                     }
-                    q.quantize_vector(
-                        bytemuck::cast_slice(&f_row),
-                        &mut codes[i * sub_u..(i + 1) * sub_u],
-                        false,
-                    );
+                    q.quantize_vector(bytemuck::cast_slice(f_row), dst, false);
+                };
+                if n >= 8 {
+                    use rayon::prelude::*;
+                    codes
+                        .par_chunks_mut(sub_u)
+                        .enumerate()
+                        .for_each(|(i, dst)| encode_one(i, dst));
+                } else {
+                    for (i, dst) in codes.chunks_mut(sub_u).enumerate() {
+                        encode_one(i, dst);
+                    }
                 }
+                assign_vs_opt = Some(BasicVectorSet::from_bytes(
+                    data.to_vec(),
+                    VectorValueType::Int8,
+                    dimension,
+                    vector_num,
+                )?);
                 BasicVectorSet::from_bytes(codes, VectorValueType::UInt8, sub_dim, vector_num)?
             } else {
                 if data.len() < n * rec_sz {
@@ -1464,13 +1495,24 @@ impl<T: VectorElement> SpannIndex<T> {
                     raw_vs.normalize(threads);
                 }
                 let mut codes = vec![0u8; n * sub_u];
-                for i in 0..n {
-                    q.quantize_vector(
-                        raw_vs.get_vector(i as SizeType).unwrap(),
-                        &mut codes[i * sub_u..(i + 1) * sub_u],
-                        false,
-                    );
+                if n >= 8 {
+                    use rayon::prelude::*;
+                    codes
+                        .par_chunks_mut(sub_u)
+                        .enumerate()
+                        .for_each(|(i, dst)| {
+                            q.quantize_vector(raw_vs.get_vector(i as SizeType).unwrap(), dst, false);
+                        });
+                } else {
+                    for i in 0..n {
+                        q.quantize_vector(
+                            raw_vs.get_vector(i as SizeType).unwrap(),
+                            &mut codes[i * sub_u..(i + 1) * sub_u],
+                            false,
+                        );
+                    }
                 }
+                assign_vs_opt = Some(raw_vs);
                 BasicVectorSet::from_bytes(codes, VectorValueType::UInt8, sub_dim, vector_num)?
             }
         } else {
@@ -1496,7 +1538,8 @@ impl<T: VectorElement> SpannIndex<T> {
         let mut ws = self.state.rent_extra_workspace();
         ws.deduper.clear();
         ws.posting_ids.clear();
-        let res = layer0.add_index(&mut ws, &vector_set, begin, false);
+        let res =
+            layer0.add_index_with_assign(&mut ws, &vector_set, assign_vs_opt.as_ref(), begin, false);
         self.state.return_extra_workspace(ws);
         res?;
 
@@ -2079,6 +2122,7 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
         }
 
         self.state.top_index.store(Some(refined_top));
+        self.state.refresh_numa_top_replicas();
         if let Some(out_map) = old_to_new {
             *out_map = head_old_to_new;
         }
@@ -2160,7 +2204,11 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
         if let Some(sec) = section {
             if sec.eq_ignore_ascii_case("BuildHead") && !param.eq_ignore_ascii_case("isExecute") {
                 if let Some(top) = self.state.top_index.read().as_ref() {
-                    return top.set_parameter(param, value, None);
+                    let res = top.set_parameter(param, value, None);
+                    for rep in self.state.numa_top_replicas.load().iter().skip(1) {
+                        let _ = rep.set_parameter(param, value, None);
+                    }
+                    return res;
                 }
                 let mut tp = self.state.top_parameters.write();
                 if let Some(existing) = tp.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(param)) {
@@ -2187,6 +2235,9 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
             if let Some(top) = self.state.top_index.read().as_ref() {
                 let _ = top.set_parameter("MaxCheck", value, None);
             }
+            for rep in self.state.numa_top_replicas.load().iter().skip(1) {
+                let _ = rep.set_parameter("MaxCheck", value, None);
+            }
         }
         if param.eq_ignore_ascii_case("EnableADC") {
             let adc = self.state.options.read().enable_adc;
@@ -2195,6 +2246,9 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
             }
             if let Some(top) = self.state.top_index.read().as_ref() {
                 top.set_quantizer_adc(adc);
+            }
+            for rep in self.state.numa_top_replicas.load().iter().skip(1) {
+                rep.set_quantizer_adc(adc);
             }
         }
         Ok(())
@@ -2208,7 +2262,12 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
         self.state.quantizer.store(quantizer.clone());
         if let Some(top) = self.state.top_index.read().as_ref() {
             if top.get_vector_value_type() == VectorValueType::UInt8 {
-                top.set_quantizer(quantizer);
+                top.set_quantizer(quantizer.clone());
+            }
+        }
+        for rep in self.state.numa_top_replicas.load().iter().skip(1) {
+            if rep.get_vector_value_type() == VectorValueType::UInt8 {
+                rep.set_quantizer(quantizer.clone());
             }
         }
     }
@@ -2224,6 +2283,9 @@ impl<T: VectorElement> VectorIndex for SpannIndex<T> {
         }
         if let Some(top) = self.state.top_index.read().as_ref() {
             top.set_quantizer_adc(enable_adc);
+        }
+        for rep in self.state.numa_top_replicas.load().iter().skip(1) {
+            rep.set_quantizer_adc(enable_adc);
         }
     }
 

@@ -1047,6 +1047,26 @@ pub mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512bw")]
     pub(crate) unsafe fn l2_i8_ptr(px: *const u8, py: *const u8, len: usize) -> f32 {
+        if len <= 16_384 {
+            let mut acc32 = _mm512_setzero_si512();
+            let mut i = 0usize;
+            let end64 = len & !63;
+            while i < end64 {
+                let xlo = _mm512_cvtepi8_epi16(_mm256_loadu_si256(px.add(i) as *const __m256i));
+                let ylo = _mm512_cvtepi8_epi16(_mm256_loadu_si256(py.add(i) as *const __m256i));
+                let xhi =
+                    _mm512_cvtepi8_epi16(_mm256_loadu_si256(px.add(i + 32) as *const __m256i));
+                let yhi =
+                    _mm512_cvtepi8_epi16(_mm256_loadu_si256(py.add(i + 32) as *const __m256i));
+                let dlo = _mm512_sub_epi16(xlo, ylo);
+                let dhi = _mm512_sub_epi16(xhi, yhi);
+                acc32 = _mm512_add_epi32(acc32, _mm512_madd_epi16(dlo, dlo));
+                acc32 = _mm512_add_epi32(acc32, _mm512_madd_epi16(dhi, dhi));
+                i += 64;
+            }
+            return (_mm512_reduce_add_epi32(acc32) as f32)
+                + avx2::l2_i8_ptr(px.add(i), py.add(i), len - i);
+        }
         let mut diff512 = _mm512_setzero_ps();
         let mut i = 0usize;
         let end64 = len & !63;
@@ -1071,6 +1091,26 @@ pub mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512bw")]
     pub(crate) unsafe fn l2_u8_ptr(px: *const u8, py: *const u8, len: usize) -> f32 {
+        if len <= 16_384 {
+            let mut acc32 = _mm512_setzero_si512();
+            let mut i = 0usize;
+            let end64 = len & !63;
+            while i < end64 {
+                let xlo = _mm512_cvtepu8_epi16(_mm256_loadu_si256(px.add(i) as *const __m256i));
+                let ylo = _mm512_cvtepu8_epi16(_mm256_loadu_si256(py.add(i) as *const __m256i));
+                let xhi =
+                    _mm512_cvtepu8_epi16(_mm256_loadu_si256(px.add(i + 32) as *const __m256i));
+                let yhi =
+                    _mm512_cvtepu8_epi16(_mm256_loadu_si256(py.add(i + 32) as *const __m256i));
+                let dlo = _mm512_sub_epi16(xlo, ylo);
+                let dhi = _mm512_sub_epi16(xhi, yhi);
+                acc32 = _mm512_add_epi32(acc32, _mm512_madd_epi16(dlo, dlo));
+                acc32 = _mm512_add_epi32(acc32, _mm512_madd_epi16(dhi, dhi));
+                i += 64;
+            }
+            return (_mm512_reduce_add_epi32(acc32) as f32)
+                + avx2::l2_u8_ptr(px.add(i), py.add(i), len - i);
+        }
         let mut diff512 = _mm512_setzero_ps();
         let mut i = 0usize;
         let end64 = len & !63;
@@ -1286,6 +1326,121 @@ pub mod avx512 {
 }
 
 // ============================================================================
+// x86_64 AVX-512 VNNI (`avx512f + avx512bw + avx512vnni`) `VPDPBUSD` Kernels
+// ============================================================================
+#[cfg(target_arch = "x86_64")]
+pub mod avx512_vnni {
+    use super::*;
+    use std::arch::x86_64::*;
+
+    /// Exact `Int8` Cosine / InnerProduct distance (`16129.0 - dot(x, y)`) via `VPDPBUSD`:
+    /// `(x_k ^ 0x80) = (x_k as i32) + 128` in `[0, 255]`, so `sum(x_k * y_k) = sum(u_k * y_k) - 128 * sum(y_k)`.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+    pub(crate) unsafe fn cosine_i8_ptr(px: *const u8, py: *const u8, len: usize) -> f32 {
+        if len > 32_768 {
+            return avx512::cosine_i8_ptr(px, py, len);
+        }
+        let sign_bit = _mm512_set1_epi8(-128i8);
+        let ones_u8 = _mm512_set1_epi8(1);
+        let mut acc0 = _mm512_setzero_si512();
+        let mut acc1 = _mm512_setzero_si512();
+        let mut sum0 = _mm512_setzero_si512();
+        let mut sum1 = _mm512_setzero_si512();
+
+        let mut i = 0usize;
+        let end128 = len & !127;
+        while i < end128 {
+            let ux0 = _mm512_xor_si512(_mm512_loadu_si512(px.add(i) as *const __m512i), sign_bit);
+            let vy0 = _mm512_loadu_si512(py.add(i) as *const __m512i);
+            let ux1 = _mm512_xor_si512(
+                _mm512_loadu_si512(px.add(i + 64) as *const __m512i),
+                sign_bit,
+            );
+            let vy1 = _mm512_loadu_si512(py.add(i + 64) as *const __m512i);
+            acc0 = _mm512_dpbusd_epi32(acc0, ux0, vy0);
+            sum0 = _mm512_dpbusd_epi32(sum0, ones_u8, vy0);
+            acc1 = _mm512_dpbusd_epi32(acc1, ux1, vy1);
+            sum1 = _mm512_dpbusd_epi32(sum1, ones_u8, vy1);
+            i += 128;
+        }
+        let end64 = len & !63;
+        while i < end64 {
+            let ux0 = _mm512_xor_si512(_mm512_loadu_si512(px.add(i) as *const __m512i), sign_bit);
+            let vy0 = _mm512_loadu_si512(py.add(i) as *const __m512i);
+            acc0 = _mm512_dpbusd_epi32(acc0, ux0, vy0);
+            sum0 = _mm512_dpbusd_epi32(sum0, ones_u8, vy0);
+            i += 64;
+        }
+        let acc = _mm512_add_epi32(acc0, acc1);
+        let sum_y = _mm512_add_epi32(sum0, sum1);
+        let dot512 = _mm512_reduce_add_epi32(_mm512_sub_epi32(acc, _mm512_slli_epi32(sum_y, 7))) as f32;
+        if i == len {
+            BASE_SQ_I8 - dot512
+        } else {
+            avx2::cosine_i8_ptr(px.add(i), py.add(i), len - i) - dot512
+        }
+    }
+}
+
+/// Pre-prepared `256D Int8` query for single-pass `AVX-512 VNNI` (`VPDPBUSD`) graph traversal:
+/// precomputes `128 * sum(q_k)` once per query so each candidate `y` executes only 4 loads + 4 XORs + 4 `VPDPBUSD`s.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub struct PreparedCosineI8Query256 {
+    pub q_bytes: [u8; 256],
+    pub bias_dot: i32,
+}
+
+impl PreparedCosineI8Query256 {
+    #[inline]
+    pub fn from_i8_bytes(q: &[u8]) -> Option<Self> {
+        if q.len() != 256 {
+            return None;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if !cpu_features().has_avx512_vnni() {
+            return None;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            return None;
+        }
+        let mut q_bytes = [0u8; 256];
+        q_bytes.copy_from_slice(q);
+        let sum_q: i32 = q.iter().map(|&b| (b as i8) as i32).sum();
+        Some(Self {
+            q_bytes,
+            bias_dot: sum_q * 128,
+        })
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+    pub unsafe fn score_row_ptr(&self, py: *const u8) -> f32 {
+        use std::arch::x86_64::*;
+        let qp = self.q_bytes.as_ptr();
+        let sign_bit = _mm512_set1_epi8(-128i8);
+        let q0 = _mm512_load_si512(qp as *const __m512i);
+        let q1 = _mm512_load_si512(qp.add(64) as *const __m512i);
+        let q2 = _mm512_load_si512(qp.add(128) as *const __m512i);
+        let q3 = _mm512_load_si512(qp.add(192) as *const __m512i);
+
+        let u0 = _mm512_xor_si512(_mm512_loadu_si512(py as *const __m512i), sign_bit);
+        let u1 = _mm512_xor_si512(_mm512_loadu_si512(py.add(64) as *const __m512i), sign_bit);
+        let u2 = _mm512_xor_si512(_mm512_loadu_si512(py.add(128) as *const __m512i), sign_bit);
+        let u3 = _mm512_xor_si512(_mm512_loadu_si512(py.add(192) as *const __m512i), sign_bit);
+
+        let a0 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), u0, q0);
+        let a1 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), u1, q1);
+        let a2 = _mm512_dpbusd_epi32(a0, u2, q2);
+        let a3 = _mm512_dpbusd_epi32(a1, u3, q3);
+        let dot = _mm512_reduce_add_epi32(_mm512_add_epi32(a2, a3)) - self.bias_dot;
+        BASE_SQ_I8 - (dot as f32)
+    }
+}
+
+// ============================================================================
 // Generic & Raw-Bytes Runtime Dispatchers
 // ============================================================================
 fn undefined_distance<T: VectorElement>(_x: &[T], _y: &[T]) -> f32 {
@@ -1388,6 +1543,19 @@ fn dispatch_cosine_avx2<T: VectorElement>(x: &[T], y: &[T]) -> f32 {
 }
 
 #[cfg(target_arch = "x86_64")]
+fn dispatch_cosine_avx512_vnni<T: VectorElement>(x: &[T], y: &[T]) -> f32 {
+    debug_assert!(cpu_features().has_avx512_vnni());
+    let n = x.len().min(y.len());
+    unsafe {
+        if TypeId::of::<T>() == TypeId::of::<i8>() {
+            avx512_vnni::cosine_i8_ptr(x.as_ptr() as *const u8, y.as_ptr() as *const u8, n)
+        } else {
+            dispatch_cosine_avx512(x, y)
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 fn dispatch_cosine_avx512<T: VectorElement>(x: &[T], y: &[T]) -> f32 {
     debug_assert!(cpu_features().has_avx512());
     let n = x.len().min(y.len());
@@ -1431,6 +1599,9 @@ pub fn select_distance_fn<T: VectorElement>(method: DistCalcMethod) -> fn(&[T], 
             #[cfg(target_arch = "x86_64")]
             {
                 let f = cpu_features();
+                if TypeId::of::<T>() == TypeId::of::<i8>() && f.has_avx512_vnni() {
+                    return dispatch_cosine_avx512_vnni::<T>;
+                }
                 if f.has_avx512() {
                     return dispatch_cosine_avx512::<T>;
                 }
@@ -1485,6 +1656,12 @@ pub fn compute_distance_bytes(
     #[cfg(target_arch = "x86_64")]
     {
         let f = cpu_features();
+        if vt == VectorValueType::Int8
+            && matches!(method, DistCalcMethod::Cosine | DistCalcMethod::InnerProduct)
+            && f.has_avx512_vnni()
+        {
+            return unsafe { avx512_vnni::cosine_i8_ptr(px, py, n) };
+        }
         if f.has_avx512() {
             unsafe {
                 return match (vt, method) {
@@ -1604,6 +1781,12 @@ pub fn select_distance_bytes_fn(vt: VectorValueType, method: DistCalcMethod) -> 
     #[cfg(target_arch = "x86_64")]
     {
         let f = cpu_features();
+        if vt == VectorValueType::Int8
+            && matches!(method, DistCalcMethod::Cosine | DistCalcMethod::InnerProduct)
+            && f.has_avx512_vnni()
+        {
+            return avx512_vnni::cosine_i8_ptr;
+        }
         if f.has_avx512() {
             return match (vt, method) {
                 (VectorValueType::Int8, DistCalcMethod::L2) => avx512::l2_i8_ptr,

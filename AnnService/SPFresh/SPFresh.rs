@@ -783,7 +783,7 @@ fn run_incremental_update_impl(
     mode: SpfreshMode,
 ) -> SptagResult<SpfreshReport> {
     let opts = index.get_options();
-    let step = opts.step;
+    let step = opts.step as SizeType;
     if step <= 0 {
         return Err(ErrorCode::FailedParseValue);
     }
@@ -799,7 +799,7 @@ fn run_incremental_update_impl(
 
     let mut cur_count = index.get_num_samples().max(0);
     let target_end = if opts.end_vector_num != -1 {
-        opts.end_vector_num.min(vector_set.count())
+        (opts.end_vector_num as SizeType).min(vector_set.count())
     } else {
         vector_set.count()
     };
@@ -1282,7 +1282,7 @@ pub fn steady_state_update(index: &Arc<dyn SpannIndexOps>) -> SptagResult<Spfres
                 let query_ref = &query_set;
                 let opts_ref = &opts;
                 let sw_ref = &sw;
-                let sampling = opts.sampling.max(1);
+                let sampling = opts.sampling.max(1) as SizeType;
                 let sample_size = (update_size / sampling).max(1);
                 let mut next_sample_point = sample_size + update_size * (day as SizeType);
 

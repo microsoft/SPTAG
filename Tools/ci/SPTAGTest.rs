@@ -1165,25 +1165,28 @@ fn run_benchmark_typed<T: VectorElement>(
         .get_parameter::<usize>("Benchmark", "SearchK", default_search_k)
         .max(top_k);
     let vec_load_type = if quantizer_opt.is_some() {
-        // Probe header cols: if equal to quantizer.num_subvectors(), VectorPath holds pre-encoded UInt8 codes!
-        let mut is_encoded = false;
+        // Probe header cols & file size: detect pre-encoded UInt8 codes or raw 1-byte Int8 inputs!
+        let mut detected = T::VALUE_TYPE;
         if let Ok(mut f) = File::open(&vector_path) {
             use std::io::Read;
+            let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
             let mut hdr = [0u8; 8];
             if f.read_exact(&mut hdr).is_ok() {
+                let rows = i32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]).max(0) as u64;
                 let cols = i32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
                 if let Some(ref q) = quantizer_opt {
                     if cols == q.num_subvectors() && cols != dimension {
-                        is_encoded = true;
+                        detected = VectorValueType::UInt8;
+                    } else if cols == dimension
+                        && rows > 0
+                        && file_len == 8 + rows * (cols.max(0) as u64)
+                    {
+                        detected = VectorValueType::Int8;
                     }
                 }
             }
         }
-        if is_encoded {
-            VectorValueType::UInt8
-        } else {
-            T::VALUE_TYPE
-        }
+        detected
     } else {
         T::VALUE_TYPE
     };

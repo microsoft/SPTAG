@@ -273,6 +273,8 @@ pub struct Options {
     pub rng_backfill: bool,
     pub head_search_beam: i32,
     pub mixed_query_scale: f32,
+    pub rabitq_lcb_weight: f32,
+    pub query_rng_factor: f32,
 }
 
 impl Default for Options {
@@ -463,6 +465,8 @@ impl Default for Options {
             rng_backfill: false,
             head_search_beam: 0,
             mixed_query_scale: 0.0,
+            rabitq_lcb_weight: 0.0,
+            query_rng_factor: 0.0,
         }
     }
 }
@@ -1210,6 +1214,16 @@ impl Options {
                         self.mixed_query_scale = v;
                     }
                 }
+                "rabitqlcbweight" => {
+                    if let Ok(v) = val.parse() {
+                        self.rabitq_lcb_weight = v;
+                    }
+                }
+                "queryrngfactor" => {
+                    if let Ok(v) = val.parse() {
+                        self.query_rng_factor = v;
+                    }
+                }
                 _ => {}
             },
             _ => {}
@@ -1367,6 +1381,8 @@ impl Options {
                 "rngbackfill" => self.rng_backfill.to_string(),
                 "headsearchbeam" => self.head_search_beam.to_string(),
                 "mixedqueryscale" => self.mixed_query_scale.to_string(),
+                "rabitqlcbweight" => self.rabitq_lcb_weight.to_string(),
+                "queryrngfactor" => self.query_rng_factor.to_string(),
                 _ => String::new(),
             },
             _ => String::new(),
@@ -1543,6 +1559,14 @@ impl Options {
         }
         if self.mixed_query_scale > 0.0 {
             writeln!(out, "MixedQueryScale={}", self.mixed_query_scale)
+                .map_err(|_| ErrorCode::DiskIOFail)?;
+        }
+        if self.rabitq_lcb_weight != 0.0 {
+            writeln!(out, "RabitqLcbWeight={}", self.rabitq_lcb_weight)
+                .map_err(|_| ErrorCode::DiskIOFail)?;
+        }
+        if self.query_rng_factor > 0.0 {
+            writeln!(out, "QueryRngFactor={}", self.query_rng_factor)
                 .map_err(|_| ErrorCode::DiskIOFail)?;
         }
         Ok(())

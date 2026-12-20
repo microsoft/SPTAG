@@ -21,6 +21,7 @@ pub struct CpuFeatures {
     pub avx512f: bool,
     pub avx512bw: bool,
     pub avx512dq: bool,
+    pub avx512vnni: bool,
     pub avx512vpopcntdq: bool,
 }
 
@@ -38,6 +39,7 @@ impl CpuFeatures {
                 avx512f: std::arch::is_x86_feature_detected!("avx512f"),
                 avx512bw: std::arch::is_x86_feature_detected!("avx512bw"),
                 avx512dq: std::arch::is_x86_feature_detected!("avx512dq"),
+                avx512vnni: std::arch::is_x86_feature_detected!("avx512vnni"),
                 avx512vpopcntdq: std::arch::is_x86_feature_detected!("avx512vpopcntdq"),
             }
         }
@@ -52,6 +54,7 @@ impl CpuFeatures {
                 avx512f: false,
                 avx512bw: false,
                 avx512dq: false,
+                avx512vnni: false,
                 avx512vpopcntdq: false,
             }
         }
@@ -71,6 +74,12 @@ impl CpuFeatures {
     #[inline]
     pub const fn has_avx512(&self) -> bool {
         self.avx512f && self.avx512bw
+    }
+
+    /// Checks `avx512f` + `avx512bw` + `avx512vnni` for 512-bit `VPDPBUSD` `Int8` inner-product kernels.
+    #[inline]
+    pub const fn has_avx512_vnni(&self) -> bool {
+        self.avx512f && self.avx512bw && self.avx512vnni
     }
 
     /// Checks `avx512f` + `avx512bw` + `avx512dq` matching `rabitqlib::cpu::has_avx512_core`.

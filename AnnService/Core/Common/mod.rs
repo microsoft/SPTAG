@@ -24,6 +24,8 @@ pub mod labelset;
 pub mod local_version_map;
 #[path = "NeighborhoodGraph.rs"]
 pub mod neighborhood_graph;
+#[path = "NumaUtils.rs"]
+pub mod numa_utils;
 #[path = "OPQQuantizer.rs"]
 pub mod opq_quantizer;
 #[path = "PQQuantizer.rs"]
@@ -57,7 +59,8 @@ pub use dataset::{Dataset, DatasetFastView};
 pub use distance_utils::{
     compute_cosine_distance, compute_distance, compute_distance_bytes, compute_l2_distance,
     convert_cosine_similarity_to_distance, convert_distance_back_to_cosine_similarity,
-    select_distance_bytes_fn, select_distance_fn, DistanceFn, RawBytesDistanceFn,
+    select_distance_bytes_fn, select_distance_fn, DistanceFn, PreparedCosineI8Query256,
+    RawBytesDistanceFn,
 };
 pub use fine_grained_lock::{CachePadded, FineGrainedLock, FineGrainedRWLock, ReadMostly};
 pub use instruction_utils::{cpu_features, CpuFeatures, InstructionSet, SimdLevel};

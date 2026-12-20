@@ -80,6 +80,17 @@ pub trait SpannParentOps: Send + Sync {
         to_layer: usize,
         ws: Option<&mut ExtraWorkSpace>,
     ) -> SptagResult<()>;
+
+    fn search_head_index_with_max_check(
+        &self,
+        query: &mut QueryResult,
+        to_layer: usize,
+        ws: Option<&mut ExtraWorkSpace>,
+        max_check: i32,
+    ) -> SptagResult<()> {
+        let _ = max_check;
+        self.search_head_index(query, to_layer, ws)
+    }
 }
 
 /// Rust port of `SPTAG::SPANN::IExtraSearcher`.
@@ -146,6 +157,18 @@ pub trait IExtraSearcher: Send + Sync {
         _disable_split: bool,
     ) -> SptagResult<()> {
         Err(ErrorCode::Undefined)
+    }
+
+    fn add_index_with_assign(
+        &self,
+        ws: &mut ExtraWorkSpace,
+        vector_set: &BasicVectorSet,
+        assign_vectors: Option<&BasicVectorSet>,
+        begin: SizeType,
+        disable_split: bool,
+    ) -> SptagResult<()> {
+        let _ = assign_vectors;
+        self.add_index(ws, vector_set, begin, disable_split)
     }
 
     fn delete_index(&self, _id: SizeType) -> SptagResult<()> {

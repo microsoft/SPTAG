@@ -105,6 +105,29 @@ impl LabelSet {
         self.inner.read().rows
     }
 
+    pub fn clone_snapshot(&self) -> Self {
+        let g = self.inner.read();
+        let mut new_blocks = Vec::with_capacity(g.blocks.len());
+        for blk in &g.blocks {
+            let mut nb = Vec::with_capacity(blk.len());
+            for cell in blk.iter() {
+                nb.push(AtomicI8::new(cell.load(Ordering::Acquire)));
+            }
+            new_blocks.push(nb.into_boxed_slice());
+        }
+        Self {
+            inserted: AtomicUsize::new(self.inserted.load(Ordering::Acquire)),
+            inner: RwLock::new(LabelSetInner {
+                rows: g.rows,
+                max_rows: g.max_rows,
+                block_ex: g.block_ex,
+                block_mask: g.block_mask,
+                blocks: new_blocks,
+                invalid_behavior: g.invalid_behavior,
+            }),
+        }
+    }
+
     pub fn set_r(&self, num: SizeType) {
         let mut g = self.inner.write();
         let target = num.max(0);

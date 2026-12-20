@@ -33,6 +33,17 @@ pub trait IQuantizer: Send + Sync {
         None
     }
 
+    /// Decodes `stored_code` into an isometric `f32` clustering space of dimension
+    /// `isometric_clustering_dim()` (avoiding orthogonal inverse-rotation matrix multiplies
+    /// during 2-means posting splits when `R^T * R = I`).
+    fn decode_for_isometric_clustering(&self, _stored_code: &[u8], _out: &mut [f32]) -> bool {
+        false
+    }
+
+    fn isometric_clustering_dim(&self) -> DimensionType {
+        0
+    }
+
     fn reconstruct_vector(&self, qvec: &[u8], vec_out: &mut [u8]);
     fn reconstruct_size(&self) -> usize;
     fn reconstruct_dim(&self) -> DimensionType;
@@ -303,6 +314,16 @@ pub trait VectorIndex: Send + Sync {
     fn delete_index_by_vectors(&self, vectors: &[u8], vector_num: SizeType) -> SptagResult<()>;
 
     fn search_index(&self, query: &mut QueryResult, search_deleted: bool) -> SptagResult<()>;
+
+    fn search_index_with_max_check(
+        &self,
+        query: &mut QueryResult,
+        _max_check: i32,
+        search_deleted: bool,
+    ) -> SptagResult<()> {
+        self.search_index(query, search_deleted)
+    }
+
     fn search_index_with_filter(
         &self,
         query: &mut QueryResult,
@@ -325,6 +346,48 @@ pub trait VectorIndex: Send + Sync {
     }
 
     fn get_sample_bytes(&self, idx: SizeType) -> Option<Vec<u8>>;
+
+    /// Zero-copy raw pointer and byte length of stored sample `idx` (`0` heap allocations).
+    /// Callers must only dereference the returned pointer while `self` remains alive without storage replacement.
+    fn raw_sample_ptr(&self, _idx: SizeType) -> Option<(*const u8, usize)> {
+        None
+    }
+
+    /// Approximate in-memory footprint in bytes (`vectors + graph + trees`) for NUMA replica budgeting.
+    fn estimated_memory_bytes(&self) -> usize {
+        0
+    }
+
+    /// Allocates an uncontended per-worker `WorkSpace` configured for `result_num` candidates.
+    fn create_search_workspace(
+        &self,
+        _result_num: usize,
+    ) -> Option<Box<crate::Core::Common::workspace::WorkSpace>> {
+        None
+    }
+
+    /// Searches using a caller-owned `WorkSpace` (zero `WorkSpacePool` atomic CAS contention).
+    fn search_with_workspace(
+        &self,
+        query: &mut QueryResult,
+        _ws: &mut crate::Core::Common::workspace::WorkSpace,
+        search_deleted: bool,
+    ) -> SptagResult<()> {
+        self.search_index(query, search_deleted)
+    }
+
+    /// Creates a deep read-local replica bound to physical NUMA `node_id` (`MPOL_PREFERRED` + `MADV_HUGEPAGE`).
+    fn clone_for_numa_node(&self, _node_id: usize) -> Option<Arc<dyn VectorIndex>> {
+        None
+    }
+
+    fn diversify_candidates(
+        &self,
+        _candidates: &mut [BasicResult],
+        _target_count: usize,
+        _rng_factor: f32,
+    ) {
+    }
     fn contain_sample(&self, idx: SizeType) -> bool;
     fn need_refine(&self) -> bool;
     fn refine_index(&self, old_to_new: Option<&mut Vec<SizeType>>) -> SptagResult<Arc<dyn VectorIndex>>;

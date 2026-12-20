@@ -935,3 +935,105 @@ fn test_pq_and_opq_inner_product_and_accurate_distance() {
     let acc_kdt = kdt.accurate_distance(bytemuck::cast_slice(&x), bytemuck::cast_slice(&y));
     assert!((acc_kdt - 0.5).abs() < 1e-5, "KDT IP accurate_distance={acc_kdt}");
 }
+
+#[test]
+fn test_numa_clone_workspace_and_256d_i8_approximate_rng() {
+    use sptag::Core::Common::neighborhood_graph::approximate_rng_with_options;
+
+    let dim = 256usize;
+    let n_heads = 160usize;
+    let n_base = 600usize;
+    let mut all_i8 = vec![0i8; (n_heads + n_base) * dim];
+    for i in 0..(n_heads + n_base) {
+        for d in 0..dim {
+            all_i8[i * dim + d] = ((((i * 31 + d * 17) % 241) as i32) - 120) as i8;
+        }
+    }
+    let head_bytes: &[u8] = bytemuck::cast_slice(&all_i8[..n_heads * dim]);
+    let base_bytes: &[u8] = bytemuck::cast_slice(&all_i8[n_heads * dim..]);
+
+    for algo in [IndexAlgoType::BKT, IndexAlgoType::KDT] {
+        let idx = create_instance(algo, VectorValueType::Int8).unwrap();
+        idx.set_parameter("DistCalcMethod", "InnerProduct", None).unwrap();
+        idx.set_parameter("NeighborhoodSize", "16", None).unwrap();
+        idx.set_parameter("TPTNumber", "2", None).unwrap();
+        idx.set_parameter("MaxCheck", "128", None).unwrap();
+        idx.build_index(head_bytes, n_heads as SizeType, dim as DimensionType, false)
+            .unwrap();
+
+        let add_row = &base_bytes[..dim];
+        idx.add_index(add_row, 1, dim as DimensionType, None, false, false)
+            .unwrap();
+        idx.delete_index_by_id(5).unwrap();
+
+        // Verify raw_sample_ptr matches get_sample_bytes across base and incremental blocks
+        for vid in [0 as SizeType, 7, (n_heads as SizeType)] {
+            let owned = idx.get_sample_bytes(vid).unwrap();
+            let (ptr, len) = idx.raw_sample_ptr(vid).unwrap();
+            let raw_slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+            assert_eq!(raw_slice, owned.as_slice());
+        }
+
+        // Verify clone_for_numa_node + search_with_workspace produce bit-identical results
+        let replica = idx.clone_for_numa_node(0).unwrap();
+        assert_eq!(replica.get_num_samples(), idx.get_num_samples());
+        assert!(!replica.contain_sample(5));
+
+        let mut ws = replica.create_search_workspace(16).unwrap();
+        for q_i in 0..16 {
+            let q = &base_bytes[q_i * dim..(q_i + 1) * dim];
+            let mut qr_orig = QueryResult::new(q, 16, false);
+            let mut qr_rep = QueryResult::new(q, 16, false);
+            idx.search_index(&mut qr_orig, false).unwrap();
+            replica.search_with_workspace(&mut qr_rep, &mut ws, false).unwrap();
+            for k in 0..16 {
+                assert_eq!(qr_orig.results[k].vid, qr_rep.results[k].vid);
+                assert_eq!(
+                    qr_orig.results[k].dist.to_bits(),
+                    qr_rep.results[k].dist.to_bits()
+                );
+            }
+        }
+
+        // Verify 256D Int8 VNNI + CHUNK=256 multi-threaded approximate_rng_with_options matches 1T
+        for backfill in [false, true] {
+            let mut sel_1t = vec![Edge::default(); n_base * 8];
+            let mut sel_4t = vec![Edge::default(); n_base * 8];
+            approximate_rng_with_options(
+                idx.as_ref(),
+                base_bytes,
+                n_base as SizeType,
+                dim,
+                &HashSet::new(),
+                32,
+                &mut sel_1t,
+                8,
+                1,
+                1.0,
+                backfill,
+            );
+            approximate_rng_with_options(
+                replica.as_ref(),
+                base_bytes,
+                n_base as SizeType,
+                dim,
+                &HashSet::new(),
+                32,
+                &mut sel_4t,
+                8,
+                4,
+                1.0,
+                backfill,
+            );
+            for (e1, e2) in sel_1t.iter().zip(sel_4t.iter()) {
+                assert_eq!(e1.node, e2.node, "node mismatch (algo={algo:?}, backfill={backfill})");
+                assert_eq!(
+                    e1.distance.to_bits(),
+                    e2.distance.to_bits(),
+                    "dist mismatch (algo={algo:?}, backfill={backfill})"
+                );
+            }
+        }
+    }
+}
+

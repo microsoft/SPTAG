@@ -201,6 +201,16 @@ impl NeighborhoodGraph {
         ng
     }
 
+    pub fn clone_for_numa_node(&self, node_id: usize) -> Self {
+        let cfg = self.config.read().clone();
+        Self {
+            graph_data: self.graph_data.clone_for_numa_node(node_id),
+            data_update_lock: FineGrainedLock::new(),
+            neighborhood_size: AtomicI32::new(self.neighborhood_size()),
+            config: ReadMostly::new(cfg),
+        }
+    }
+
     #[inline]
     pub fn neighborhood_size(&self) -> DimensionType {
         self.neighborhood_size.load(Ordering::Acquire)
@@ -1421,95 +1431,276 @@ pub fn approximate_rng_with_options(
     let quantizer = head_index.get_quantizer();
     let needs_raw = head_index.get_index_algo_type() == crate::Core::IndexAlgoType::KDT;
     let dist_method = head_index.get_dist_calc_method();
+    let head_vt = head_index.get_vector_value_type();
+    let head_feat_dim = head_index.get_feature_dim().max(0) as usize;
+    let raw_dist_fn = crate::Core::Common::select_distance_bytes_fn(head_vt, dist_method);
+    let use_vnni_256 = quantizer.is_none()
+        && head_vt == VectorValueType::Int8
+        && head_feat_dim == 256
+        && dist_method != crate::Core::DistCalcMethod::L2;
     let sel_ptr_usize = selections.as_mut_ptr() as usize;
 
+    // Build per-NUMA-socket local `HeadIndex` replicas when multi-socket & sufficient RAM is available,
+    // eliminating 100% of cross-socket UPI reads across all `workers` build threads.
+    let topo = crate::Core::Common::numa_utils::NumaTopology::get();
+    let head_mem = head_index.estimated_memory_bytes();
+    let numa_replicas: Vec<Arc<dyn VectorIndex>> = if topo.is_multi_node()
+        && workers >= topo.num_nodes()
+        && head_mem >= 16 * 1024 * 1024
+        && crate::Core::Common::numa_utils::should_replicate_head_across_numa(
+            head_mem,
+            topo.num_nodes(),
+            8usize << 30,
+        ) {
+        let n_nodes = topo.num_nodes();
+        let mut built: Vec<Option<Arc<dyn VectorIndex>>> = vec![None; n_nodes];
+        std::thread::scope(|rs| {
+            for (ni, slot) in built.iter_mut().enumerate() {
+                rs.spawn(move || {
+                    let _ = topo.pin_current_thread_to_node(ni);
+                    let os_nid = topo.node_id_at(ni);
+                    *slot = head_index.clone_for_numa_node(os_nid);
+                });
+            }
+        });
+        if built.iter().all(|s| s.is_some()) {
+            built.into_iter().map(|s| s.unwrap()).collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    const CHUNK_SIZE: usize = 256;
+
     std::thread::scope(|s| {
-        for _ in 0..workers {
+        for worker_idx in 0..workers {
             let next_ref = &next_full_id;
             let q_ref = quantizer.clone();
-            s.spawn(move || loop {
-                let full_id = next_ref.fetch_add(1, Ordering::Relaxed);
-                if full_id >= total {
-                    break;
-                }
-                if except_ids.contains(&(full_id as SizeType)) {
-                    continue;
-                }
-                let raw_slice =
-                    &full_vectors[full_id * vector_stride_bytes..(full_id + 1) * vector_stride_bytes];
-
-                let mut result_set = if let Some(q) = &q_ref {
-                    make_query_from_stored_code(raw_slice, candidate_num, false, q, needs_raw)
+            let reps_ref = &numa_replicas;
+            s.spawn(move || {
+                let my_head: &dyn VectorIndex = if !reps_ref.is_empty() {
+                    let node_idx = worker_idx % reps_ref.len();
+                    let _ = topo.pin_current_thread_to_node(node_idx);
+                    reps_ref[node_idx].as_ref()
                 } else {
-                    QueryResult::new(raw_slice, candidate_num, false)
+                    head_index
                 };
 
-                if head_index.search_index(&mut result_set, false).is_err() {
-                    continue;
-                }
-
-                let mut accepted: Vec<(SizeType, f32, Vec<u8>, bool)> =
+                let mut ws_opt = my_head.create_search_workspace(candidate_num);
+                let mut reusable_qr =
+                    QueryResult::new(&vec![0u8; vector_stride_bytes.max(1)], candidate_num, false);
+                let mut accepted_raw: Vec<(SizeType, f32, *const u8, bool)> =
                     Vec::with_capacity(replica_count);
-                for cand in result_set.results.iter().take(candidate_num) {
-                    if accepted.len() >= replica_count || cand.vid == -1 {
+                let mut accepted_owned: Vec<(SizeType, f32, Vec<u8>, bool)> =
+                    Vec::with_capacity(replica_count);
+
+                loop {
+                    let chunk_start = next_ref.fetch_add(CHUNK_SIZE, Ordering::Relaxed);
+                    if chunk_start >= total {
                         break;
                     }
-                    let Some(cand_stored) = head_index.get_sample_bytes(cand.vid) else {
-                        continue;
-                    };
-                    let is_self = cand_stored.as_slice() == raw_slice;
-                    let mut ok = true;
-                    if !accepted.is_empty() && !is_self {
-                        let cand_prep = if accepted.len() >= 2 {
-                            q_ref
-                                .as_ref()
-                                .and_then(|q| q.prepare_stored_code_query(&cand_stored))
+                    let chunk_end = (chunk_start + CHUNK_SIZE).min(total);
+
+                    for full_id in chunk_start..chunk_end {
+                        if except_ids.contains(&(full_id as SizeType)) {
+                            continue;
+                        }
+                        let raw_slice = &full_vectors
+                            [full_id * vector_stride_bytes..(full_id + 1) * vector_stride_bytes];
+
+                        if let Some(q) = &q_ref {
+                            reusable_qr = make_query_from_stored_code(
+                                raw_slice,
+                                candidate_num,
+                                false,
+                                q,
+                                needs_raw,
+                            );
                         } else {
-                            None
+                            reusable_qr.target.resize(vector_stride_bytes, 0);
+                            reusable_qr.target.copy_from_slice(raw_slice);
+                            reusable_qr.quantized_target = None;
+                            reusable_qr.result_num = candidate_num;
+                            reusable_qr.with_meta = false;
+                            reusable_qr.reset();
+                        }
+
+                        let search_ok = if let Some(ref mut ws) = ws_opt {
+                            my_head
+                                .search_with_workspace(&mut reusable_qr, ws, false)
+                                .is_ok()
+                        } else {
+                            my_head.search_index(&mut reusable_qr, false).is_ok()
                         };
-                        for (_, _, prev_stored, prev_is_self) in &accepted {
-                            if *prev_is_self {
-                                continue;
-                            }
-                            let nn_dist = match (&q_ref, &cand_prep) {
-                                (Some(q), Some(prep)) => match dist_method {
-                                    crate::Core::DistCalcMethod::L2 => {
-                                        q.l2_distance(prep, prev_stored)
+                        if !search_ok {
+                            continue;
+                        }
+
+                        if q_ref.is_none() && head_feat_dim > 0 {
+                            accepted_raw.clear();
+                            let cand_len = candidate_num.min(reusable_qr.results.len());
+                            for ci in 0..cand_len {
+                                if accepted_raw.len() >= replica_count {
+                                    break;
+                                }
+                                let cand = &reusable_qr.results[ci];
+                                if cand.vid == -1 {
+                                    break;
+                                }
+                                if ci + 4 < cand_len {
+                                    let pf_vid = reusable_qr.results[ci + 4].vid;
+                                    if pf_vid >= 0 {
+                                        if let Some((pf_ptr, pf_bytes)) =
+                                            my_head.raw_sample_ptr(pf_vid)
+                                        {
+                                            unsafe {
+                                                crate::Core::Common::DatasetFastView::<u8>::prefetch_ptr_lines(
+                                                    pf_ptr,
+                                                    pf_bytes,
+                                                );
+                                            }
+                                        }
                                     }
-                                    _ => q.cosine_distance(prep, prev_stored),
-                                },
-                                _ => head_index.compute_distance_between_stored_vectors(
-                                    &cand_stored,
-                                    prev_stored,
-                                ),
-                            };
-                            if rng_factor * nn_dist < cand.dist {
-                                ok = false;
+                                }
+                                let Some((cand_ptr, cand_bytes)) = my_head.raw_sample_ptr(cand.vid)
+                                else {
+                                    continue;
+                                };
+                                let is_self = cand_bytes == raw_slice.len()
+                                    && unsafe {
+                                        std::slice::from_raw_parts(cand_ptr, cand_bytes)
+                                            == raw_slice
+                                    };
+                                let mut ok = true;
+                                if !accepted_raw.is_empty() && !is_self {
+                                    #[cfg(target_arch = "x86_64")]
+                                    let vnni_prep = if use_vnni_256 && accepted_raw.len() >= 2 {
+                                        let cand_slice = unsafe {
+                                            std::slice::from_raw_parts(cand_ptr, cand_bytes)
+                                        };
+                                        crate::Core::Common::PreparedCosineI8Query256::from_i8_bytes(
+                                            cand_slice,
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    for &(_, _, prev_ptr, prev_is_self) in &accepted_raw {
+                                        if prev_is_self {
+                                            continue;
+                                        }
+                                        #[cfg(target_arch = "x86_64")]
+                                        let nn_dist = if let Some(ref prep) = vnni_prep {
+                                            unsafe { prep.score_row_ptr(prev_ptr) }
+                                        } else {
+                                            unsafe { raw_dist_fn(cand_ptr, prev_ptr, head_feat_dim) }
+                                        };
+                                        #[cfg(not(target_arch = "x86_64"))]
+                                        let nn_dist = unsafe {
+                                            raw_dist_fn(cand_ptr, prev_ptr, head_feat_dim)
+                                        };
+                                        let _ = use_vnni_256;
+                                        if rng_factor * nn_dist < cand.dist {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if ok {
+                                    accepted_raw.push((cand.vid, cand.dist, cand_ptr, is_self));
+                                }
+                            }
+
+                            if backfill_enabled && accepted_raw.len() < replica_count {
+                                for cand in reusable_qr.results.iter().take(candidate_num) {
+                                    if accepted_raw.len() >= replica_count || cand.vid == -1 {
+                                        break;
+                                    }
+                                    if accepted_raw.iter().all(|&(v, _, _, _)| v != cand.vid) {
+                                        accepted_raw.push((
+                                            cand.vid,
+                                            cand.dist,
+                                            std::ptr::null(),
+                                            false,
+                                        ));
+                                    }
+                                }
+                            }
+
+                            unsafe {
+                                let base = (sel_ptr_usize as *mut Edge).add(full_id * replica_count);
+                                for (r_idx, &(vid, dist, _, _)) in accepted_raw.iter().enumerate() {
+                                    (*base.add(r_idx)).node = vid;
+                                    (*base.add(r_idx)).distance = dist;
+                                }
+                            }
+                            continue;
+                        }
+
+                        accepted_owned.clear();
+                        for cand in reusable_qr.results.iter().take(candidate_num) {
+                            if accepted_owned.len() >= replica_count || cand.vid == -1 {
                                 break;
                             }
+                            let Some(cand_stored) = my_head.get_sample_bytes(cand.vid) else {
+                                continue;
+                            };
+                            let is_self = cand_stored.as_slice() == raw_slice;
+                            let mut ok = true;
+                            if !accepted_owned.is_empty() && !is_self {
+                                let cand_prep = if accepted_owned.len() >= 2 {
+                                    q_ref
+                                        .as_ref()
+                                        .and_then(|q| q.prepare_stored_code_query(&cand_stored))
+                                } else {
+                                    None
+                                };
+                                for (_, _, prev_stored, prev_is_self) in &accepted_owned {
+                                    if *prev_is_self {
+                                        continue;
+                                    }
+                                    let nn_dist = match (&q_ref, &cand_prep) {
+                                        (Some(q), Some(prep)) => match dist_method {
+                                            crate::Core::DistCalcMethod::L2 => {
+                                                q.l2_distance(prep, prev_stored)
+                                            }
+                                            _ => q.cosine_distance(prep, prev_stored),
+                                        },
+                                        _ => my_head.compute_distance_between_stored_vectors(
+                                            &cand_stored,
+                                            prev_stored,
+                                        ),
+                                    };
+                                    if rng_factor * nn_dist < cand.dist {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if ok {
+                                accepted_owned.push((cand.vid, cand.dist, cand_stored, is_self));
+                            }
                         }
-                    }
-                    if ok {
-                        accepted.push((cand.vid, cand.dist, cand_stored, is_self));
-                    }
-                }
 
-                if backfill_enabled && accepted.len() < replica_count {
-                    for cand in result_set.results.iter().take(candidate_num) {
-                        if accepted.len() >= replica_count || cand.vid == -1 {
-                            break;
+                        if backfill_enabled && accepted_owned.len() < replica_count {
+                            for cand in reusable_qr.results.iter().take(candidate_num) {
+                                if accepted_owned.len() >= replica_count || cand.vid == -1 {
+                                    break;
+                                }
+                                if accepted_owned.iter().all(|&(v, _, _, _)| v != cand.vid) {
+                                    accepted_owned.push((cand.vid, cand.dist, Vec::new(), false));
+                                }
+                            }
                         }
-                        if accepted.iter().all(|&(v, _, _, _)| v != cand.vid) {
-                            accepted.push((cand.vid, cand.dist, Vec::new(), false));
-                        }
-                    }
-                }
 
-                unsafe {
-                    let base = (sel_ptr_usize as *mut Edge).add(full_id * replica_count);
-                    for (r_idx, (vid, dist, _, _)) in accepted.into_iter().enumerate() {
-                        (*base.add(r_idx)).node = vid;
-                        (*base.add(r_idx)).distance = dist;
+                        unsafe {
+                            let base = (sel_ptr_usize as *mut Edge).add(full_id * replica_count);
+                            for (r_idx, &(vid, dist, _, _)) in accepted_owned.iter().enumerate() {
+                                (*base.add(r_idx)).node = vid;
+                                (*base.add(r_idx)).distance = dist;
+                            }
+                        }
                     }
                 }
             });

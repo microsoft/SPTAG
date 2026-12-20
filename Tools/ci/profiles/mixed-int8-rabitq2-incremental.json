@@ -1,0 +1,50 @@
+{
+  "kind": "custom-command",
+  "description": "Mixed-Precision 256D Int8 Head + RaBitQ 2-bit SSD 5-batch incremental insert, cascade-split & recall gate",
+  "suites": ["mixed-rabitq2-incremental"],
+  "min_free_gib": 5,
+  "command": [
+    "python3",
+    "{repo_root}/Tools/ci/run_mixed_rabitq2_incremental_bench.py",
+    "--sptag-test-bin", "{binary}",
+    "--work-dir", "{work_dir}/run",
+    "--metrics-json", "{metrics_json}"
+  ],
+  "rules": [
+    {
+      "metric": "initial_recall_at_10",
+      "op": ">=",
+      "value": 0.90,
+      "severity": "hard",
+      "message": "Mixed Int8+RaBitQ 2-bit initial Recall@10 fell below 0.90"
+    },
+    {
+      "metric": "final_recall_at_10",
+      "op": ">=",
+      "value": 0.90,
+      "severity": "hard",
+      "message": "Mixed Int8+RaBitQ 2-bit post-5-batch incremental Recall@10 fell below 0.90"
+    },
+    {
+      "metric": "head_growth_per_1k_inserts",
+      "op": "<=",
+      "value": 120.0,
+      "severity": "hard",
+      "message": "Runaway domino/cascade head split amplification detected during incremental insert"
+    },
+    {
+      "metric": "batch1_to_steady_ratio",
+      "op": ">=",
+      "value": 0.25,
+      "severity": "perf",
+      "message": "Batch-1 incremental insert suffered a severe split-storm throughput cliff vs steady state"
+    },
+    {
+      "metric": "aggregate_insert_vps",
+      "op": ">=",
+      "value": 300.0,
+      "severity": "perf",
+      "message": "Aggregate mixed Int8+RaBitQ 2-bit incremental insert throughput regressed below 300 vec/s"
+    }
+  ]
+}

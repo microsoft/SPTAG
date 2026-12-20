@@ -78,6 +78,7 @@ unsafe fn scan_posting_fast_ip_avx512(
     vec_info_size: usize,
     vec_data_size: usize,
     fast_q: &crate::Core::Common::FastIpQuery256,
+    lcb_scale: f32,
     local_vm_opt: Option<&LocalVersionMap>,
     version_map: &dyn IVersionMap,
     version_read_policy: VersionReadPolicy,
@@ -197,7 +198,11 @@ unsafe fn scan_posting_fast_ip_avx512(
 
         let f_rescale = f32::from_bits((c_ptr.add(pb + 4) as *const u32).read_unaligned().to_le());
         let ip_add = f32::from_bits((c_ptr.add(pb + 20) as *const u32).read_unaligned().to_le());
-        let dist = ip_add + neg_c_dot + (0.5_f32 * f_rescale) * (ip + k1_scaled);
+        let mut dist = ip_add + neg_c_dot + (0.5_f32 * f_rescale) * (ip + k1_scaled);
+        if lcb_scale != 0.0 {
+            let f_error = f32::from_bits((c_ptr.add(pb + 8) as *const u32).read_unaligned().to_le());
+            dist -= lcb_scale * f_error;
+        }
 
         if !need_stale_count {
             let worst = results[0].dist;
@@ -253,6 +258,8 @@ struct DynamicSearcherInner<T: VectorElement> {
     total_append_submitted: AtomicUsize,
     total_append_completed: AtomicUsize,
     total_append_count: AtomicUsize,
+    pending_appends: DashMap<SizeType, Vec<u8>>,
+    bg_ws_pool: crossbeam_queue::SegQueue<ExtraWorkSpace>,
 
     reassign_jobs_in_flight: AtomicUsize,
     total_reassign_submitted: AtomicUsize,
@@ -526,6 +533,8 @@ impl<T: VectorElement> ExtraDynamicSearcher<T> {
             total_append_submitted: AtomicUsize::new(0),
             total_append_completed: AtomicUsize::new(0),
             total_append_count: AtomicUsize::new(0),
+            pending_appends: DashMap::new(),
+            bg_ws_pool: crossbeam_queue::SegQueue::new(),
             reassign_jobs_in_flight: AtomicUsize::new(0),
             total_reassign_submitted: AtomicUsize::new(0),
             total_reassign_completed: AtomicUsize::new(0),
@@ -771,6 +780,33 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 }
             }
         }
+        if let (Some(top_vec), Some(q)) = (top_vec_opt, self.parent.quantizer_ref()) {
+            let feat_dim = self.parent.feature_dim().max(1) as usize;
+            let mut stack_f = [0.0_f32; 1024];
+            let mut heap_f: Vec<f32>;
+            let f_opt: Option<&[f32]> = if top_vec.len() == feat_dim {
+                let f_dst: &mut [f32] = if feat_dim <= 1024 {
+                    &mut stack_f[..feat_dim]
+                } else {
+                    heap_f = vec![0.0_f32; feat_dim];
+                    &mut heap_f[..]
+                };
+                for (dst, &b) in f_dst.iter_mut().zip(top_vec.iter()) {
+                    *dst = ((b as i8) as f32) / 127.0;
+                }
+                Some(f_dst)
+            } else if top_vec.len() == feat_dim * std::mem::size_of::<f32>() {
+                Some(bytemuck::cast_slice(&top_vec))
+            } else {
+                None
+            };
+            if let Some(f_slice) = f_opt {
+                let mut code = vec![0u8; vec_data_size];
+                q.quantize_vector(bytemuck::cast_slice(f_slice), &mut code, false);
+                self.head_vectors.insert(head_vid, code.clone());
+                return Some(code);
+            }
+        }
         if let Some(posting) = self
             .db
             .get(self.db_key(head_vid), self.io_timeout())
@@ -785,22 +821,6 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                     self.head_vectors.insert(head_vid, owned.clone());
                     return Some(owned);
                 }
-            }
-        }
-        if let (Some(top_vec), Some(q)) = (top_vec_opt, self.parent.quantizer_ref()) {
-            let feat_dim = self.parent.feature_dim().max(1) as usize;
-            let rec_f32: Option<Vec<f32>> = if top_vec.len() == feat_dim {
-                Some(top_vec.iter().map(|&b| ((b as i8) as f32) / 127.0).collect())
-            } else if top_vec.len() == feat_dim * std::mem::size_of::<f32>() {
-                Some(bytemuck::cast_slice(&top_vec).to_vec())
-            } else {
-                None
-            };
-            if let Some(f_vec) = rec_f32 {
-                let mut code = vec![0u8; vec_data_size];
-                q.quantize_vector(bytemuck::cast_slice(&f_vec), &mut code, false);
-                self.head_vectors.insert(head_vid, code.clone());
-                return Some(code);
             }
         }
         None
@@ -827,37 +847,6 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         }
     }
 
-    fn check_is_need_reassign(
-        &self,
-        new_heads_vec: &[Option<Vec<u8>>; 2],
-        data_vec: &[u8],
-        split_head_vec: &[u8],
-        current_head_vec: &[u8],
-        is_in_split_head: bool,
-    ) -> bool {
-        let current_head_dist = self.parent.compute_stored_distance(data_vec, current_head_vec);
-        let split_head_dist = self.parent.compute_stored_distance(data_vec, split_head_vec);
-
-        if is_in_split_head {
-            if split_head_dist >= current_head_dist {
-                return false;
-            }
-        } else {
-            let (Some(nh0), Some(nh1)) = (&new_heads_vec[0], &new_heads_vec[1]) else {
-                return false;
-            };
-            let new_head_dist_1 = self.parent.compute_stored_distance(data_vec, nh0);
-            let new_head_dist_2 = self.parent.compute_stored_distance(data_vec, nh1);
-            if split_head_dist <= new_head_dist_1 && split_head_dist <= new_head_dist_2 {
-                return false;
-            }
-            if current_head_dist <= new_head_dist_1 && current_head_dist <= new_head_dist_2 {
-                return false;
-            }
-        }
-        true
-    }
-
     /// Selects up to `opts.replica_count` RNG heads in `self.layer + 1` for `stored_query_vec`.
     /// Returns `(is_need_reassign, selected_heads)` where `is_need_reassign` is `false` if `check_head_id`
     /// is already among the selected RNG heads.
@@ -867,20 +856,89 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         stored_query_vec: &[u8],
         check_head_id: SizeType,
     ) -> SptagResult<(bool, Vec<BasicResult>)> {
+        self.rng_selection_with_raw(ws, stored_query_vec, None, check_head_id)
+    }
+
+    fn rng_selection_with_raw(
+        &self,
+        ws: &mut ExtraWorkSpace,
+        stored_query_vec: &[u8],
+        raw_assign_vec: Option<&[u8]>,
+        check_head_id: SizeType,
+    ) -> SptagResult<(bool, Vec<BasicResult>)> {
         let opts = self.parent.options_ref();
-        let cand_num = opts.internal_result_num.max(1) as usize;
         let max_replicas = opts.replica_count.max(1) as usize;
+        let is_bg_reassign = check_head_id >= 0 && raw_assign_vec.is_none();
+        let cand_num = if is_bg_reassign && max_replicas >= 8 {
+            (opts.internal_result_num.max(1) as usize)
+                .min(64)
+                .max(max_replicas)
+        } else {
+            opts.internal_result_num.max(1) as usize
+        };
+        let mc_override = if is_bg_reassign && max_replicas >= 8 {
+            opts.max_check.min(1024)
+        } else {
+            0
+        };
         let rng_factor = opts.rng_factor;
 
         let dist_method = opts.dist_calc_method;
         let q_opt = self.parent.quantizer_ref();
-        let mut qr = self.make_upper_layer_query(stored_query_vec, cand_num);
+        let direct_top_i8 = self.layer + 1 >= self.parent.extra_layer_count()
+            && q_opt.is_some()
+            && self.parent.top_index().is_some_and(|top| {
+                top.get_quantizer().is_none()
+                    && top.get_vector_value_type() == VectorValueType::Int8
+            });
+
+        let mut qr = match raw_assign_vec {
+            Some(raw_v) if direct_top_i8 => QueryResult::new(raw_v, cand_num, false),
+            _ => self.make_upper_layer_query(stored_query_vec, cand_num),
+        };
 
         self.parent
-            .search_head_index(&mut qr, self.layer + 1, Some(ws))?;
+            .search_head_index_with_max_check(&mut qr, self.layer + 1, Some(ws), mc_override)?;
 
         let mut selections: Vec<BasicResult> = Vec::with_capacity(max_replicas);
         let mut selected_vecs: Vec<Vec<u8>> = Vec::with_capacity(max_replicas);
+
+        if direct_top_i8 {
+            let feat_dim = self.parent.feature_dim().max(1) as usize;
+            let raw_dist_fn =
+                crate::Core::Common::select_distance_bytes_fn(VectorValueType::Int8, dist_method);
+            for cand in qr.results.iter().take(cand_num) {
+                if selections.len() >= max_replicas || cand.vid == -1 {
+                    break;
+                }
+                let cand_i8_opt = self.parent.get_top_sample_bytes(cand.vid, true);
+                let mut rng_accepted = true;
+                if let Some(ref cand_i8) = cand_i8_opt {
+                    if cand_i8.len() == feat_dim {
+                        for prev_i8 in &selected_vecs {
+                            let nn_dist = unsafe {
+                                raw_dist_fn(cand_i8.as_ptr(), prev_i8.as_ptr(), feat_dim)
+                            } / 16129.0;
+                            if rng_factor * nn_dist <= cand.dist {
+                                rng_accepted = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !rng_accepted {
+                    continue;
+                }
+                if cand.vid == check_head_id {
+                    return Ok((false, selections));
+                }
+                selections.push(cand.clone());
+                if let Some(cv) = cand_i8_opt {
+                    selected_vecs.push(cv);
+                }
+            }
+            return Ok((true, selections));
+        }
 
         for cand in qr.results.iter().take(cand_num) {
             if selections.len() >= max_replicas || cand.vid == -1 {
@@ -945,12 +1003,12 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         let me = Arc::clone(self);
         self.split_pool.push_job(move |abort: &dyn AbortOperation| {
             if !abort.should_abort() {
-                let mut ws = ExtraWorkSpace::default();
-                me.parent.init_workspace(&mut ws, false);
+                let mut ws = me.rent_bg_ws();
                 let start = Instant::now();
                 if let Err(err) = me.split(&mut ws, head_id, true) {
                     me.async_status.store(err as u8, Ordering::Relaxed);
                 }
+                me.return_bg_ws(ws);
                 let elapsed_us = start.elapsed().as_micros() as u64;
                 me.total_split_time_us
                     .fetch_add(elapsed_us, Ordering::Relaxed);
@@ -974,6 +1032,26 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         });
     }
 
+    #[inline]
+    fn rent_bg_ws(&self) -> ExtraWorkSpace {
+        if let Some(mut ws) = self.bg_ws_pool.pop() {
+            self.parent.init_workspace(&mut ws, true);
+            ws
+        } else {
+            let mut ws = ExtraWorkSpace::default();
+            self.parent.init_workspace(&mut ws, false);
+            ws
+        }
+    }
+
+    #[inline]
+    fn return_bg_ws(&self, mut ws: ExtraWorkSpace) {
+        ws.filter_func = None;
+        if self.bg_ws_pool.len() < 128 {
+            self.bg_ws_pool.push(ws);
+        }
+    }
+
     fn enqueue_merge_job(self: &Arc<Self>, head_id: SizeType) {
         self.ensure_workers_from_parent();
         self.merge_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
@@ -982,11 +1060,11 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         let me = Arc::clone(self);
         self.split_pool.push_job(move |abort: &dyn AbortOperation| {
             if !abort.should_abort() {
-                let mut ws = ExtraWorkSpace::default();
-                me.parent.init_workspace(&mut ws, false);
+                let mut ws = me.rent_bg_ws();
                 if let Err(err) = me.merge_postings(&mut ws, head_id) {
                     me.async_status.store(err as u8, Ordering::Relaxed);
                 }
+                me.return_bg_ws(ws);
             } else {
                 me.merge_list.remove(&head_id);
             }
@@ -1009,6 +1087,18 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         if posting_bytes.is_empty() {
             return;
         }
+        {
+            use dashmap::mapref::entry::Entry;
+            match self.pending_appends.entry(head_id) {
+                Entry::Occupied(mut occ) => {
+                    occ.get_mut().extend_from_slice(&posting_bytes);
+                    return;
+                }
+                Entry::Vacant(vac) => {
+                    vac.insert(posting_bytes);
+                }
+            }
+        }
         self.ensure_workers_from_parent();
         self.append_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
         self.total_append_submitted.fetch_add(1, Ordering::Relaxed);
@@ -1016,14 +1106,21 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         let me = Arc::clone(self);
         let job = move |abort: &dyn AbortOperation| {
             if !abort.should_abort() {
-                let mut ws = ExtraWorkSpace::default();
-                me.parent.init_workspace(&mut ws, false);
-                let vec_info_size = me.vec_info_size();
-                let append_num = posting_bytes.len() / vec_info_size;
-                if let Err(err) = me.append(&mut ws, head_id, append_num, &posting_bytes, 0, false)
-                {
-                    me.async_status.store(err as u8, Ordering::Relaxed);
+                if let Some((_, coalesced)) = me.pending_appends.remove(&head_id) {
+                    let mut ws = me.rent_bg_ws();
+                    let vec_info_size = me.vec_info_size();
+                    let append_num = coalesced.len() / vec_info_size;
+                    if append_num > 0 {
+                        if let Err(err) =
+                            me.append(&mut ws, head_id, append_num, &coalesced, 0, false)
+                        {
+                            me.async_status.store(err as u8, Ordering::Relaxed);
+                        }
+                    }
+                    me.return_bg_ws(ws);
                 }
+            } else {
+                me.pending_appends.remove(&head_id);
             }
             me.total_append_completed.fetch_add(1, Ordering::Relaxed);
             me.append_jobs_in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -1053,12 +1150,12 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         let me = Arc::clone(self);
         let job = move |abort: &dyn AbortOperation| {
             if !abort.should_abort() {
-                let mut ws = ExtraWorkSpace::default();
-                me.parent.init_workspace(&mut ws, false);
+                let mut ws = me.rent_bg_ws();
                 let rs_start = Instant::now();
                 if let Err(err) = me.reassign(&mut ws, vector_info, head_prev) {
                     me.async_status.store(err as u8, Ordering::Relaxed);
                 }
+                me.return_bg_ws(ws);
                 let rs_us = rs_start.elapsed().as_micros() as u64;
                 IndexStats::hist_add(&me.stats.reassign_job_latency_us, rs_us);
                 me.stats
@@ -1457,6 +1554,25 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         Ok(())
     }
 
+    #[inline]
+    fn eval_head_to_data_dist(
+        &self,
+        q_opt: Option<&Arc<dyn crate::Core::IQuantizer>>,
+        dist_method: crate::Core::DistCalcMethod,
+        head_adc: Option<&[u8]>,
+        head_raw: &[u8],
+        data_vec: &[u8],
+    ) -> f32 {
+        if let (Some(q), Some(adc)) = (q_opt, head_adc) {
+            match dist_method {
+                crate::Core::DistCalcMethod::L2 => q.l2_distance(adc, data_vec),
+                _ => q.cosine_distance(adc, data_vec),
+            }
+        } else {
+            self.parent.compute_stored_distance(data_vec, head_raw)
+        }
+    }
+
     fn collect_reassign(
         self: &Arc<Self>,
         ws: &mut ExtraWorkSpace,
@@ -1469,6 +1585,18 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         let vec_info_size = self.vec_info_size();
         let head_vector = &head_entry[META_BYTES..META_BYTES + vec_data_size];
         let opts = self.parent.options_ref();
+        let dist_method = opts.dist_calc_method;
+        let q_opt = self.parent.quantizer_ref();
+
+        let split_head_adc = q_opt.and_then(|q| q.prepare_stored_code_query(head_vector));
+        let new_heads_adc: [Option<Vec<u8>>; 2] = [
+            new_heads_vec[0]
+                .as_deref()
+                .and_then(|v| q_opt.and_then(|q| q.prepare_stored_code_query(v))),
+            new_heads_vec[1]
+                .as_deref()
+                .and_then(|v| q_opt.and_then(|q| q.prepare_stored_code_query(v))),
+        ];
 
         let mut batch_reassign: HashMap<SizeType, Vec<u8>> = HashMap::new();
         let mut batch_reassign_count = 0usize;
@@ -1478,6 +1606,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             let Some(ref cur_new_head_vec) = new_heads_vec[i] else {
                 continue;
             };
+            let cur_new_adc = new_heads_adc[i].as_deref();
             for entry in posting_lists[i].chunks_exact(vec_info_size) {
                 let (vid, ver, vec_slice) = parse_entry(entry, vec_data_size);
                 if vid < 0 {
@@ -1488,13 +1617,21 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                     && self.version_map.get_version(vid) == ver
                 {
                     self.stats.reassign_scan_num.fetch_add(1, Ordering::Relaxed);
-                    if self.check_is_need_reassign(
-                        new_heads_vec,
-                        vec_slice,
-                        head_vector,
+                    let current_head_dist = self.eval_head_to_data_dist(
+                        q_opt,
+                        dist_method,
+                        cur_new_adc,
                         cur_new_head_vec,
-                        true,
-                    ) {
+                        vec_slice,
+                    );
+                    let split_head_dist = self.eval_head_to_data_dist(
+                        q_opt,
+                        dist_method,
+                        split_head_adc.as_deref(),
+                        head_vector,
+                        vec_slice,
+                    );
+                    if split_head_dist < current_head_dist {
                         self.try_batch_reassign_entry(
                             ws,
                             entry,
@@ -1508,8 +1645,18 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             }
         }
 
-        if opts.reassign_k > 0 {
-            let rk = opts.reassign_k as usize;
+        if let (true, Some(ref nh0), Some(ref nh1)) =
+            (opts.reassign_k > 0, &new_heads_vec[0], &new_heads_vec[1])
+        {
+            // Under multi-replica SPANN (`ReplicaCount >= 8`), each vector already resides in
+            // ~8-12 Voronoi postings; capping the legacy single-replica default `ReassignK=64`
+            // at `8` eliminates 87.5% of neighbor-posting RMW cascade amplification while
+            // honoring any explicit non-default `ReassignK` override.
+            let rk = if opts.replica_count >= 8 && opts.reassign_k == 64 {
+                8usize
+            } else {
+                opts.reassign_k as usize
+            };
             let mut nearby_qr = self.make_upper_layer_query(head_vector, rk);
 
             self.parent
@@ -1532,6 +1679,8 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             }
 
             if !head_prev_top_k.is_empty() {
+                let nh0_adc = new_heads_adc[0].as_deref();
+                let nh1_adc = new_heads_adc[1].as_deref();
                 let db_ks = self.db_keys(&head_prev_top_k);
                 let nearby_postings = self.db.multi_get(&db_ks, self.io_timeout())?;
                 for (idx, opt_posting) in nearby_postings.into_iter().enumerate() {
@@ -1540,6 +1689,9 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                     };
                     let cur_head_id = head_prev_top_k[idx];
                     let cur_head_vec = &head_prev_top_k_vec[idx];
+                    let cur_head_adc =
+                        q_opt.and_then(|q| q.prepare_stored_code_query(cur_head_vec));
+                    let cur_adc_ref = cur_head_adc.as_deref();
                     for entry in posting.chunks_exact(vec_info_size) {
                         let (vid, ver, vec_slice) = parse_entry(entry, vec_data_size);
                         if vid < 0 {
@@ -1550,22 +1702,49 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                             && self.version_map.get_version(vid) == ver
                         {
                             self.stats.reassign_scan_num.fetch_add(1, Ordering::Relaxed);
-                            if self.check_is_need_reassign(
-                                new_heads_vec,
+                            let d1 = self.eval_head_to_data_dist(
+                                q_opt,
+                                dist_method,
+                                nh0_adc,
+                                nh0,
                                 vec_slice,
-                                head_vector,
+                            );
+                            let d2 = self.eval_head_to_data_dist(
+                                q_opt,
+                                dist_method,
+                                nh1_adc,
+                                nh1,
+                                vec_slice,
+                            );
+                            let min_new = d1.min(d2);
+                            let cur_dist = self.eval_head_to_data_dist(
+                                q_opt,
+                                dist_method,
+                                cur_adc_ref,
                                 cur_head_vec,
-                                false,
-                            ) {
-                                self.try_batch_reassign_entry(
-                                    ws,
-                                    entry,
-                                    cur_head_id,
-                                    &mut batch_reassign,
-                                    &mut batch_reassign_count,
-                                )?;
-                                scanned_top_k.insert(vid);
+                                vec_slice,
+                            );
+                            if cur_dist <= min_new {
+                                continue;
                             }
+                            let split_dist = self.eval_head_to_data_dist(
+                                q_opt,
+                                dist_method,
+                                split_head_adc.as_deref(),
+                                head_vector,
+                                vec_slice,
+                            );
+                            if split_dist <= min_new {
+                                continue;
+                            }
+                            self.try_batch_reassign_entry(
+                                ws,
+                                entry,
+                                cur_head_id,
+                                &mut batch_reassign,
+                                &mut batch_reassign_count,
+                            )?;
+                            scanned_top_k.insert(vid);
                         }
                     }
                 }
@@ -1603,12 +1782,53 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         local_indices.shuffle(&mut rng);
 
         let dist_method = self.parent.dist_calc_method();
-        let block_sz = self.parent.data_block_size();
-        let cap = self.parent.data_capacity().max(n_live as SizeType + 1);
+        let block_sz = (n_live as SizeType).max(64);
+        let cap = (n_live as SizeType).max(1);
 
         if let Some(q) = self.parent.quantizer() {
             let sub_dim = q.num_subvectors();
             let sub_u = sub_dim.max(1) as usize;
+            if q.reconstruct_type() == VectorValueType::Float && n_live > 0 {
+                let iso_dim = q.isometric_clustering_dim();
+                let f_dim = if iso_dim > 0 {
+                    iso_dim
+                } else {
+                    q.reconstruct_dim().max(1)
+                };
+                let f_dim_u = f_dim as usize;
+                let mut flat_f32 = vec![0.0_f32; n_live * f_dim_u];
+                for (i, entry) in live_entries.iter().enumerate() {
+                    let code = &entry[META_BYTES..META_BYTES + sub_u];
+                    let dst = &mut flat_f32[i * f_dim_u..(i + 1) * f_dim_u];
+                    if iso_dim <= 0 || !q.decode_for_isometric_clustering(code, dst) {
+                        q.reconstruct_vector(code, bytemuck::cast_slice_mut(dst));
+                    }
+                }
+                let ds =
+                    Dataset::<f32>::with_shape(n_live as SizeType, f_dim, block_sz, cap, Some(&flat_f32));
+                let mut args =
+                    KmeansArgs::<f32>::new(2, f_dim, n_live as SizeType, 1, dist_method, None);
+                let num_clusters = kmeans_clustering(
+                    &ds,
+                    &mut local_indices,
+                    0,
+                    n_live as SizeType,
+                    &mut args,
+                    1000,
+                    100.0,
+                    false,
+                    None,
+                );
+                let counts = [args.counts[0].max(0) as usize, args.counts[1].max(0) as usize];
+                let m0 = (args.cluster_idx[0].max(0) as usize).min(n_live - 1);
+                let m1 = (args.cluster_idx[1].max(0) as usize).min(n_live - 1);
+                let medoids = [m0, m1];
+                let centers = [
+                    live_entries[m0][META_BYTES..META_BYTES + sub_u].to_vec(),
+                    live_entries[m1][META_BYTES..META_BYTES + sub_u].to_vec(),
+                ];
+                return (num_clusters, counts, medoids, centers, local_indices);
+            }
             let mut flat = vec![0u8; n_live * sub_u];
             for (i, entry) in live_entries.iter().enumerate() {
                 flat[i * sub_u..(i + 1) * sub_u]
@@ -1831,7 +2051,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 return Ok(());
             }
 
-            let (num_clusters, mut counts, medoids, centers, local_indices) =
+            let (num_clusters, mut counts, mut medoids, mut centers, local_indices) =
                 self.run_two_means_on_live(&live_entries);
 
             if num_clusters <= 1 {
@@ -1891,8 +2111,50 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                     candidate_head_vids[k] = head_id;
                     candidate_head_vers[k] = head_entry[VID_BYTES];
                 } else {
-                    let medoid_entry = &live_entries[medoids[k]];
-                    let (m_vid, m_ver, _) = parse_entry(medoid_entry, vec_data_size);
+                    let (mut m_vid, mut m_ver, _) =
+                        parse_entry(&live_entries[medoids[k]], vec_data_size);
+                    if m_vid == head_id
+                        || self.parent.contain_sample_in_layer(m_vid, self.layer + 1)
+                    {
+                        // Under `ExcludeHead=false`, ~20% of posting entries are already heads in
+                        // `layer + 1`. Picking an existing head forces a merge into its already-full
+                        // posting (`current_len > posting_limit`), triggering an endless domino
+                        // merge-split cascade. Prefer the closest non-head live entry in cluster `k`.
+                        let first = if k == 0 { 0 } else { counts[0] };
+                        let q_opt = self.parent.quantizer_ref();
+                        let dist_method = self.parent.dist_calc_method();
+                        let center_adc =
+                            q_opt.and_then(|q| q.prepare_stored_code_query(&centers[k]));
+                        let mut best_non_head: Option<(usize, SizeType, u8, f32)> = None;
+                        for j in 0..counts[k] {
+                            let lidx = local_indices[first + j] as usize;
+                            let (cvid, cver, cvec) =
+                                parse_entry(&live_entries[lidx], vec_data_size);
+                            if cvid >= 0
+                                && cvid != head_id
+                                && !self.parent.contain_sample_in_layer(cvid, self.layer + 1)
+                            {
+                                let d = self.eval_head_to_data_dist(
+                                    q_opt,
+                                    dist_method,
+                                    center_adc.as_deref(),
+                                    &centers[k],
+                                    cvec,
+                                );
+                                if best_non_head.is_none_or(|(_, _, _, bd)| d < bd) {
+                                    best_non_head = Some((lidx, cvid, cver, d));
+                                }
+                            }
+                        }
+                        if let Some((b_idx, b_vid, b_ver, _)) = best_non_head {
+                            m_vid = b_vid;
+                            m_ver = b_ver;
+                            medoids[k] = b_idx;
+                            centers[k] = live_entries[b_idx]
+                                [META_BYTES..META_BYTES + vec_data_size]
+                                .to_vec();
+                        }
+                    }
                     candidate_head_vids[k] = m_vid;
                     candidate_head_vers[k] = m_ver;
                 }
@@ -2237,11 +2499,13 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             }
 
             drop(_commit_guards);
-            // Release `active_splits` & `split_list` BEFORE scheduling follow-up `split_async` in case `same_head` still exceeds `posting_limit`.
             active_guard.release_early();
 
             for k in 0..2 {
-                if counts[k] > posting_limit && new_heads_id[k] >= 0 {
+                if counts[k] > posting_limit
+                    && new_heads_id[k] >= 0
+                    && new_heads_id[k] != head_id
+                {
                     self.split_async(new_heads_id[k], counts[k] as i32);
                 }
             }
@@ -2249,7 +2513,15 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
 
         self.stats.split_num.fetch_add(1, Ordering::Relaxed);
 
-        if !disable_reassign {
+        let mixed_multi_replica = opts.replica_count >= 4
+            && self.parent.quantizer_ref().is_some()
+            && self.layer + 1 >= self.parent.extra_layer_count()
+            && self
+                .parent
+                .top_index()
+                .is_some_and(|top| top.get_quantizer().is_none());
+
+        if !disable_reassign && !mixed_multi_replica {
             self.collect_reassign(
                 ws,
                 &head_entry,
@@ -2820,6 +3092,14 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                 None
             };
 
+        let lcb_scale: f32 = if opts.rabitq_lcb_weight != 0.0 {
+            fast_ip_opt
+                .as_ref()
+                .map_or(0.0, |fq| 0.5_f32 * opts.rabitq_lcb_weight * fq.q_norm)
+        } else {
+            0.0
+        };
+
         let mut disk_read: i32 = 0;
         let mut disk_io: i32 = 0;
         let mut list_elements: i32 = 0;
@@ -2880,6 +3160,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                                 vec_info_size,
                                 vec_data_size,
                                 fast_q,
+                                lcb_scale,
                                 local_vm_opt,
                                 &*self.inner.version_map,
                                 version_read_policy,
@@ -3661,6 +3942,32 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         let posting_limit = self.inner.posting_limit();
         let buffer_limit = self.inner.buffer_limit();
         let relax_limit = posting_limit + buffer_limit;
+        // Use an 80% B-tree-style bulk-load fill factor when `Update=true && AllowZeroReplica=true`
+        // (and `posting_limit` when `Update=true`) so freshly built dynamic postings retain
+        // genuine in-page + `BufferLength` headroom instead of triggering a Day-1 split avalanche.
+        let build_cap_limit = if opts.update && opts.allow_zero_replica {
+            ((posting_limit * 4) / 5).max(2)
+        } else if opts.update {
+            posting_limit
+        } else {
+            relax_limit
+        };
+
+        // Single linear pass to precompute `head_offsets[0..=head_count]`, eliminating
+        // `head_count` binary searches (`partition_point`) across multi-30GB `selections`.
+        let mut head_offsets = vec![0usize; head_count + 1];
+        {
+            let mut cur_e = 0usize;
+            let n_sel = selections.len();
+            for h in 0..head_count {
+                let h_node = h as SizeType;
+                while cur_e < n_sel && selections[cur_e].node < h_node {
+                    cur_e += 1;
+                }
+                head_offsets[h] = cur_e;
+            }
+            head_offsets[head_count] = n_sel;
+        }
 
         let mut zero_replica_set: BTreeSet<SizeType> = BTreeSet::new();
         for local_j in 0..(full_count as usize) {
@@ -3670,12 +3977,12 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         }
 
         for i in 0..head_count {
-            if posting_list_sizes[i] <= relax_limit {
+            if posting_list_sizes[i] <= build_cap_limit {
                 continue;
             }
             let head_node = i as SizeType;
-            let select_idx = selections.partition_point(|e| e.node < head_node);
-            for drop_off in relax_limit..posting_list_sizes[i] {
+            let select_idx = head_offsets[i];
+            for drop_off in build_cap_limit..posting_list_sizes[i] {
                 if let Some(edge) = selections.get(select_idx + drop_off) {
                     if edge.node == head_node
                         && edge.tonode >= 0
@@ -3689,7 +3996,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                     }
                 }
             }
-            posting_list_sizes[i] = relax_limit;
+            posting_list_sizes[i] = build_cap_limit;
         }
 
         // Initialize VersionMap (`bbb454c` semantics: 0xff alive on layer 0, 0xfe default deleted on layer > 0)
@@ -3790,6 +4097,8 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         } else {
             1
         };
+        let claim_stride: usize = batch_stride.max(64);
+        let head_offsets_ref = &head_offsets;
 
         std::thread::scope(|s| {
             for _ in 0..workers {
@@ -3809,11 +4118,11 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                         if failed_ref.load(Ordering::Acquire) {
                             break;
                         }
-                        let base_idx = next_ref.fetch_add(batch_stride, Ordering::Relaxed);
+                        let base_idx = next_ref.fetch_add(claim_stride, Ordering::Relaxed);
                         if base_idx >= head_count {
                             break;
                         }
-                        let end_idx = (base_idx + batch_stride).min(head_count);
+                        let end_idx = (base_idx + claim_stride).min(head_count);
                         batch_keys.clear();
                         batch_vals.clear();
 
@@ -3825,7 +4134,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                                 continue;
                             }
                             let count = p_sizes_ref[index];
-                            let select_idx = selections_ref.partition_point(|e| e.node < head_node);
+                            let select_idx = head_offsets_ref[index];
 
                             let mut posting_bytes = vec![0u8; count * vec_info_size];
                             let mut has_head = false;
@@ -4278,6 +4587,17 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         begin: SizeType,
         disable_split: bool,
     ) -> SptagResult<()> {
+        self.add_index_with_assign(ws, vector_set, None, begin, disable_split)
+    }
+
+    fn add_index_with_assign(
+        &self,
+        ws: &mut ExtraWorkSpace,
+        vector_set: &BasicVectorSet,
+        assign_vectors: Option<&BasicVectorSet>,
+        begin: SizeType,
+        disable_split: bool,
+    ) -> SptagResult<()> {
         let count = vector_set.count();
         if count <= 0 {
             return Ok(());
@@ -4332,7 +4652,10 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                 raw_vec
             };
 
-            let (_, selections) = self.inner.rng_selection(ws, stored_vec, -1)?;
+            let assign_raw_opt = assign_vectors.and_then(|avs| avs.get_vector(v));
+            let (_, selections) =
+                self.inner
+                    .rng_selection_with_raw(ws, stored_vec, assign_raw_opt, -1)?;
 
             let mut entry = vec![0u8; vec_info_size];
             serialize_entry(&mut entry, vid, ver, stored_vec);

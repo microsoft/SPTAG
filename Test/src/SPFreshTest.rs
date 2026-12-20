@@ -2309,5 +2309,291 @@ fn test_mixed_precision_int8_head_rabitq_dynamic_10_batches_split_delete_and_mul
     assert!(qr2_mixed.results.iter().any(|r| r.vid >= 0));
 }
 
+#[test]
+fn test_mixed_rabitq2_incremental_insert_invariants_no_domino_or_spin() {
+    use sptag::Core::BasicVectorSet;
+    use sptag::Core::MemMetadataSet;
+    use sptag::Quantizer::train_rabitq;
+
+    let work_dir = ScopedTestDir::new("mixed_rabitq2_inc_invariants");
+    let dim = 256usize;
+    let initial_n = 400usize;
+    let inc_normal = 160usize;
+    let inc_dups = 36usize;
+    let total_n = initial_n + inc_normal + inc_dups;
+    let q_cnt = 20usize;
+    let k = 10usize;
+
+    let (mut vecs_i8, mut queries_i8) = generate_clustered_data::<i8>(
+        initial_n + inc_normal,
+        q_cnt,
+        dim,
+        DistCalcMethod::InnerProduct,
+        202612,
+    );
+    for row in vecs_i8.chunks_exact_mut(dim) {
+        normalize_slice_exact(row, i8::base_value());
+    }
+    for row in queries_i8.chunks_exact_mut(dim) {
+        normalize_slice_exact(row, i8::base_value());
+    }
+    // Append exact duplicate vectors matching vector 0 to stress `the_same_head` self-split guard!
+    let dup_template = vecs_i8[..dim].to_vec();
+    for _ in 0..inc_dups {
+        vecs_i8.extend_from_slice(&dup_template);
+    }
+    assert_eq!(vecs_i8.len(), total_n * dim);
+
+    let vecs_f32: Vec<f32> = vecs_i8.iter().map(|&v| (v as f32) / 127.0).collect();
+    let unit_queries_f32: Vec<f32> = queries_i8.iter().map(|&v| (v as f32) / 127.0).collect();
+
+    let quantizer = Arc::new(
+        train_rabitq(
+            &vecs_f32[..initial_n * dim],
+            initial_n,
+            dim as DimensionType,
+            2,
+            false,
+            None,
+        )
+        .expect("train_rabitq 256D 2-bit failed"),
+    );
+    quantizer.set_enable_adc(true);
+    let code_dim = quantizer.num_subvectors() as usize;
+    let mut base_codes = vec![0u8; initial_n * code_dim];
+    for i in 0..initial_n {
+        quantizer.quantize_vector(
+            bytemuck::cast_slice(&vecs_f32[i * dim..(i + 1) * dim]),
+            &mut base_codes[i * code_dim..(i + 1) * code_dim],
+            false,
+        );
+    }
+
+    let idx_dir = work_dir.path().join("idx_inv");
+    fs::create_dir_all(&idx_dir).unwrap();
+    let assign_path = work_dir.path().join("assign_init.i8bin");
+    BasicVectorSet::from_bytes(
+        bytemuck::cast_slice(&vecs_i8[..initial_n * dim]).to_vec(),
+        VectorValueType::Int8,
+        dim as DimensionType,
+        initial_n as SizeType,
+    )
+    .unwrap()
+    .save(&assign_path)
+    .unwrap();
+
+    let q_path = idx_dir.join("rabitq_b2.bin");
+    {
+        let mut q_bytes = Vec::new();
+        quantizer.save_quantizer(&mut q_bytes).unwrap();
+        fs::write(&q_path, &q_bytes).unwrap();
+    }
+
+    // Build native Int8 HeadIndex (`Ratio=0.2` -> ~80 heads)
+    {
+        let mut head_opts =
+            default_dynamic_options(&idx_dir, dim as DimensionType, DistCalcMethod::InnerProduct);
+        head_opts.value_type = VectorValueType::Int8;
+        head_opts.enable_ssd = false;
+        head_opts.build_ssd_index = false;
+        head_opts.ratio = 0.2;
+        let head_builder = SpannIndex::<i8>::from_options(head_opts);
+        head_builder
+            .build_index(
+                bytemuck::cast_slice(&vecs_i8[..initial_n * dim]),
+                initial_n as SizeType,
+                dim as DimensionType,
+                false,
+            )
+            .unwrap();
+    }
+
+    // Build mixed-precision RaBitQ 2-bit SSD postings with production flags:
+    // `ExcludeHead=false`, `AllowZeroReplica=true`, `ReplicaCount=8`, `Update=true`!
+    let mut ssd_opts =
+        default_dynamic_options(&idx_dir, dim as DimensionType, DistCalcMethod::InnerProduct);
+    ssd_opts.value_type = VectorValueType::Float;
+    ssd_opts.select_head = false;
+    ssd_opts.build_head = false;
+    ssd_opts.enable_ssd = true;
+    ssd_opts.build_ssd_index = true;
+    ssd_opts.update = true;
+    ssd_opts.exclude_head = false;
+    ssd_opts.allow_zero_replica = true;
+    ssd_opts.quantizer_file_path = "rabitq_b2.bin".to_string();
+    ssd_opts.enable_adc = true;
+    ssd_opts.assign_vector_path = assign_path.to_string_lossy().to_string();
+    ssd_opts.posting_page_limit = 1;
+    ssd_opts.search_posting_page_limit = 1;
+    ssd_opts.buffer_length = 1;
+    ssd_opts.posting_vector_limit = 20;
+    ssd_opts.replica_count = 8;
+    ssd_opts.search_internal_result_num = 64;
+    ssd_opts.result_num = 120;
+
+    {
+        let builder = SpannIndex::<f32>::from_options(ssd_opts);
+        builder.set_quantizer(Some(quantizer.clone() as Arc<dyn IQuantizer>));
+        builder
+            .build_index(
+                &base_codes,
+                initial_n as SizeType,
+                dim as DimensionType,
+                false,
+            )
+            .unwrap();
+        builder.save_index_to_folder(&idx_dir).unwrap();
+    }
+
+    // Reload WITHOUT `[MetaData]` on disk to exercise concurrent lazy metadata initialization!
+    let reloaded = SpannIndex::<f32>::load_index_from_folder(&idx_dir).unwrap();
+    let heads_init = reloaded.memory_index().unwrap().get_num_samples();
+
+    // Invariant 1: 80% bulk-load fill factor absorbs a small initial insert burst without split storm
+    reloaded
+        .add_index(
+            bytemuck::cast_slice(&vecs_i8[initial_n * dim..(initial_n + 8) * dim]),
+            8,
+            dim as DimensionType,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+    while !reloaded.all_finished() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let dyn0 = reloaded.dynamic_searcher(0).unwrap();
+    let splits_small = dyn0.stats().split_num.load(Ordering::Relaxed);
+    assert!(
+        splits_small <= 2,
+        "80% fill factor triggered unexpected immediate split storm on 8 inserts: splits={splits_small}"
+    );
+
+    // Invariant 2 & 4: 8-thread concurrent `add_index` WITH per-item metadata on metadata-free index
+    // triggers bounded non-domino splits and ZERO lossy 2-bit `reassign_scan_num`!
+    let rem_start = initial_n + 8;
+    let rem_end = initial_n + inc_normal;
+    let next_cursor = std::sync::atomic::AtomicUsize::new(rem_start);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            let idx_ref = &reloaded;
+            let vecs_ref = &vecs_i8;
+            let cur_ref = &next_cursor;
+            s.spawn(move || loop {
+                let row_i = cur_ref.fetch_add(1, Ordering::Relaxed);
+                if row_i >= rem_end {
+                    break;
+                }
+                let meta = Arc::new(MemMetadataSet::new());
+                meta.add(format!("id_{row_i}").as_bytes());
+                let row_bytes: &[u8] =
+                    bytemuck::cast_slice(&vecs_ref[row_i * dim..(row_i + 1) * dim]);
+                idx_ref
+                    .add_index(row_bytes, 1, dim as DimensionType, Some(meta), false, false)
+                    .expect("concurrent mixed metadata add_index failed");
+            });
+        }
+    });
+    while !reloaded.all_finished() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let splits_after_normal = dyn0.stats().split_num.load(Ordering::Relaxed);
+    let reassign_scans = dyn0.stats().reassign_scan_num.load(Ordering::Relaxed);
+    assert!(
+        splits_after_normal > 0 && splits_after_normal <= 80,
+        "Expected bounded non-domino splits (1..=80), got {splits_after_normal}"
+    );
+    assert_eq!(
+        reassign_scans, 0,
+        "Mixed-precision multi-replica splits must skip lossy 2-bit collect_reassign (got {reassign_scans} scans)"
+    );
+
+    // Invariant 3: Inserting `inc_dups` identical duplicate vectors terminates cleanly without
+    // `the_same_head` self-split spin loop!
+    let dup_start = initial_n + inc_normal;
+    for row_i in dup_start..total_n {
+        let meta = Arc::new(MemMetadataSet::new());
+        meta.add(format!("dup_{row_i}").as_bytes());
+        let row_bytes: &[u8] = bytemuck::cast_slice(&vecs_i8[row_i * dim..(row_i + 1) * dim]);
+        reloaded
+            .add_index(row_bytes, 1, dim as DimensionType, Some(meta), false, false)
+            .unwrap();
+    }
+    let spin_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !reloaded.all_finished() {
+        assert!(
+            std::time::Instant::now() < spin_deadline,
+            "Timed out waiting for duplicate-cluster splits (same_head self-split spin loop!)"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let splits_final = dyn0.stats().split_num.load(Ordering::Relaxed);
+    assert!(
+        splits_final <= splits_after_normal + 40,
+        "Duplicate-cluster inserts caused runaway split amplification: {splits_after_normal} -> {splits_final}"
+    );
+
+    let heads_final = reloaded.memory_index().unwrap().get_num_samples();
+    assert!(
+        heads_final > heads_init,
+        "Expected non-head medoid splits to promote new heads into Int8 HeadIndex ({heads_init} -> {heads_final})"
+    );
+    reloaded
+        .check()
+        .expect("check() failed after mixed incremental + duplicate inserts");
+
+    // Verify post-insert reranked Recall@10 remains high across all `total_n` vectors!
+    let mut hits = 0usize;
+    for qi in 0..q_cnt {
+        let q_i8 = &queries_i8[qi * dim..(qi + 1) * dim];
+        let mut exact: Vec<(i32, SizeType)> = (0..total_n as SizeType)
+            .map(|v| {
+                let x = &vecs_i8[(v as usize) * dim..(v as usize + 1) * dim];
+                let dot: i32 = q_i8
+                    .iter()
+                    .zip(x.iter())
+                    .map(|(&a, &b)| (a as i32) * (b as i32))
+                    .sum();
+                (dot, v)
+            })
+            .collect();
+        exact.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let top_k_cutoff_dot = exact[k - 1].0;
+
+        let q_f = &unit_queries_f32[qi * dim..(qi + 1) * dim];
+        let mut qr = QueryResult::new(bytemuck::cast_slice(q_f), 120, true);
+        reloaded.search_index(&mut qr, false).unwrap();
+        let mut seen = HashSet::new();
+        let mut reranked: Vec<(i32, SizeType)> = qr
+            .results
+            .iter()
+            .filter(|r| r.vid >= 0 && (r.vid as usize) < total_n && seen.insert(r.vid))
+            .map(|r| {
+                let x = &vecs_i8[(r.vid as usize) * dim..(r.vid as usize + 1) * dim];
+                let dot: i32 = q_i8
+                    .iter()
+                    .zip(x.iter())
+                    .map(|(&a, &b)| (a as i32) * (b as i32))
+                    .sum();
+                (dot, r.vid)
+            })
+            .collect();
+        reranked.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        for &(dot, _) in reranked.iter().take(k) {
+            if dot >= top_k_cutoff_dot {
+                hits += 1;
+            }
+        }
+    }
+    let recall = (hits as f64) / ((q_cnt * k) as f64);
+    assert!(
+        recall >= 0.88,
+        "Post-insert mixed RaBitQ 2-bit Recall@10 too low: {recall:.4}"
+    );
+}
+
+
 
 

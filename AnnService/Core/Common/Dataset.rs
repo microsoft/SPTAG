@@ -186,20 +186,32 @@ impl<'a, T: Pod> DatasetFastView<'a, T> {
     }
 
     #[inline]
+    pub unsafe fn prefetch_ptr_lines(ptr: *const u8, byte_len: usize) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            let p = ptr as *const i8;
+            let limit = byte_len.min(256);
+            let mut off = 0usize;
+            while off < limit {
+                _mm_prefetch(p.add(off), _MM_HINT_T0);
+                off += 64;
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (ptr, byte_len);
+        }
+    }
+
+    #[inline]
     pub fn prefetch_row(&self, index: SizeType) {
         #[cfg(target_arch = "x86_64")]
         {
             if let Some(ptr) = self.row_ptr(index) {
-                if self.cols > 0 {
-                    unsafe {
-                        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-                        let p = ptr as *const i8;
-                        _mm_prefetch(p, _MM_HINT_T0);
-                        let byte_len = self.cols * std::mem::size_of::<T>();
-                        if byte_len > 64 {
-                            _mm_prefetch(p.add(64), _MM_HINT_T0);
-                        }
-                    }
+                let byte_len = self.cols * std::mem::size_of::<T>();
+                if byte_len > 0 {
+                    unsafe { Self::prefetch_ptr_lines(ptr as *const u8, byte_len) };
                 }
             }
         }
@@ -284,10 +296,39 @@ impl<T: Pod> Drop for Dataset<T> {
     }
 }
 
+#[inline]
+pub(crate) fn advise_hugepage_bytes(bytes: &[u8]) {
+    #[cfg(target_os = "linux")]
+    {
+        const TWO_MB: usize = 2 * 1024 * 1024;
+        const PAGE_SZ: usize = 4096;
+        if bytes.len() >= TWO_MB {
+            let start = (bytes.as_ptr() as usize + PAGE_SZ - 1) & !(PAGE_SZ - 1);
+            let end = (bytes.as_ptr() as usize + bytes.len()) & !(PAGE_SZ - 1);
+            if end > start {
+                unsafe {
+                    let _ = libc::madvise(
+                        start as *mut libc::c_void,
+                        end - start,
+                        libc::MADV_HUGEPAGE,
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = bytes;
+    }
+}
+
 impl<T: Pod> Dataset<T> {
     fn alloc_cells(len: usize, fill_byte: u8) -> Box<[UnsafeCell<T>]> {
         let mut v = vec![T::zeroed(); len];
-        bytemuck::cast_slice_mut::<T, u8>(&mut v).fill(fill_byte);
+        advise_hugepage_bytes(bytemuck::cast_slice(&v));
+        if fill_byte != 0 {
+            bytemuck::cast_slice_mut::<T, u8>(&mut v).fill(fill_byte);
+        }
         let boxed: Box<[T]> = v.into_boxed_slice();
         let raw = Box::into_raw(boxed) as *mut [UnsafeCell<T>];
         unsafe { Box::from_raw(raw) }
@@ -311,10 +352,16 @@ impl<T: Pod> Dataset<T> {
 
         let total_base = (eff_rows as usize) * (eff_cols as usize);
         let mut v = vec![T::zeroed(); total_base];
-        bytemuck::cast_slice_mut::<T, u8>(&mut v).fill(default_byte);
+        advise_hugepage_bytes(bytemuck::cast_slice(&v));
+        crate::Core::Common::numa_utils::mbind_bytes_interleave(bytemuck::cast_slice(&v));
         if let Some(src) = init_data {
             let copy_len = total_base.min(src.len());
             v[..copy_len].copy_from_slice(&src[..copy_len]);
+            if copy_len < total_base && default_byte != 0 {
+                bytemuck::cast_slice_mut::<T, u8>(&mut v[copy_len..]).fill(default_byte);
+            }
+        } else if default_byte != 0 {
+            bytemuck::cast_slice_mut::<T, u8>(&mut v).fill(default_byte);
         }
         let boxed_base: Box<[T]> = v.into_boxed_slice();
         let base_data = unsafe { Box::from_raw(Box::into_raw(boxed_base) as *mut [UnsafeCell<T>]) };
@@ -704,10 +751,50 @@ impl<T: Pod> Dataset<T> {
         let rows = reader.read_i64::<LittleEndian>()?;
         let cols = reader.read_i32::<LittleEndian>()?;
 
-        let total_elems = (rows.max(0) as usize) * (cols.max(0) as usize);
+        let eff_rows = rows.max(0);
+        let eff_cols = cols.max(0);
+        let max_rows = capacity.max(eff_rows);
+        let block_rows_f = block_size.max(1) as f64;
+        let ex = block_rows_f.log2().ceil().max(0.0) as usize;
+        let block_rows = 1usize << ex;
+        let mask = block_rows - 1;
+
+        let total_elems = (eff_rows as usize) * (eff_cols as usize);
         let mut buf = vec![T::zeroed(); total_elems];
+        advise_hugepage_bytes(bytemuck::cast_slice(&buf));
+        crate::Core::Common::numa_utils::mbind_bytes_interleave(bytemuck::cast_slice(&buf));
         reader.read_exact(bytemuck::cast_slice_mut(&mut buf))?;
-        self.initialize(rows, cols, block_size, capacity.max(rows), Some(&buf));
+
+        let boxed_base: Box<[T]> = buf.into_boxed_slice();
+        let base_data = unsafe { Box::from_raw(Box::into_raw(boxed_base) as *mut [UnsafeCell<T>]) };
+        let max_inc_rows = (max_rows - eff_rows).max(0) as usize;
+        let max_blocks = if max_inc_rows == 0 {
+            0
+        } else {
+            (max_inc_rows + block_rows - 1) >> ex
+        };
+        let mut inc_blocks_vec = Vec::with_capacity(max_blocks);
+        for _ in 0..max_blocks {
+            inc_blocks_vec.push(AtomicPtr::new(ptr::null_mut()));
+        }
+        let new_box = Box::new(DatasetStorage {
+            rows: eff_rows,
+            cols: eff_cols,
+            max_rows,
+            rows_in_block_ex: ex,
+            rows_in_block_mask: mask,
+            base_data,
+            inc_rows: AtomicI64::new(0),
+            inc_blocks: inc_blocks_vec.into_boxed_slice(),
+            block_elems: block_rows * (eff_cols as usize),
+        });
+        let mut meta = self.meta_lock.lock();
+        let old_ptr = self.storage.swap(Box::into_raw(new_box), Ordering::AcqRel);
+        if !old_ptr.is_null() {
+            unsafe {
+                meta.retired.push(Box::from_raw(old_ptr));
+            }
+        }
         Ok(())
     }
 
@@ -720,5 +807,85 @@ impl<T: Pod> Dataset<T> {
         let file = File::open(path).map_err(|_| ErrorCode::FailedOpenFile)?;
         let mut reader = BufReader::new(file);
         self.load_from_reader(&mut reader, block_size, capacity)
+    }
+
+    /// Zero-copy raw byte pointer and byte length for `index` (`0` allocations, `1` Acquire load).
+    #[inline]
+    pub fn raw_row_bytes(&self, index: SizeType) -> Option<(*const u8, usize)> {
+        let st = self.storage_ref();
+        let (ptr, cols) = Self::row_ptr(st, index)?;
+        Some((ptr as *const u8, cols * std::mem::size_of::<T>()))
+    }
+
+    /// Clones this `Dataset<T>` onto physical NUMA `node_id` (`MPOL_PREFERRED` + `MADV_HUGEPAGE`),
+    /// compacting all base + incremental rows into a contiguous hugepage-backed base array on `node_id`.
+    pub fn clone_for_numa_node(&self, node_id: usize) -> Self {
+        let (name, default_byte) = {
+            let m = self.meta_lock.lock();
+            (m.name.clone(), m.default_byte)
+        };
+        let st = self.storage_ref();
+        let inc = st.inc_rows.load(Ordering::Acquire).max(0) as SizeType;
+        let total_rows = (st.rows + inc).max(0);
+        let cols = st.cols.max(0);
+        let cols_u = cols as usize;
+        let max_rows = st.max_rows.max(total_rows);
+        let ex = st.rows_in_block_ex;
+        let block_rows = 1usize << ex;
+        let mask = block_rows - 1;
+
+        let total_elems = (total_rows as usize) * cols_u;
+        let mut v = vec![T::zeroed(); total_elems];
+        advise_hugepage_bytes(bytemuck::cast_slice(&v));
+        crate::Core::Common::numa_utils::mbind_bytes_to_node(bytemuck::cast_slice(&v), node_id);
+
+        if cols_u > 0 && total_rows > 0 {
+            let base_r = st.rows.max(0) as usize;
+            let base_elems = base_r * cols_u;
+            if base_elems > 0 && !st.base_data.is_empty() {
+                unsafe {
+                    atomic_copy_load(st.base_data[0].get(), &mut v[..base_elems]);
+                }
+            }
+            for r in (st.rows.max(0))..total_rows {
+                let dst_off = (r as usize) * cols_u;
+                let _ = self.read_row_into(r, &mut v[dst_off..dst_off + cols_u]);
+            }
+        }
+
+        let boxed_base: Box<[T]> = v.into_boxed_slice();
+        let base_data = unsafe { Box::from_raw(Box::into_raw(boxed_base) as *mut [UnsafeCell<T>]) };
+        let max_inc_rows = (max_rows - total_rows).max(0) as usize;
+        let max_blocks = if max_inc_rows == 0 {
+            0
+        } else {
+            (max_inc_rows + block_rows - 1) >> ex
+        };
+        let mut inc_blocks_vec = Vec::with_capacity(max_blocks);
+        for _ in 0..max_blocks {
+            inc_blocks_vec.push(AtomicPtr::new(ptr::null_mut()));
+        }
+
+        let new_box = Box::new(DatasetStorage {
+            rows: total_rows,
+            cols,
+            max_rows,
+            rows_in_block_ex: ex,
+            rows_in_block_mask: mask,
+            base_data,
+            inc_rows: AtomicI64::new(0),
+            inc_blocks: inc_blocks_vec.into_boxed_slice(),
+            block_elems: block_rows * cols_u,
+        });
+
+        Self {
+            storage: AtomicPtr::new(Box::into_raw(new_box)),
+            meta_lock: Mutex::new(DatasetMeta {
+                name,
+                default_byte,
+                retired: Vec::new(),
+            }),
+            row_locks: FineGrainedLock::new(),
+        }
     }
 }

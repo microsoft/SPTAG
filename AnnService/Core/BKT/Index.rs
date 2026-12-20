@@ -140,9 +140,7 @@ impl<T: VectorElement> BktInner<T> {
 
     #[inline]
     fn base_value(&self) -> i32 {
-        self.quantizer
-            .read()
-            .as_ref()
+        self.fast_quantizer()
             .map(|q| q.get_base())
             .unwrap_or_else(T::base_value)
     }
@@ -334,7 +332,8 @@ impl<T: VectorElement> BktInner<T> {
             return;
         }
         let size_per_tree = self.trees.read().size_per_tree();
-        if end - size_per_tree < add_count_for_rebuild {
+        let min_rebuild_delta = add_count_for_rebuild.max(size_per_tree / 20);
+        if end - size_per_tree < min_rebuild_delta {
             return;
         }
         if self
@@ -564,6 +563,16 @@ impl<T: VectorElement> BktInner<T> {
         let raw_dist_fn = crate::Core::Common::select_distance_bytes_fn(T::VALUE_TYPE, method);
         let eval_ptr = eval_bytes.as_ptr();
         let feat_dim = samples_view.cols();
+        let row_byte_len = feat_dim * std::mem::size_of::<T>();
+        let vnni_q256 = if q_ref.is_none()
+            && T::VALUE_TYPE == VectorValueType::Int8
+            && feat_dim == 256
+            && matches!(method, DistCalcMethod::Cosine | DistCalcMethod::InnerProduct)
+        {
+            crate::Core::Common::PreparedCosineI8Query256::from_i8_bytes(eval_bytes)
+        } else {
+            None
+        };
 
         let tree_guard = self.trees.load();
         tree_guard.init_search_trees_fast(&samples_view, &dist_fn, space);
@@ -580,21 +589,12 @@ impl<T: VectorElement> BktInner<T> {
                 continue;
             };
 
-            // Zero-copy neighbor prefetch (matching `BKTIndex.cpp:309-316`):
-            // read neighbor IDs in-place via single `Relaxed` atomic loads with zero stack buffer copy!
             #[cfg(target_arch = "x86_64")]
             unsafe {
                 use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
                 _mm_prefetch(node_base_ptr as *const i8, _MM_HINT_T0);
-                for col in 0..=check_pos {
-                    let future_node = crate::Core::Common::DatasetFastView::load_at_unchecked(
-                        node_base_ptr,
-                        col,
-                    );
-                    if future_node < 0 {
-                        break;
-                    }
-                    samples_view.prefetch_row(future_node);
+                if nb_size > 16 {
+                    _mm_prefetch((node_base_ptr as *const i8).add(64), _MM_HINT_T0);
                 }
             }
 
@@ -675,6 +675,8 @@ impl<T: VectorElement> BktInner<T> {
             }
 
             if let Some(q) = q_ref {
+                let mut unvisited: [(SizeType, *const u8); 64] = [(0, std::ptr::null()); 64];
+                let mut u_len = 0usize;
                 for col in 0..=check_pos {
                     let nn_index = unsafe {
                         crate::Core::Common::DatasetFastView::load_at_unchecked(node_base_ptr, col)
@@ -686,25 +688,58 @@ impl<T: VectorElement> BktInner<T> {
                         continue;
                     }
                     if let Some(yb_ptr) = samples_view.row_raw_const(nn_index) {
-                        let yb = unsafe {
-                            std::slice::from_raw_parts(
-                                yb_ptr as *const u8,
-                                feat_dim * std::mem::size_of::<T>(),
-                            )
-                        };
-                        let distance2leaf = match method {
-                            DistCalcMethod::L2 => q.l2_distance(eval_bytes, yb),
-                            _ => q.cosine_distance(eval_bytes, yb),
-                        };
-                        space.number_of_checked_leaves += 1;
-                        if space.results.insert(distance2leaf) {
-                            space
-                                .ng_queue
-                                .insert(NodeDistPair::new(nn_index, distance2leaf));
+                        let p_u8 = yb_ptr as *const u8;
+                        if u_len < 64 {
+                            if u_len < 6 {
+                                unsafe {
+                                    crate::Core::Common::DatasetFastView::<T>::prefetch_ptr_lines(
+                                        p_u8,
+                                        row_byte_len,
+                                    );
+                                }
+                            }
+                            unvisited[u_len] = (nn_index, p_u8);
+                            u_len += 1;
+                        } else {
+                            let yb = unsafe { std::slice::from_raw_parts(p_u8, row_byte_len) };
+                            let distance2leaf = match method {
+                                DistCalcMethod::L2 => q.l2_distance(eval_bytes, yb),
+                                _ => q.cosine_distance(eval_bytes, yb),
+                            };
+                            space.number_of_checked_leaves += 1;
+                            if space.results.insert(distance2leaf) {
+                                space
+                                    .ng_queue
+                                    .insert(NodeDistPair::new(nn_index, distance2leaf));
+                            }
                         }
                     }
                 }
+                for idx in 0..u_len {
+                    if idx + 6 < u_len {
+                        unsafe {
+                            crate::Core::Common::DatasetFastView::<T>::prefetch_ptr_lines(
+                                unvisited[idx + 6].1,
+                                row_byte_len,
+                            );
+                        }
+                    }
+                    let (nn_index, p_u8) = unvisited[idx];
+                    let yb = unsafe { std::slice::from_raw_parts(p_u8, row_byte_len) };
+                    let distance2leaf = match method {
+                        DistCalcMethod::L2 => q.l2_distance(eval_bytes, yb),
+                        _ => q.cosine_distance(eval_bytes, yb),
+                    };
+                    space.number_of_checked_leaves += 1;
+                    if space.results.insert(distance2leaf) {
+                        space
+                            .ng_queue
+                            .insert(NodeDistPair::new(nn_index, distance2leaf));
+                    }
+                }
             } else {
+                let mut unvisited: [(SizeType, *const u8); 64] = [(0, std::ptr::null()); 64];
+                let mut u_len = 0usize;
                 for col in 0..=check_pos {
                     let nn_index = unsafe {
                         crate::Core::Common::DatasetFastView::load_at_unchecked(node_base_ptr, col)
@@ -716,14 +751,59 @@ impl<T: VectorElement> BktInner<T> {
                         continue;
                     }
                     if let Some(row_ptr) = samples_view.row_raw_const(nn_index) {
-                        let distance2leaf =
-                            unsafe { raw_dist_fn(eval_ptr, row_ptr as *const u8, feat_dim) };
-                        space.number_of_checked_leaves += 1;
-                        if space.results.insert(distance2leaf) {
-                            space
-                                .ng_queue
-                                .insert(NodeDistPair::new(nn_index, distance2leaf));
+                        let p_u8 = row_ptr as *const u8;
+                        if u_len < 64 {
+                            if u_len < 6 {
+                                unsafe {
+                                    crate::Core::Common::DatasetFastView::<T>::prefetch_ptr_lines(
+                                        p_u8,
+                                        row_byte_len,
+                                    );
+                                }
+                            }
+                            unvisited[u_len] = (nn_index, p_u8);
+                            u_len += 1;
+                        } else {
+                            #[cfg(target_arch = "x86_64")]
+                            let distance2leaf = if let Some(ref vq) = vnni_q256 {
+                                unsafe { vq.score_row_ptr(p_u8) }
+                            } else {
+                                unsafe { raw_dist_fn(eval_ptr, p_u8, feat_dim) }
+                            };
+                            #[cfg(not(target_arch = "x86_64"))]
+                            let distance2leaf = unsafe { raw_dist_fn(eval_ptr, p_u8, feat_dim) };
+                            space.number_of_checked_leaves += 1;
+                            if space.results.insert(distance2leaf) {
+                                space
+                                    .ng_queue
+                                    .insert(NodeDistPair::new(nn_index, distance2leaf));
+                            }
                         }
+                    }
+                }
+                for idx in 0..u_len {
+                    if idx + 6 < u_len {
+                        unsafe {
+                            crate::Core::Common::DatasetFastView::<T>::prefetch_ptr_lines(
+                                unvisited[idx + 6].1,
+                                row_byte_len,
+                            );
+                        }
+                    }
+                    let (nn_index, p_u8) = unvisited[idx];
+                    #[cfg(target_arch = "x86_64")]
+                    let distance2leaf = if let Some(ref vq) = vnni_q256 {
+                        unsafe { vq.score_row_ptr(p_u8) }
+                    } else {
+                        unsafe { raw_dist_fn(eval_ptr, p_u8, feat_dim) }
+                    };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let distance2leaf = unsafe { raw_dist_fn(eval_ptr, p_u8, feat_dim) };
+                    space.number_of_checked_leaves += 1;
+                    if space.results.insert(distance2leaf) {
+                        space
+                            .ng_queue
+                            .insert(NodeDistPair::new(nn_index, distance2leaf));
                     }
                 }
             }
@@ -2183,6 +2263,24 @@ impl<T: VectorElement> VectorIndex for BktIndex<T> {
         Ok(())
     }
 
+    fn search_index_with_max_check(
+        &self,
+        query: &mut QueryResult,
+        max_check: i32,
+        search_deleted: bool,
+    ) -> SptagResult<()> {
+        if !self.is_ready() {
+            return Err(ErrorCode::EmptyIndex);
+        }
+        let mut ws = self.inner.rent_ws(query.result_num, None, max_check);
+        self.inner
+            .search_internal(query, &mut ws, search_deleted, true, None);
+        self.inner.workspace_pool.release(ws);
+        let n = query.result_num;
+        self.inner.populate_metadata(query, n);
+        Ok(())
+    }
+
     fn search_index_with_filter(
         &self,
         query: &mut QueryResult,
@@ -2203,8 +2301,8 @@ impl<T: VectorElement> VectorIndex for BktIndex<T> {
     }
 
     fn compute_distance(&self, p_x: &[u8], p_y: &[u8]) -> f32 {
-        let method = self.inner.params.read().dist_calc_method;
-        if let Some(q) = self.inner.quantizer.read().as_ref() {
+        let method = self.inner.fast_dist_method();
+        if let Some(q) = self.inner.fast_quantizer() {
             match method {
                 DistCalcMethod::L2 => q.l2_distance(p_x, p_y),
                 _ => q.cosine_distance(p_x, p_y),
@@ -2217,7 +2315,7 @@ impl<T: VectorElement> VectorIndex for BktIndex<T> {
     }
 
     fn accurate_distance(&self, p_x: &[u8], p_y: &[u8]) -> f32 {
-        let method = self.inner.params.read().dist_calc_method;
+        let method = self.inner.fast_dist_method();
         if method == DistCalcMethod::L2 {
             return self.compute_distance(p_x, p_y);
         }
@@ -2241,6 +2339,173 @@ impl<T: VectorElement> VectorIndex for BktIndex<T> {
         self.inner
             .samples
             .with_row(idx, |row| bytemuck::cast_slice(row).to_vec())
+    }
+
+    fn raw_sample_ptr(&self, idx: SizeType) -> Option<(*const u8, usize)> {
+        self.inner.samples.raw_row_bytes(idx)
+    }
+
+    fn estimated_memory_bytes(&self) -> usize {
+        (self.inner.samples.buffer_size() + self.inner.graph.buffer_size()) as usize
+    }
+
+    fn create_search_workspace(
+        &self,
+        result_num: usize,
+    ) -> Option<Box<crate::Core::Common::workspace::WorkSpace>> {
+        let (cfg_max_check, hash_exp) = {
+            let p = self.inner.params.load();
+            (p.max_check, p.hash_table_exp)
+        };
+        let refine_mc = self.inner.graph.config.load().max_check_for_refine_graph;
+        let init_mc = cfg_max_check.max(refine_mc);
+        let mut ws = Box::new(WorkSpace::new());
+        ws.initialize(init_mc, hash_exp);
+        ws.reset(cfg_max_check, result_num.max(1));
+        Some(ws)
+    }
+
+    fn search_with_workspace(
+        &self,
+        query: &mut QueryResult,
+        ws: &mut crate::Core::Common::workspace::WorkSpace,
+        search_deleted: bool,
+    ) -> SptagResult<()> {
+        if !self.is_ready() {
+            return Err(ErrorCode::EmptyIndex);
+        }
+        let cfg_max_check = self.inner.params.load().max_check;
+        ws.reset(cfg_max_check, query.result_num.max(1));
+        self.inner
+            .search_internal(query, ws, search_deleted, true, None);
+        if query.with_meta {
+            let n = query.result_num;
+            self.inner.populate_metadata(query, n);
+        }
+        Ok(())
+    }
+
+    fn clone_for_numa_node(&self, node_id: usize) -> Option<Arc<dyn VectorIndex>> {
+        if !self.is_ready() {
+            return None;
+        }
+        let src = &self.inner;
+        let params_clone = src.params.load().clone();
+        let method = src.fast_dist_method();
+        let q_clone = src.fast_quantizer().cloned();
+        let meta_clone = src.metadata.load().clone();
+        let tree_clone = src.trees.load().clone();
+        let samples_clone = Arc::new(src.samples.clone_for_numa_node(node_id));
+        let graph_clone = Arc::new(src.graph.clone_for_numa_node(node_id));
+        let del_clone = src.deleted_id.clone_snapshot();
+
+        let new_inner = Arc::new(BktInner {
+            samples: samples_clone,
+            trees: Arc::new(ReadMostly::new(tree_clone)),
+            graph: graph_clone,
+            deleted_id: del_clone,
+            m_data_add_lock: Mutex::new(()),
+            m_data_delete_lock: RwLock::new(()),
+            params: ReadMostly::new(params_clone),
+            dist_method_atomic: std::sync::atomic::AtomicU8::new(method as u8),
+            has_quantizer: AtomicBool::new(false),
+            quantizer_fast: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            quantizer_retired: Mutex::new(Vec::new()),
+            quantizer: RwLock::new(None),
+            metadata: ReadMostly::new(meta_clone),
+            meta_to_vec: RwLock::new(None),
+            workspace_pool: WorkSpacePool::new(),
+            ready: AtomicBool::new(true),
+            rebuild_running: Arc::new(AtomicBool::new(false)),
+            rebuild_handle: Mutex::new(None),
+        });
+        new_inner.set_quantizer_internal(q_clone);
+        let weak: std::sync::Weak<dyn IterativeSearchBackend> =
+            Arc::downgrade(&(new_inner.clone() as Arc<dyn IterativeSearchBackend>));
+        let iter_id = register_iterative_backend(weak);
+        Some(Arc::new(BktIndex {
+            inner: new_inner,
+            iter_id,
+        }))
+    }
+
+    fn diversify_candidates(
+        &self,
+        candidates: &mut [crate::Core::BasicResult],
+        target_count: usize,
+        rng_factor: f32,
+    ) {
+        if rng_factor <= 0.0 || target_count == 0 || candidates.len() <= target_count {
+            return;
+        }
+        if self.inner.fast_quantizer().is_some() {
+            return;
+        }
+        let valid_len = candidates
+            .iter()
+            .position(|r| r.vid < 0)
+            .unwrap_or(candidates.len());
+        if valid_len <= target_count {
+            return;
+        }
+
+        let samples_view = self.inner.samples.fast_view();
+        let feat_dim = samples_view.cols();
+        let row_bytes = feat_dim * std::mem::size_of::<T>();
+        let method = self.inner.fast_dist_method();
+        let raw_dist_fn = crate::Core::Common::select_distance_bytes_fn(T::VALUE_TYPE, method);
+
+        let mut selected: Vec<crate::Core::BasicResult> = Vec::with_capacity(target_count);
+        let mut selected_ptrs: Vec<*const u8> = Vec::with_capacity(target_count);
+        let mut deferred: Vec<crate::Core::BasicResult> =
+            Vec::with_capacity(valid_len - target_count);
+        let protected_top = (target_count / 8).clamp(8, 32).min(target_count / 2);
+
+        for i in 0..valid_len {
+            if selected.len() >= target_count {
+                break;
+            }
+            if i + 4 < valid_len {
+                let pf_vid = candidates[i + 4].vid;
+                if let Some(pf_ptr) = samples_view.row_raw_const(pf_vid) {
+                    unsafe {
+                        crate::Core::Common::DatasetFastView::<T>::prefetch_ptr_lines(
+                            pf_ptr as *const u8,
+                            row_bytes,
+                        );
+                    }
+                }
+            }
+            let cand = &candidates[i];
+            let Some(cand_ptr) = samples_view.row_raw_const(cand.vid) else {
+                continue;
+            };
+            let cand_u8 = cand_ptr as *const u8;
+            let mut keep = true;
+            if selected.len() >= protected_top {
+                for &prev_u8 in &selected_ptrs {
+                    let nn_dist = unsafe { raw_dist_fn(cand_u8, prev_u8, feat_dim) };
+                    if rng_factor * nn_dist <= cand.dist {
+                        keep = false;
+                        break;
+                    }
+                }
+            }
+            if keep {
+                selected.push(cand.clone());
+                selected_ptrs.push(cand_u8);
+            } else {
+                deferred.push(cand.clone());
+            }
+        }
+
+        if selected.len() < target_count {
+            let need = target_count - selected.len();
+            selected.extend(deferred.into_iter().take(need));
+        }
+        for (dst, src) in candidates[..selected.len()].iter_mut().zip(selected.into_iter()) {
+            *dst = src;
+        }
     }
 
     fn contain_sample(&self, idx: SizeType) -> bool {
@@ -2274,7 +2539,7 @@ impl<T: VectorElement> VectorIndex for BktIndex<T> {
     }
 
     fn get_dist_calc_method(&self) -> DistCalcMethod {
-        self.inner.params.read().dist_calc_method
+        self.inner.fast_dist_method()
     }
 
     fn get_index_algo_type(&self) -> IndexAlgoType {
@@ -2302,7 +2567,7 @@ impl<T: VectorElement> VectorIndex for BktIndex<T> {
     }
 
     fn get_quantizer(&self) -> Option<Arc<dyn IQuantizer>> {
-        self.inner.quantizer.read().clone()
+        self.inner.fast_quantizer().cloned()
     }
 
     fn set_metadata(&self, metadata: Option<Arc<dyn MetadataSet>>) {
