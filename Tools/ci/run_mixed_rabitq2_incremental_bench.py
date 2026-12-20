@@ -55,7 +55,7 @@ def generate_synthetic_256d_int8(base_n: int, ins_n: int, query_n: int, seed: in
     top10_base = np.argpartition(-dots_base, 10, axis=1)[:, :10]
     row_idx = np.arange(query_n)[:, None]
     order_b = np.argsort(-dots_base[row_idx, top10_base], axis=1)
-    gt_base = top10_base[row_idx, order_b].astype(np.float32)
+    gt_base = top10_base[row_idx, order_b].astype(np.int32)
 
     return vecs_i8, queries_i8, gt_base
 
