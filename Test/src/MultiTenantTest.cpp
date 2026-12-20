@@ -4,6 +4,9 @@
 #ifdef MULTITENANT
 #include "inc/Core/Common/LocalVersionMap.h"
 #include "inc/Core/Common/PQQuantizer.h"
+#ifdef RABITQ
+#include "inc/Core/Common/RaBitQQuantizer.h"
+#endif
 #include "inc/Core/Common/ResidentHashMap.h"
 #include "inc/Core/Common/ResidentMetadata.h"
 #include "inc/Core/Common/WorkSpace.h"
@@ -3341,6 +3344,18 @@ BOOST_AUTO_TEST_CASE(AdaptiveKnnTenantZeroAndTinySeedPromotionUnloadAndRecovery)
     std::atomic<bool> stopSearch{false};
     std::atomic<bool> searchFailed{false};
     std::vector<std::thread> searchers;
+    struct JoinSearchersGuard
+    {
+        std::atomic<bool> &stop;
+        std::vector<std::thread> &threads;
+        ~JoinSearchersGuard()
+        {
+            stop.store(true, std::memory_order_release);
+            for (auto &th : threads)
+                if (th.joinable())
+                    th.join();
+        }
+    } joinSearchers{stopSearch, searchers};
     for (int t = 0; t < 2; ++t)
     {
         searchers.emplace_back([&, t]() {
@@ -3445,12 +3460,22 @@ BOOST_AUTO_TEST_CASE(AdaptiveKnnRaBitQSmallTenantPromotionAndRecovery)
     BOOST_REQUIRE(!results.empty());
     BOOST_CHECK_EQUAL(results[0].VID, 5);
 
-    // Insert past knnThreshold=80 up to 104 vectors and reopen WITHOUT Checkpoint to test WAL replay across promotion!
+    // Insert past knnThreshold=80 up to 104 vectors (checkpoint+evict once at 24 while still in Stage-0 KNN!)
+    // and reopen WITHOUT Checkpoint to test WAL replay across promotion!
     SizeType firstID = -1;
     for (SizeType offset = 8; offset < 104; offset += 16)
     {
         RequireSuccess(node->Insert("RQ1", makeClustered(offset, 16), 16, firstID));
         BOOST_CHECK_EQUAL(firstID, offset);
+        if (offset == 8)
+        {
+            RequireSuccess(node->Checkpoint());
+            RequireSuccess(node->Close());
+            node = OpenNode(directory.root, limits);
+            RequireSuccess(node->Search("RQ1", makeClustered(12, 1), 3, results));
+            BOOST_REQUIRE(!results.empty());
+            BOOST_CHECK_EQUAL(results[0].VID, 12);
+        }
     }
 
     node.reset();
@@ -3459,6 +3484,93 @@ BOOST_AUTO_TEST_CASE(AdaptiveKnnRaBitQSmallTenantPromotionAndRecovery)
     BOOST_REQUIRE(!results.empty());
     BOOST_CHECK_EQUAL(results[0].VID, 96);
     RequireSuccess(node->Close());
+
+    // Also verify standalone quantized Stage-0 memory-blob SaveIndex/LoadIndex WITHOUT metadata (3 blobs only!)
+    // and standalone quantized Stage-0 -> SPANN promotion + directory reopen!
+    TemporaryNode standaloneDir;
+    auto fitBytes = makeClustered(0, 16);
+    auto rawFitSet = std::make_shared<BasicVectorSet>(fitBytes, VectorValueType::Float, dim, 16);
+    auto quantizer = std::make_shared<COMMON::RaBitQQuantizer>(dim, 8, false);
+    RequireSuccess(quantizer->Train(rawFitSet));
+    quantizer->SetEnableADC(true);
+
+    const DimensionType qDim = static_cast<DimensionType>(quantizer->GetNumSubvectors());
+    auto quantizeBatch = [&](SizeType startIdx, SizeType count) {
+        std::vector<std::uint8_t> codes(static_cast<std::size_t>(count) * qDim);
+        auto raw = makeClustered(startIdx, count);
+        const auto* rawFloats = reinterpret_cast<const float*>(raw.Data());
+        for (SizeType i = 0; i < count; ++i)
+        {
+            quantizer->QuantizeVector(rawFloats + static_cast<std::size_t>(i) * dim,
+                                      codes.data() + static_cast<std::size_t>(i) * qDim, false);
+        }
+        return codes;
+    };
+
+    auto qIdx = VectorIndex::CreateInstance(IndexAlgoType::SPANN, VectorValueType::UInt8);
+    BOOST_REQUIRE(qIdx != nullptr);
+    qIdx->SetQuantizer(quantizer);
+    qIdx->SetQuantizerFileName("quantizer.bin");
+    RequireSuccess(qIdx->SetParameter("IndexAlgoType", "BKT", "Base"));
+    RequireSuccess(qIdx->SetParameter("ValueType", "UInt8", "Base"));
+    RequireSuccess(qIdx->SetParameter("Dim", std::to_string(qDim).c_str(), "Base"));
+    RequireSuccess(qIdx->SetParameter("DistCalcMethod", "L2", "Base"));
+    RequireSuccess(qIdx->SetParameter("IndexDirectory", standaloneDir.root.c_str(), "Base"));
+    RequireSuccess(qIdx->SetParameter("isExecute", "true", "SelectHead"));
+    RequireSuccess(qIdx->SetParameter("Ratio", "0.25", "SelectHead"));
+    RequireSuccess(qIdx->SetParameter("isExecute", "true", "BuildHead"));
+    RequireSuccess(qIdx->SetParameter("isExecute", "true", "BuildSSDIndex"));
+    RequireSuccess(qIdx->SetParameter("BuildSsdIndex", "true", "BuildSSDIndex"));
+    RequireSuccess(qIdx->SetParameter("Update", "true", "BuildSSDIndex"));
+    RequireSuccess(qIdx->SetParameter("ReplicaCount", "4", "BuildSSDIndex"));
+    RequireSuccess(qIdx->SetParameter("InternalResultNum", "32", "BuildSSDIndex"));
+    RequireSuccess(qIdx->SetParameter("SearchInternalResultNum", "32", "BuildSSDIndex"));
+    RequireSuccess(qIdx->SetParameter("MaxCheck", "1024", "BuildSSDIndex"));
+    RequireSuccess(qIdx->SetParameter("KnnThreshold", "64", "BuildSSDIndex"));
+    RequireSuccess(qIdx->SetParameter("TmpDir", standaloneDir.root.c_str(), "BuildSSDIndex"));
+
+    auto seedCodes = quantizeBatch(0, 8);
+    RequireSuccess(qIdx->BuildIndex(seedCodes.data(), 8, qDim, true));
+    BOOST_CHECK(qIdx->IsInKnnStage());
+
+    std::string qBlobConfig;
+    std::vector<ByteArray> qBlobs;
+    auto qSizes = qIdx->CalculateBufferSize();
+    BOOST_REQUIRE(qSizes != nullptr);
+    BOOST_CHECK_EQUAL(qSizes->size(), 3U);
+    for (std::uint64_t sz : *qSizes)
+        qBlobs.push_back(ByteArray::Alloc(sz));
+    RequireSuccess(qIdx->SaveIndex(qBlobConfig, qBlobs));
+
+    std::shared_ptr<VectorIndex> qFromBlobs;
+    RequireSuccess(VectorIndex::LoadIndex(qBlobConfig, qBlobs, qFromBlobs));
+    BOOST_REQUIRE(qFromBlobs != nullptr);
+    BOOST_CHECK(qFromBlobs->IsInKnnStage());
+    auto qRaw5 = makeClustered(5, 1);
+    QueryResult qRes5(qRaw5.Data(), 3, false);
+    RequireSuccess(qFromBlobs->SearchIndex(qRes5));
+    BOOST_CHECK_EQUAL(qRes5.GetResult(0)->VID, 5);
+
+    auto extraCodes = quantizeBatch(8, 64);
+    RequireSuccess(qIdx->AddIndex(extraCodes.data(), 64, qDim, nullptr, false, true));
+    const auto qDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (qIdx->IsInKnnStage() && std::chrono::steady_clock::now() < qDeadline)
+    {
+        QueryResult concurrentQ(qRaw5.Data(), 3, false);
+        RequireSuccess(qIdx->SearchIndex(concurrentQ));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    BOOST_REQUIRE(!qIdx->IsInKnnStage());
+    qIdx.reset();
+
+    std::shared_ptr<VectorIndex> qReopened;
+    RequireSuccess(VectorIndex::LoadIndex(standaloneDir.root, qReopened));
+    BOOST_REQUIRE(qReopened != nullptr);
+    BOOST_CHECK(!qReopened->IsInKnnStage());
+    auto qRaw68 = makeClustered(68, 1);
+    QueryResult qRes68(qRaw68.Data(), 5, false);
+    RequireSuccess(qReopened->SearchIndex(qRes68));
+    BOOST_CHECK_EQUAL(qRes68.GetResult(0)->VID, 68);
 }
 #endif
 

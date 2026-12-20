@@ -164,6 +164,12 @@ namespace SPTAG
 
             virtual void ShutDown() = 0; 
 
+            virtual bool FlushAndClose()
+            {
+                ShutDown();
+                return true;
+            }
+
             virtual bool Available() = 0;
         };
 
@@ -252,6 +258,22 @@ namespace SPTAG
             virtual void ShutDown()
             {
                 if (m_handle != nullptr) m_handle->close();
+            }
+
+            virtual bool FlushAndClose() override
+            {
+                if (m_handle == nullptr) return true;
+                if (m_handle->is_open())
+                {
+                    m_handle->flush();
+                    const bool flushOk = !m_handle->fail() && !m_handle->bad();
+                    m_handle->close();
+                    const bool closeOk = !m_handle->fail() && !m_handle->bad();
+                    m_handle.reset();
+                    return flushOk && closeOk;
+                }
+                m_handle.reset();
+                return true;
             }
 
         private:

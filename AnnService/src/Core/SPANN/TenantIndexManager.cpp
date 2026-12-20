@@ -1190,7 +1190,10 @@ try
         return status;
     {
         std::lock_guard<std::mutex> cache(m_cacheMutex);
-        tenant.savedTopology = tenant.index->TopologyGeneration();
+        // The restored on-disk snapshot always corresponds to initial topology generation 0;
+        // if background Stage-0 -> SPANN promotion completed during LoadLocked, TopologyGeneration() > 0
+        // must remain dirty relative to savedTopology so Checkpoint/Unload persists the promoted index.
+        tenant.savedTopology = 0;
         tenant.stats.snapshotBytes = snapshotBytes;
         tenant.filesReady = true;
     }
@@ -1904,7 +1907,8 @@ void TenantIndexManager::GetStats(NodeStats &node, std::vector<TenantStats> &ten
         stats.activeRequests += m_readers.Active(&tenant);
         stats.name = tenant.name;
         stats.indexID = tenant.id;
-        const bool topologyDirty = tenant.index && tenant.index->TopologyGeneration() != tenant.savedTopology;
+        const bool topologyDirty = stats.state == Residency::Resident && tenant.index &&
+                                   tenant.index->TopologyGeneration() != tenant.savedTopology;
         stats.dirty = !tenant.hasSnapshot || tenant.sequence != tenant.savedSequence || topologyDirty;
         tenants.emplace_back(std::move(stats));
     }

@@ -149,14 +149,69 @@ namespace SPTAG
             std::atomic_bool m_promotingFromKnn{false};
             std::atomic_bool m_knnPromotionRequested{false};
             std::atomic_uint64_t m_topologyGeneration{0};
+            std::atomic_uint64_t m_configGeneration{0};
             mutable std::shared_mutex m_knnMutex;
             COMMON::Dataset<T> m_knnVectors;
             COMMON::Dataset<std::uint8_t> m_knnDeleted;
             std::atomic<SizeType> m_knnCount{0};
             std::atomic<SizeType> m_knnDeletedCount{0};
-            COMMON::ResidentVector<KnnPromotionLogEntry> m_knnPromotionLog;
+            std::vector<KnnPromotionLogEntry> m_knnPromotionLog;
+            std::atomic_bool m_knnPromotionInvalidated{false};
+            std::atomic_bool m_knnStateCorrupted{false};
             std::mutex m_knnWalMutex;
             int m_knnWalFd = -1;
+            bool m_knnWalEnabled = false;
+            bool m_knnWalBroken = false;
+            bool m_knnWalIdentityValid = false;
+            std::uint64_t m_knnWalId0 = 0;
+            std::uint64_t m_knnWalId1 = 0;
+            std::uint64_t m_knnWalId2 = 0;
+            std::string m_knnWalPath;
+            std::string m_ownedTempStorageDir;
+            bool m_buildingFreshKnnCheckpoint = false;
+            struct ActiveSaveState
+            {
+                explicit ActiveSaveState(std::shared_ptr<COMMON::ResidentMemory::Account> account)
+                    : stagedIndexDirOwner(account),
+                      stagedMetaFileOwner(account),
+                      stagedMetaIdxFileOwner(account),
+                      stagedQuantFileOwner(account)
+                {
+                }
+                ~ActiveSaveState() noexcept;
+                std::string activeSaveDir;
+                bool saveRollbackActive = false;
+                bool saveLoaderReplaced = false;
+                bool saveRelocatingDir = false;
+                bool stagedKnnGenAllocated = false;
+                bool createdFreshGen0Wal = false;
+                std::uint64_t stagedKnnGen = 0;
+                int stagedWalFd = -1;
+                std::string stagedWalPath;
+                bool stagedWalIdentityValid = false;
+                std::uint64_t stagedWalId0 = 0;
+                std::uint64_t stagedWalId1 = 0;
+                std::uint64_t stagedWalId2 = 0;
+                bool destHadExistingLoader = false;
+                bool destPrevInKnnStage = false;
+                std::uint64_t destPrevKnnGen = 0;
+                std::string destPrevMetaFile;
+                std::string destPrevMetaIdxFile;
+                std::string destPrevQuantFile;
+
+                std::uint64_t stagedKnnCheckpointGen = 0;
+                COMMON::ResidentStringOwners<1> stagedIndexDirOwner;
+                std::string stagedIndexDir;
+                COMMON::ResidentStringOwners<1> stagedMetaFileOwner;
+                std::string stagedMetaFile;
+                COMMON::ResidentStringOwners<1> stagedMetaIdxFileOwner;
+                std::string stagedMetaIdxFile;
+                COMMON::ResidentStringOwners<1> stagedQuantFileOwner;
+                std::string stagedQuantFile;
+                bool swappedQuantFile = false;
+                bool stateSwappedIn = false;
+            };
+            std::unique_ptr<ActiveSaveState> m_activeSaveState;
 
             std::shared_ptr<Helper::Concurrent::ConcurrentQueue<int>> m_freeWorkSpaceIds;
             std::atomic<int> m_workspaceCount = 0;
@@ -276,13 +331,23 @@ namespace SPTAG
 
             void SetQuantizerADC(bool p_enableADC) override
             {
-                LayerReadLock mutations(m_checkPointLock, m_layerLockEnabled);
-                LayerReadLock topology(m_layerMutex, m_layerLockEnabled);
+                const bool lockMutations = m_layerLockEnabled.load(std::memory_order_acquire) &&
+                                           !LayerReadLock::IsHeld(m_checkPointLock);
+                const bool lockTopology = m_layerLockEnabled.load(std::memory_order_acquire) &&
+                                          !LayerReadLock::IsHeld(m_layerMutex);
+                std::unique_lock<LayerMutex> mutations(m_checkPointLock, std::defer_lock);
+                std::unique_lock<LayerMutex> topology(m_layerMutex, std::defer_lock);
+                if (lockMutations)
+                    mutations.lock();
+                if (lockTopology)
+                    topology.lock();
                 m_options.m_enableADC = p_enableADC;
-                VectorIndex::SetQuantizerADC(p_enableADC);
+                if (m_pQuantizer)
+                    m_pQuantizer->SetEnableADC(p_enableADC);
                 if (m_topIndex) {
                     m_topIndex->SetQuantizerADC(p_enableADC);
                 }
+                m_configGeneration.fetch_add(1, std::memory_order_acq_rel);
             }
 
             void InitWorkSpace(ExtraWorkSpace* p_exWorkSpace, bool clear = false) const
@@ -366,7 +431,19 @@ namespace SPTAG
             inline IndexAlgoType GetIndexAlgoType() const { return IndexAlgoType::SPANN; }
             inline VectorValueType GetVectorValueType() const { return GetEnumValueType<T>(); }
 
-            void SetQuantizer(std::shared_ptr<SPTAG::COMMON::IQuantizer> quantizer);
+            void SetQuantizer(std::shared_ptr<SPTAG::COMMON::IQuantizer> quantizer) override;
+
+            std::shared_ptr<SPTAG::COMMON::IQuantizer> GetQuantizer() override
+            {
+                LayerReadLock lock(m_layerMutex, m_layerLockEnabled);
+                return m_pQuantizer;
+            }
+
+            std::shared_ptr<const SPTAG::COMMON::IQuantizer> GetQuantizer() const override
+            {
+                LayerReadLock lock(m_layerMutex, m_layerLockEnabled);
+                return m_pQuantizer;
+            }
 
             inline float AccurateDistance(const void* pX, const void* pY) const { 
                 if (m_options.m_distCalcMethod == DistCalcMethod::L2) return m_fComputeDistance((const T*)pX, (const T*)pY, m_options.m_dim);
@@ -422,8 +499,12 @@ namespace SPTAG
                 std::shared_ptr<std::vector<std::string>> files(new std::vector<std::string>);
                 if (m_knnMode.load(std::memory_order_acquire))
                 {
-                    files->push_back("knn_vectors.bin");
-                    files->push_back("knn_deleted.bin");
+                    const std::string prefix =
+                        m_options.m_knnCheckpointGen > 0
+                            ? (std::string("knn_ckpt_") + std::to_string(m_options.m_knnCheckpointGen) + FolderSep)
+                            : std::string();
+                    files->push_back(prefix + "knn_vectors.bin");
+                    files->push_back(prefix + "knn_deleted.bin");
                     return std::move(files);
                 }
                 auto headfiles = m_topIndex->GetIndexFiles();
@@ -440,6 +521,10 @@ namespace SPTAG
             ErrorCode LoadConfig(Helper::IniReader& p_reader);
             ErrorCode LoadIndexData(const std::vector<std::shared_ptr<Helper::DiskIO>>& p_indexStreams);
             ErrorCode LoadIndexDataFromMemory(const std::vector<ByteArray>& p_indexBlobs);
+            ErrorCode PrepareSaveIndexToDir(const std::string& p_folderPath) override;
+            void RollbackSaveIndexToDir(const std::string& p_folderPath) override;
+            ErrorCode FinalizeSaveIndexToDir(const std::string& p_folderPath) override;
+            ErrorCode FinalizeLoadIndex(bool p_fromDirectory, const std::string& p_loaderDir = std::string()) override;
 
             using VectorIndex::BuildIndex;
             using VectorIndex::AddIndex;
@@ -485,6 +570,7 @@ namespace SPTAG
             inline bool NeedRefine() const
             {
                 LayerReadLock lock(m_layerMutex, m_layerLockEnabled);
+                if (m_knnMode.load(std::memory_order_acquire) || !m_topIndex) return false;
                 // Coordinated checkpoints preserve head slots and mappings; topology rebuilds compact them.
                 if (m_layerLockEnabled) return false;
                 return m_topIndex->NeedRefine();
@@ -610,10 +696,14 @@ namespace SPTAG
             void StartLayerResizeWorker();
             void RequestLayerResize();
             void RequestKnnPromotionIfNeeded();
+            ErrorCode EnsureKnnDatasetRowsLocked(SizeType targetRows, SizeType& prevVecR, SizeType& prevDelR);
+            void RollbackKnnDatasetRowsLocked(SizeType prevVecR, SizeType prevDelR);
+            void ReplaceDuplicateKnnMetaLocked(const std::string& meta, SizeType newVID, SizeType validBound);
             void CloseKnnWalLocked();
             ErrorCode OpenKnnWalLocked();
             ErrorCode AppendKnnWalRecord(std::uint8_t op, SizeType beginVID, SizeType count, const void* payload,
-                                         std::uint32_t payloadBytes);
+                                         std::uint32_t payloadBytes, std::int64_t* outPreOffset = nullptr);
+            bool RollbackKnnWalToOffset(std::int64_t preOffset);
             ErrorCode ReplayKnnWal();
             ErrorCode BuildKnnStage(std::shared_ptr<Helper::VectorSetReader>& p_reader);
             ErrorCode SearchKnnIndex(QueryResult& p_query, SearchStats* p_stats, bool p_searchDeleted,

@@ -2343,7 +2343,7 @@ namespace SPTAG::SPANN {
                     }
                 }
                 auto compEnd = std::chrono::high_resolution_clock::now();
-                if (m_opt->m_asyncMergeInSearch && m_headIndex->AllowSearchMaintenance() && realNum <= m_mergeThreshold) MergeAsync(curPostingID);
+                if (m_opt->m_asyncMergeInSearch && m_splitThreadPool != nullptr && m_headIndex->AllowSearchMaintenance() && realNum <= m_mergeThreshold) MergeAsync(curPostingID);
 
                 compLatency += ((double)std::chrono::duration_cast<std::chrono::microseconds>(compEnd - compStart).count());
 

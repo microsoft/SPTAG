@@ -313,14 +313,22 @@ SizeType VectorIndex::GetMetaMapping(std::string &meta) const
     return -1;
 }
 
-void VectorIndex::UpdateMetaMapping(const std::string &meta, SizeType i)
+SizeType VectorIndex::ExchangeMetaMapping(const std::string &meta, SizeType i)
 {
     MetadataMap *ptr = static_cast<MetadataMap *>(m_pMetaToVec.get());
+    SizeType prev = -1;
     auto iter = ptr->find(meta);
     if (iter != ptr->end())
-        DeleteIndex(iter->second);
-    ;
+        prev = iter->second;
     (*ptr)[meta] = i;
+    return prev;
+}
+
+void VectorIndex::UpdateMetaMapping(const std::string &meta, SizeType i)
+{
+    const SizeType prev = ExchangeMetaMapping(meta, i);
+    if (prev >= 0 && prev != i)
+        DeleteIndex(prev);
 }
 
 void VectorIndex::BuildMetaMapping(bool p_checkDeleted)
@@ -386,9 +394,10 @@ ErrorCode VectorIndex::SaveIndex(std::string &p_config, const std::vector<ByteAr
     if (m_pMetadata != nullptr)
         metaStart += 2;
 
-    if (ErrorCode::Success == ret && m_pQuantizer && p_indexStreams.size() > metaStart)
+    auto quantizer = GetQuantizer();
+    if (ErrorCode::Success == ret && quantizer && p_indexStreams.size() > metaStart)
     {
-        ret = m_pQuantizer->SaveQuantizer(p_indexStreams[metaStart]);
+        ret = quantizer->SaveQuantizer(p_indexStreams[metaStart]);
     }
     return ret;
 }
@@ -410,26 +419,36 @@ ErrorCode VectorIndex::SaveIndex(const std::string &p_folderPath, std::vector<Si
         (!p_allowFullyDeleted && !IsInKnnStage() && GetNumSamples() - GetNumDeleted() == 0))
         return ErrorCode::EmptyIndex;
 
-    if (GetIndexAlgoType() == IndexAlgoType::SPANN && GetParameter("IndexDirectory", "Base") != p_folderPath)
+    if (GetIndexAlgoType() == IndexAlgoType::SPANN && !IsInKnnStage())
     {
         std::string oldFolder = GetParameter("IndexDirectory", "Base");
-        ErrorCode ret = SaveIndex(oldFolder, nullptr, p_allowFullyDeleted);
-        if (ret != ErrorCode::Success || !copydirectory(oldFolder, p_folderPath))
+        if (oldFolder.empty())
         {
-            SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Failed to copy index directory contents to %s!\n",
-                         p_folderPath.c_str());
-            return ErrorCode::Fail;
+            ErrorCode setRet = SetParameter("IndexDirectory", p_folderPath, "Base");
+            if (setRet != ErrorCode::Success)
+                return setRet;
         }
+        else if (oldFolder != p_folderPath)
+        {
+            ErrorCode ret = SaveIndex(oldFolder, nullptr, p_allowFullyDeleted);
+            if (ret != ErrorCode::Success || !copydirectory(oldFolder, p_folderPath))
+            {
+                SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Failed to copy index directory contents to %s!\n",
+                             p_folderPath.c_str());
+                return ErrorCode::Fail;
+            }
 
-        if ((ret = SetParameter("IndexDirectory", p_folderPath, "Base")) != ErrorCode::Success)
-            return ret;
-        auto configFile = SPTAG::f_createIO();
-        if (configFile == nullptr || !configFile->Initialize((p_folderPath + FolderSep + "indexloader.ini").c_str(), std::ios::out))
-            return ErrorCode::FailedCreateFile;
-        if ((ret = SaveIndexConfig(configFile)) != ErrorCode::Success)
-            return ret;
+            if ((ret = SetParameter("IndexDirectory", p_folderPath, "Base")) != ErrorCode::Success)
+                return ret;
+            auto configFile = SPTAG::f_createIO();
+            if (configFile == nullptr ||
+                !configFile->Initialize((p_folderPath + FolderSep + "indexloader.ini").c_str(), std::ios::out))
+                return ErrorCode::FailedCreateFile;
+            if ((ret = SaveIndexConfig(configFile)) != ErrorCode::Success)
+                return ret;
 
-        return ErrorCode::Success;
+            return ErrorCode::Success;
+        }
     }
 
     std::string folderPath(p_folderPath);
@@ -442,22 +461,59 @@ ErrorCode VectorIndex::SaveIndex(const std::string &p_folderPath, std::vector<Si
         mkdir(folderPath.c_str());
     }
 
-    ErrorCode ret = ErrorCode::Success;
+    const bool stageAtomicTmp = IsInKnnStage();
+    const std::string configTmpSuffix = stageAtomicTmp ? ".save_tmp" : "";
+
+    struct SaveRollbackGuard
+    {
+        VectorIndex *self = nullptr;
+        const std::string *dir = nullptr;
+        bool active = true;
+        ~SaveRollbackGuard() noexcept
+        {
+            if (active && self != nullptr && dir != nullptr)
+            {
+                try
+                {
+                    self->RollbackSaveIndexToDir(*dir);
+                }
+                catch (...)
+                {
+                }
+            }
+        }
+    } rollbackGuard{this, &folderPath, true};
+
+    ErrorCode ret = PrepareSaveIndexToDir(folderPath);
+    if (ret != ErrorCode::Success)
+        return ret;
+
     {
         auto configFile = SPTAG::f_createIO();
-        if (configFile == nullptr || !configFile->Initialize((folderPath + "indexloader.ini").c_str(), std::ios::out))
+        if (configFile == nullptr ||
+            !configFile->Initialize((folderPath + "indexloader.ini" + configTmpSuffix).c_str(), std::ios::out))
+        {
             return ErrorCode::FailedCreateFile;
+        }
         if ((ret = SaveIndexConfig(configFile)) != ErrorCode::Success)
+        {
+            configFile->ShutDown();
             return ret;
+        }
+        if (!configFile->FlushAndClose())
+        {
+            return ErrorCode::DiskIOFail;
+        }
     }
 
+    auto quantizer = GetQuantizer();
     std::shared_ptr<std::vector<std::string>> indexfiles = GetIndexFiles();
     if (nullptr != m_pMetadata)
     {
         indexfiles->push_back(m_sMetadataFile);
         indexfiles->push_back(m_sMetadataIndexFile);
     }
-    if (m_pQuantizer)
+    if (quantizer)
     {
         indexfiles->push_back(m_sQuantizerFile);
     }
@@ -465,33 +521,57 @@ ErrorCode VectorIndex::SaveIndex(const std::string &p_folderPath, std::vector<Si
     for (std::string &f : *indexfiles)
     {
         std::string newfile = folderPath + f;
-        if (!direxists(newfile.substr(0, newfile.find_last_of(FolderSep)).c_str()))
-            mkdir(newfile.substr(0, newfile.find_last_of(FolderSep)).c_str());
+        auto lastSep = newfile.find_last_of(FolderSep);
+        if (lastSep != std::string::npos && !direxists(newfile.substr(0, lastSep).c_str()))
+            mkdir(newfile.substr(0, lastSep).c_str());
 
         auto ptr = SPTAG::f_createIO();
         if (ptr == nullptr || !ptr->Initialize(newfile.c_str(), std::ios::binary | std::ios::out))
+        {
+            handles.clear();
             return ErrorCode::FailedCreateFile;
+        }
         handles.push_back(std::move(ptr));
     }
 
-    if (m_pQuantizer)
+    if (quantizer)
     {
-        ret = m_pQuantizer->SaveQuantizer(handles.back());
+        ret = quantizer->SaveQuantizer(handles.back());
     }
 
     size_t metaStart = GetIndexFiles()->size();
-    if (NeedRefine() || p_mapping != nullptr)
+    if (ErrorCode::Success == ret)
     {
-        ret = RefineIndex(handles, nullptr, p_mapping);
+        if (NeedRefine() || p_mapping != nullptr)
+        {
+            ret = RefineIndex(handles, nullptr, p_mapping);
+        }
+        else
+        {
+            if (m_pMetadata != nullptr)
+                ret = m_pMetadata->SaveMetadata(handles[metaStart], handles[metaStart + 1]);
+            if (ErrorCode::Success == ret)
+                ret = SaveIndexData(handles);
+        }
     }
-    else
+    for (auto &h : handles)
     {
-        if (m_pMetadata != nullptr)
-            ret = m_pMetadata->SaveMetadata(handles[metaStart], handles[metaStart + 1]);
-        if (ErrorCode::Success == ret)
-            ret = SaveIndexData(handles);
+        if (h != nullptr && !h->FlushAndClose() && ret == ErrorCode::Success)
+            ret = ErrorCode::DiskIOFail;
     }
-    return ret;
+    handles.clear();
+
+    if (ret != ErrorCode::Success)
+    {
+        return ret;
+    }
+    ret = FinalizeSaveIndexToDir(folderPath);
+    if (ret != ErrorCode::Success)
+    {
+        return ret;
+    }
+    rollbackGuard.active = false;
+    return ErrorCode::Success;
 }
 
 ErrorCode VectorIndex::SaveIndexToFile(const std::string &p_file, IAbortOperation *p_abort, std::vector<SizeType>* p_mapping)
@@ -544,12 +624,14 @@ ErrorCode VectorIndex::SaveIndexToFile(const std::string &p_file, IAbortOperatio
             if (ErrorCode::Success == ret && m_pMetadata != nullptr)
                 ret = m_pMetadata->SaveMetadata(fp, fp);
         }
-        if (ErrorCode::Success == ret && m_pQuantizer)
+        auto quantizer = GetQuantizer();
+        if (ErrorCode::Success == ret && quantizer)
         {
-            ret = m_pQuantizer->SaveQuantizer(fp);
+            ret = quantizer->SaveQuantizer(fp);
         }
     }
-    fp->ShutDown();
+    if (!fp->FlushAndClose() && ret == ErrorCode::Success)
+        ret = ErrorCode::DiskIOFail;
 
     if (ret != ErrorCode::Success)
         std::remove(p_file.c_str());
@@ -878,8 +960,22 @@ ErrorCode VectorIndex::LoadIndex(const std::string &p_loaderFilePath, std::share
 
     Helper::IniReader iniReader;
     {
+        const std::string liveIni = folderPath + "indexloader.ini";
+        if (!fileexists(liveIni.c_str()))
+        {
+            std::error_code recoverEc;
+            for (const char* bakSuffix : {"indexloader.ini.save_bak", "indexloader.ini.knn_bak"})
+            {
+                const std::string bakIni = folderPath + bakSuffix;
+                if (fileexists(bakIni.c_str()))
+                {
+                    std::filesystem::rename(bakIni, liveIni, recoverEc);
+                    break;
+                }
+            }
+        }
         auto fp = SPTAG::f_createIO();
-        if (fp == nullptr || !fp->Initialize((folderPath + "indexloader.ini").c_str(), std::ios::in))
+        if (fp == nullptr || !fp->Initialize(liveIni.c_str(), std::ios::in))
             return ErrorCode::FailedOpenFile;
         if (ErrorCode::Success != iniReader.LoadIni(fp))
             return ErrorCode::FailedParseValue;
@@ -943,7 +1039,8 @@ ErrorCode VectorIndex::LoadIndex(const std::string &p_loaderFilePath, std::share
                                                       p_vectorIndex->m_iDataBlockSize, p_vectorIndex->m_iDataCapacity,
                                                       p_vectorIndex->m_iMetaRecordSize));
 
-        if (!(p_vectorIndex->GetMetadata()->Available()))
+        if (!(p_vectorIndex->GetMetadata()->Available() ||
+              (p_vectorIndex->IsInKnnStage() && p_vectorIndex->GetMetadata()->Count() == 0)))
         {
             SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Error: Failed to load metadata.\n");
             return ErrorCode::Fail;
@@ -962,7 +1059,7 @@ ErrorCode VectorIndex::LoadIndex(const std::string &p_loaderFilePath, std::share
             return ErrorCode::FailedParseValue;
     }
     p_vectorIndex->m_bReady = true;
-    return ErrorCode::Success;
+    return p_vectorIndex->FinalizeLoadIndex(true, folderPath);
 }
 
 ErrorCode VectorIndex::LoadIndexFromFile(const std::string &p_file, std::shared_ptr<VectorIndex> &p_vectorIndex)
@@ -1008,7 +1105,8 @@ ErrorCode VectorIndex::LoadIndexFromFile(const std::string &p_file, std::shared_
         p_vectorIndex->SetMetadata(new MemMetadataSet(
             fp, fp, p_vectorIndex->m_iDataBlockSize, p_vectorIndex->m_iDataCapacity, p_vectorIndex->m_iMetaRecordSize));
 
-        if (!(p_vectorIndex->GetMetadata()->Available()))
+        if (!(p_vectorIndex->GetMetadata()->Available() ||
+              (p_vectorIndex->IsInKnnStage() && p_vectorIndex->GetMetadata()->Count() == 0)))
         {
             SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Error: Failed to load metadata.\n");
             return ErrorCode::Fail;
@@ -1028,7 +1126,7 @@ ErrorCode VectorIndex::LoadIndexFromFile(const std::string &p_file, std::shared_
     }
 
     p_vectorIndex->m_bReady = true;
-    return ErrorCode::Success;
+    return p_vectorIndex->FinalizeLoadIndex(false);
 }
 
 ErrorCode VectorIndex::LoadIndex(const std::string &p_config, const std::vector<ByteArray> &p_indexBlobs,
@@ -1048,30 +1146,59 @@ ErrorCode VectorIndex::LoadIndex(const std::string &p_config, const std::vector<
 
     if ((p_vectorIndex = CreateInstance(algoType, valueType)) == nullptr)
         return ErrorCode::FailedParseValue;
-    if (!iniReader.GetParameter<std::string>("Base", "QuantizerFilePath", std::string()).empty())
+    const bool hasQuantizer =
+        iniReader.DoesSectionExist("Quantizer") ||
+        !iniReader.GetParameter<std::string>("Base", "QuantizerFilePath", std::string()).empty();
+    if (hasQuantizer)
     {
-        p_vectorIndex->SetQuantizer(COMMON::IQuantizer::LoadIQuantizer(p_indexBlobs[4]));
+        if (p_indexBlobs.empty())
+            return ErrorCode::FailedParseValue;
+        p_vectorIndex->SetQuantizer(COMMON::IQuantizer::LoadIQuantizer(p_indexBlobs.back()));
         if (!p_vectorIndex->m_pQuantizer)
             return ErrorCode::FailedParseValue;
     }
 
-    if ((p_vectorIndex->LoadIndexConfig(iniReader)) != ErrorCode::Success)
+    if ((ret = p_vectorIndex->LoadIndexConfig(iniReader)) != ErrorCode::Success)
         return ret;
 
     if ((ret = p_vectorIndex->LoadIndexDataFromMemory(p_indexBlobs)) != ErrorCode::Success)
         return ret;
 
     size_t metaStart = p_vectorIndex->BufferSize()->size();
+    const size_t expectedBlobs =
+        metaStart + (iniReader.DoesSectionExist("MetaData") ? 2 : 0) + (hasQuantizer ? 1 : 0);
+    if (p_indexBlobs.size() < expectedBlobs)
+        return ErrorCode::FailedParseValue;
     if (iniReader.DoesSectionExist("MetaData") && p_indexBlobs.size() >= metaStart + 2)
     {
         ByteArray pMetaIndex = p_indexBlobs[metaStart + 1];
+        if (pMetaIndex.Length() < sizeof(SizeType) + sizeof(std::uint64_t))
+            return ErrorCode::FailedParseValue;
+        SizeType metaCount = 0;
+        std::memcpy(&metaCount, pMetaIndex.Data(), sizeof(SizeType));
+        if (metaCount < 0 ||
+            pMetaIndex.Length() < sizeof(SizeType) + static_cast<std::size_t>(metaCount + 1) * sizeof(std::uint64_t))
+        {
+            return ErrorCode::FailedParseValue;
+        }
+        const auto *rawOffsets = reinterpret_cast<const std::uint64_t *>(pMetaIndex.Data() + sizeof(SizeType));
+        if (rawOffsets[metaCount] > p_indexBlobs[metaStart].Length())
+            return ErrorCode::FailedParseValue;
+        ByteArray metaDataBlob = p_indexBlobs[metaStart];
+        if (p_vectorIndex->IsInKnnStage())
+        {
+            metaDataBlob = ByteArray::Alloc(rawOffsets[metaCount]);
+            if (rawOffsets[metaCount] > 0)
+                std::memcpy(metaDataBlob.Data(), p_indexBlobs[metaStart].Data(), rawOffsets[metaCount]);
+        }
         p_vectorIndex->SetMetadata(new MemMetadataSet(
-            p_indexBlobs[metaStart],
+            std::move(metaDataBlob),
             ByteArray(pMetaIndex.Data() + sizeof(SizeType), pMetaIndex.Length() - sizeof(SizeType), false),
-            *((SizeType *)pMetaIndex.Data()), p_vectorIndex->m_iDataBlockSize, p_vectorIndex->m_iDataCapacity,
+            metaCount, p_vectorIndex->m_iDataBlockSize, p_vectorIndex->m_iDataCapacity,
             p_vectorIndex->m_iMetaRecordSize));
 
-        if (!(p_vectorIndex->GetMetadata()->Available()))
+        if (!(p_vectorIndex->GetMetadata()->Available() ||
+              (p_vectorIndex->IsInKnnStage() && p_vectorIndex->GetMetadata()->Count() == 0)))
         {
             SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Error: Failed to load metadata.\n");
             return ErrorCode::Fail;
@@ -1084,8 +1211,15 @@ ErrorCode VectorIndex::LoadIndex(const std::string &p_config, const std::vector<
         metaStart += 2;
     }
 
+    if (!p_vectorIndex->m_pQuantizer && iniReader.DoesSectionExist("Quantizer") && p_indexBlobs.size() > metaStart)
+    {
+        p_vectorIndex->SetQuantizer(COMMON::IQuantizer::LoadIQuantizer(p_indexBlobs[metaStart]));
+        if (!p_vectorIndex->m_pQuantizer)
+            return ErrorCode::FailedParseValue;
+    }
+
     p_vectorIndex->m_bReady = true;
-    return ErrorCode::Success;
+    return p_vectorIndex->FinalizeLoadIndex(false);
 }
 
 std::shared_ptr<VectorIndex> VectorIndex::Clone(std::string p_clone)

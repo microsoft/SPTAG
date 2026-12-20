@@ -185,17 +185,21 @@ mode (`KnnThreshold > 0`, e.g. `5000`):
 
 - **Stage 0 (`live vectors < KnnThreshold`)**: Skips head clustering, BKT/KDT
   graph construction, and posting I/O, serving exact SIMD KNN over flat
-  in-memory vectors (`knn_vectors.bin`, `knn_deleted.bin`, optional metadata).
-  Tenants and standalone indexes may be created with `0` or `< 64` seed vectors
-  (`>= 1` seed vector when RaBitQ quantization is enabled so the quantizer can
-  fit). Crash safety uses CRC32-framed `knn_wal.bin` with torn-tail truncation
-  in standalone mode and the shared `recovery_log` + snapshot checkpoints in
-  `TenantIndexManager`.
+  in-memory vectors (`knn_vectors.bin`, `knn_deleted.bin`, optional metadata and
+  quantizer). Tenants and standalone indexes may be created with `0` or `< 64`
+  seed vectors (`>= 1` seed vector when RaBitQ quantization is enabled so the
+  quantizer can fit). Standalone persistence uses generation-switched base
+  checkpoints (`knn_ckpt_<gen>/`, `KnnCheckpointGen` in atomically renamed
+  `indexloader.ini`) plus `fdatasync`'d CRC32-framed WAL files (`knn_wal.bin` /
+  `knn_wal_<gen>.bin`) with torn-tail truncation on recovery; `TenantIndexManager`
+  uses the shared `recovery_log` + immutable `snapshot_<N>/` checkpoints.
 - **Background promotion (`live vectors >= KnnThreshold`)**: A background worker
   snapshots Stage-0 vectors, builds the `Head + Posting` index without blocking
-  foreground `Search`, `AddIndexId`, or `DeleteIndex`, replays concurrent delta
-  mutations, and atomically switches over under `LayerMutex`. Promotion is
-  one-way (subsequent deletes do not downgrade `Head + Posting` back to Stage 0).
+  foreground `Search`, `AddIndex` / `Insert`, or `DeleteIndex`, replays
+  concurrent delta mutations, durably stages `HeadIndex/*`, `spann_metadata.bin`,
+  `spann_quantizer.bin`, and `indexloader.ini`, and atomically switches over
+  under `LayerMutex`. Promotion is one-way (subsequent deletes do not downgrade
+  `Head + Posting` back to Stage 0).
 
 ## TiKV repair and performance boundaries
 

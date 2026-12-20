@@ -101,7 +101,10 @@ namespace SPTAG
             ErrorCode Save(const std::string& filename) override { 
                 auto ptr = f_createIO();
                 if (ptr == nullptr || !ptr->Initialize(filename.c_str(), std::ios::binary | std::ios::out)) return ErrorCode::FailedCreateFile;
-                return Save(ptr);
+                ErrorCode ret = Save(ptr);
+                if (!ptr->FlushAndClose() && ret == ErrorCode::Success)
+                    return ErrorCode::DiskIOFail;
+                return ret;
             }
             ErrorCode Load(std::shared_ptr<Helper::DiskIO> ptr, SizeType blockSize, SizeType capacity) override { 
                 SizeType CR;
@@ -228,7 +231,10 @@ namespace SPTAG
                 auto ptr = f_createIO();
                 if (!ptr || !ptr->Initialize(filename.c_str(), std::ios::binary | std::ios::out))
                     return ErrorCode::FailedCreateFile;
-                return Save(ptr);
+                ErrorCode ret = Save(ptr);
+                if (!ptr->FlushAndClose() && ret == ErrorCode::Success)
+                    return ErrorCode::DiskIOFail;
+                return ret;
             }
             ErrorCode Load(std::shared_ptr<Helper::DiskIO> ptr, SizeType, SizeType capacity) override
             {

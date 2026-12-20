@@ -264,8 +264,17 @@ std::pair<std::uint64_t, std::uint64_t> FileMetadataSet::BufferSize() const
 void FileMetadataSet::Add(const ByteArray &data)
 {
     std::unique_lock<std::shared_timed_mutex> lock(*static_cast<std::shared_timed_mutex *>(m_lock.get()));
+    const std::size_t prevNewDataSize = m_newdata.size();
     m_newdata.insert(m_newdata.end(), data.Data(), data.Data() + data.Length());
-    m_offsets.push_back(m_offsets.back() + data.Length());
+    try
+    {
+        m_offsets.push_back(m_offsets.back() + data.Length());
+    }
+    catch (...)
+    {
+        m_newdata.resize(prevNewDataSize);
+        throw;
+    }
 }
 
 ErrorCode FileMetadataSet::SaveMetadata(std::shared_ptr<Helper::DiskIO> p_metaOut,
@@ -340,6 +349,7 @@ ErrorCode MemMetadataSet::Init(std::shared_ptr<Helper::DiskIO> p_metain, std::sh
                                std::uint64_t p_blockSize, std::uint64_t p_capacity, std::uint64_t p_metaSize, SizeType start, SizeType count)
 {
     IOBINARY(p_metaindexin, ReadBinary, sizeof(m_count), (char *)&m_count);
+    if (m_count < 0) return ErrorCode::FailedParseValue;
     if (start > m_count) start = m_count;
     if (count < 0 || count > m_count - start) count = m_count - start;
 
@@ -523,11 +533,20 @@ void MemMetadataSet::Add(const ByteArray &data)
 {
     auto &m_offsets = *static_cast<MetadataOffsets *>(m_pOffsets.get());
     std::unique_lock<std::shared_timed_mutex> lock(*static_cast<std::shared_timed_mutex *>(m_lock.get()));
+    const std::size_t prevNewDataSize = m_newdata.size();
     m_newdata.insert(m_newdata.end(), data.Data(), data.Data() + data.Length());
-    if (!m_offsets.push_back(m_offsets.back() + data.Length()))
+    try
     {
-        SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Insert MetaIndex error! DataCapacity overflow!\n");
-        m_newdata.resize(m_newdata.size() - data.Length());
+        if (!m_offsets.push_back(m_offsets.back() + data.Length()))
+        {
+            SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Insert MetaIndex error! DataCapacity overflow!\n");
+            m_newdata.resize(prevNewDataSize);
+        }
+    }
+    catch (...)
+    {
+        m_newdata.resize(prevNewDataSize);
+        throw;
     }
 }
 

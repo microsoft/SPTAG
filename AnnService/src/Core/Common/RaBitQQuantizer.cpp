@@ -566,12 +566,12 @@ ErrorCode RaBitQQuantizer::LoadQuantizer(std::uint8_t* p_raw_bytes)
 
 bool RaBitQQuantizer::GetEnableADC() const
 {
-    return m_enable_adc;
+    return m_enable_adc.load(std::memory_order_acquire);
 }
 
 void RaBitQQuantizer::SetEnableADC(bool p_enable_adc)
 {
-    m_enable_adc = p_enable_adc;
+    m_enable_adc.store(p_enable_adc, std::memory_order_release);
 }
 
 QuantizerType RaBitQQuantizer::GetQuantizerType() const

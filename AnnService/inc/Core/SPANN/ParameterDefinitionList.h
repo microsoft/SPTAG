@@ -246,5 +246,6 @@ DefineSSDParameter(m_layerStoragePrefixes, std::string, std::string(""), "LayerS
 // Adaptive small-dataset KNN stage
 DefineSSDParameter(m_knnThreshold, SizeType, 0, "KnnThreshold")
 DefineSSDParameter(m_inKnnStage, bool, false, "InKnnStage")
+DefineSSDParameter(m_knnCheckpointGen, std::uint64_t, 0, "KnnCheckpointGen")
 
 #endif
