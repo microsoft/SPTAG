@@ -2051,7 +2051,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 return Ok(());
             }
 
-            let (num_clusters, mut counts, medoids, centers, local_indices) =
+            let (num_clusters, mut counts, mut medoids, mut centers, local_indices) =
                 self.run_two_means_on_live(&live_entries);
 
             if num_clusters <= 1 {
@@ -2111,8 +2111,50 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                     candidate_head_vids[k] = head_id;
                     candidate_head_vers[k] = head_entry[VID_BYTES];
                 } else {
-                    let medoid_entry = &live_entries[medoids[k]];
-                    let (m_vid, m_ver, _) = parse_entry(medoid_entry, vec_data_size);
+                    let (mut m_vid, mut m_ver, _) =
+                        parse_entry(&live_entries[medoids[k]], vec_data_size);
+                    if m_vid == head_id
+                        || self.parent.contain_sample_in_layer(m_vid, self.layer + 1)
+                    {
+                        // Under `ExcludeHead=false`, ~20% of posting entries are already heads in
+                        // `layer + 1`. Picking an existing head forces a merge into its already-full
+                        // posting (`current_len > posting_limit`), triggering an endless domino
+                        // merge-split cascade. Prefer the closest non-head live entry in cluster `k`.
+                        let first = if k == 0 { 0 } else { counts[0] };
+                        let q_opt = self.parent.quantizer_ref();
+                        let dist_method = self.parent.dist_calc_method();
+                        let center_adc =
+                            q_opt.and_then(|q| q.prepare_stored_code_query(&centers[k]));
+                        let mut best_non_head: Option<(usize, SizeType, u8, f32)> = None;
+                        for j in 0..counts[k] {
+                            let lidx = local_indices[first + j] as usize;
+                            let (cvid, cver, cvec) =
+                                parse_entry(&live_entries[lidx], vec_data_size);
+                            if cvid >= 0
+                                && cvid != head_id
+                                && !self.parent.contain_sample_in_layer(cvid, self.layer + 1)
+                            {
+                                let d = self.eval_head_to_data_dist(
+                                    q_opt,
+                                    dist_method,
+                                    center_adc.as_deref(),
+                                    &centers[k],
+                                    cvec,
+                                );
+                                if best_non_head.is_none_or(|(_, _, _, bd)| d < bd) {
+                                    best_non_head = Some((lidx, cvid, cver, d));
+                                }
+                            }
+                        }
+                        if let Some((b_idx, b_vid, b_ver, _)) = best_non_head {
+                            m_vid = b_vid;
+                            m_ver = b_ver;
+                            medoids[k] = b_idx;
+                            centers[k] = live_entries[b_idx]
+                                [META_BYTES..META_BYTES + vec_data_size]
+                                .to_vec();
+                        }
+                    }
                     candidate_head_vids[k] = m_vid;
                     candidate_head_vers[k] = m_ver;
                 }
@@ -2457,11 +2499,13 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             }
 
             drop(_commit_guards);
-            // Release `active_splits` & `split_list` BEFORE scheduling follow-up `split_async` in case `same_head` still exceeds `posting_limit`.
             active_guard.release_early();
 
             for k in 0..2 {
-                if counts[k] > posting_limit && new_heads_id[k] >= 0 {
+                if counts[k] > posting_limit
+                    && new_heads_id[k] >= 0
+                    && new_heads_id[k] != head_id
+                {
                     self.split_async(new_heads_id[k], counts[k] as i32);
                 }
             }
