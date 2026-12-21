@@ -1791,6 +1791,16 @@ pub fn run_with_stop_signal(
 
                             match (method.as_str(), path.as_str()) {
                                 ("GET", "/healthz") | ("GET", "/") => {
+                                    if !w.has_healthy_grant() {
+                                        let w_chk = Arc::clone(&w);
+                                        let h_chk = Arc::clone(&h);
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            if w_chk.prepare_rebind_if_epoch_advanced() {
+                                                let _ = h_chk.rebind_worker(&w_chk);
+                                            }
+                                        })
+                                        .await;
+                                    }
                                     let healthy = w.has_healthy_grant();
                                     let status = if healthy {
                                         "HTTP/1.1 200 OK"
@@ -1945,6 +1955,16 @@ pub fn run_with_stop_signal(
                                 }
                                 ("POST", "/v1/insert") => {
                                     if !w.has_healthy_grant() {
+                                        let w_chk = Arc::clone(&w);
+                                        let h_chk = Arc::clone(&h);
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            if w_chk.prepare_rebind_if_epoch_advanced() {
+                                                let _ = h_chk.rebind_worker(&w_chk);
+                                            }
+                                        })
+                                        .await;
+                                    }
+                                    if !w.has_healthy_grant() {
                                         write_http_json(
                                             &mut stream,
                                             "HTTP/1.1 409 Conflict",
@@ -2046,6 +2066,16 @@ pub fn run_with_stop_signal(
                                     }
                                 }
                                 ("POST", "/v1/delete") => {
+                                    if !w.has_healthy_grant() {
+                                        let w_chk = Arc::clone(&w);
+                                        let h_chk = Arc::clone(&h);
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            if w_chk.prepare_rebind_if_epoch_advanced() {
+                                                let _ = h_chk.rebind_worker(&w_chk);
+                                            }
+                                        })
+                                        .await;
+                                    }
                                     if !w.has_healthy_grant() {
                                         write_http_json(
                                             &mut stream,

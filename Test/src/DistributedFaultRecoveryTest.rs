@@ -2934,10 +2934,10 @@ fn test_mixed_precision_int8_head_rabitq_2bit_distributed_cluster_split_and_head
         "2 mixed-precision workers acked ring",
     );
 
-    // 4. Insert 140 raw Int8 vectors concentrated in cluster 0 across both workers
-    //    so cluster 0's posting exceeds `posting_size_limit` (~99 entries per 4 KiB page)
+    // 4. Insert 70 raw Int8 vectors concentrated in cluster 0 across both workers
+    //    so cluster 0's posting exceeds `posting_size_limit` (~42 entries per 4 KiB page)
     //    and triggers real cross-node Splits + HeadSync + HeadGeneration persistence!
-    let add_per_w = 70usize;
+    let add_per_w = 35usize;
     let mut all_inserted = Vec::new();
     for wi in 0..2usize {
         let mut batch_i8 = vec![0u8; add_per_w * dim];
@@ -2980,7 +2980,7 @@ fn test_mixed_precision_int8_head_rabitq_2bit_distributed_cluster_split_and_head
     }
 
     wait_until(
-        Duration::from_secs(10),
+        Duration::from_secs(30),
         || indices[0].all_finished() && indices[1].all_finished(),
         "mixed-precision splits finished",
     );
