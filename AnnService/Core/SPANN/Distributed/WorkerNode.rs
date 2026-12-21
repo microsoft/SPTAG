@@ -1170,6 +1170,50 @@ impl WorkerNode {
         }
     }
 
+    /// Checks whether `MembershipLease` has activated a newer epoch `r.epoch > self.grant_epoch()`
+    /// in which this worker's `(slot, endpoint)` is still an active member. If so, surrenders any
+    /// old epoch lease, updates peer endpoints, and resets `bound_epoch` to `0` so the caller can
+    /// immediately re-bind (`SpannIndex::set_worker`) onto `r.epoch` with zero process restart!
+    pub fn prepare_rebind_if_epoch_advanced(&self) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        let Some(auth) = self.inner.authority.read().clone() else {
+            return false;
+        };
+        let Ok((r, _)) = auth.read() else {
+            return false;
+        };
+        let cur_ep = self.grant_epoch();
+        if !r.active || r.epoch <= cur_ep {
+            return false;
+        }
+        let local_idx = self.inner.core.local_node_index();
+        if local_idx <= 0 {
+            return false;
+        }
+        let slot_i = (local_idx - 1) as usize;
+        let (h, p) = self.inner.core.local_endpoint();
+        let self_ep = MembershipLease::format_endpoint(&h, &p);
+        if slot_i >= r.slots.len() || r.slots[slot_i] != self_ep {
+            return false;
+        }
+
+        let _guard = self.inner.bind_mutex.lock();
+        if self.grant_epoch() >= r.epoch {
+            return false;
+        }
+        if let Some(old_io) = self.inner.leased_io.write().take() {
+            old_io.shut_down();
+        }
+        self.inner.core.update_peer_address_table(&r.slots);
+        self.inner.bound_epoch.store(0, Ordering::Release);
+        self.inner
+            .dispatcher_view_received
+            .store(false, Ordering::Release);
+        true
+    }
+
     #[inline]
     pub fn is_enabled(&self) -> bool {
         self.inner.core.is_enabled()

@@ -2833,7 +2833,7 @@ fn test_mixed_precision_int8_head_rabitq_2bit_distributed_cluster_split_and_head
         o.head_index_folder = "HeadIndex".to_string();
         o.ssd_mapping_file = "posting.bin".to_string();
         o.delete_id_file = "version.map".to_string();
-        o.replica_count = 2;
+        o.replica_count = 4;
         o.posting_page_limit = 1;
         o.posting_vector_limit = 14;
         o.merge_threshold = 3;
@@ -2906,6 +2906,8 @@ fn test_mixed_precision_int8_head_rabitq_2bit_distributed_cluster_split_and_head
         .unwrap();
         w.set_authority(Arc::clone(&auth));
 
+        let w_cold = dir.path().join(format!("cold_w{wi}"));
+        copy_dir_recursive(&cold_dir, &w_cold);
         let pb_dir = dir.path().join(format!("pb_w{wi}"));
         fs::create_dir_all(&pb_dir).unwrap();
         let idx = Arc::new(SpannIndex::<f32>::new());
@@ -2914,10 +2916,8 @@ fn test_mixed_precision_int8_head_rabitq_2bit_distributed_cluster_split_and_head
             o.recovery = true;
             o.tikv_pd_addresses = cluster.pd_addr.clone();
             o.tikv_key_prefix = prefix.to_string();
-            o.remote_append_timeout_sec = 3;
-            o.remote_append_retry = 2;
         });
-        idx.load_from_folder(&cold_dir).unwrap();
+        idx.load_from_folder(&w_cold).unwrap();
         // Verify mixed-precision invariant BEFORE and AFTER distributed Splits/HeadSync:
         let top_before = idx.shared_state().top_index.load().clone().unwrap();
         assert_eq!(top_before.get_vector_value_type(), VectorValueType::Int8);
@@ -3027,7 +3027,9 @@ fn test_mixed_precision_int8_head_rabitq_2bit_distributed_cluster_split_and_head
         o.tikv_pd_addresses = cluster.pd_addr.clone();
         o.tikv_key_prefix = prefix.to_string();
     });
-    reopened.load_from_folder(&cold_dir).unwrap();
+    reopened
+        .load_from_folder(&dir.path().join("cold_w0"))
+        .unwrap();
     let top_after = reopened.shared_state().top_index.load().clone().unwrap();
     assert_eq!(
         top_after.get_vector_value_type(),

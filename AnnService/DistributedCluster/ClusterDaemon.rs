@@ -471,6 +471,7 @@ trait TypedWorkerHandle: Send + Sync {
     fn force_merge(&self, head_id: SizeType) -> Result<(), ErrorCode>;
     fn checkpoint(&self) -> Result<(), String>;
     fn all_finished(&self) -> bool;
+    fn rebind_worker(&self, worker: &Arc<WorkerNode>) -> Result<(), String>;
     fn detach_and_surrender(&self);
 }
 
@@ -601,6 +602,12 @@ impl<T: VectorElement> TypedWorkerHandle for TypedSpannHandle<T> {
 
     fn all_finished(&self) -> bool {
         self.idx.all_finished()
+    }
+
+    fn rebind_worker(&self, worker: &Arc<WorkerNode>) -> Result<(), String> {
+        self.idx
+            .set_worker(Some(Arc::clone(worker)))
+            .map_err(|e| format!("rebind_worker failed: {e:?}"))
     }
 
     fn detach_and_surrender(&self) {
@@ -1732,6 +1739,28 @@ pub fn run_with_stop_signal(
             let http_stop = Arc::new(AtomicBool::new(false));
             let inflight_queries = Arc::new(AtomicUsize::new(0));
             let query_cap = max_concurrent_queries.max(1);
+
+            // Background epoch reconciler: when control plane activates Epoch E+1 and this worker
+            // slot remains in the active roster, seamlessly re-bind LeaseGuardedPostingIO,
+            // BatchAppendWAL, HeadSyncLog shards, and evacuated journal adoption without restart!
+            {
+                let w_rebind = Arc::clone(&worker);
+                let h_rebind = Arc::clone(&typed_handle);
+                let stop_rebind = Arc::clone(&http_stop);
+                rt.spawn(async move {
+                    while !stop_rebind.load(Ordering::Acquire) {
+                        let w_chk = Arc::clone(&w_rebind);
+                        let h_chk = Arc::clone(&h_rebind);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if w_chk.prepare_rebind_if_epoch_advanced() {
+                                let _ = h_chk.rebind_worker(&w_chk);
+                            }
+                        })
+                        .await;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                });
+            }
 
             if let Some(ref haddr) = http_addr {
                 let listener = rt
