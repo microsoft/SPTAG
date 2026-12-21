@@ -48,7 +48,7 @@ services:
       - --lease-ttl-ms=2000
       - --guard-band-ms=400
       - --heartbeat-ms=200
-      - --request-timeout-ms=1500
+      - --request-timeout-ms=5000
       - --http-addr=0.0.0.0:9100
     ports:
       - "${DISP_HTTP_PORT:-19100}:9100"

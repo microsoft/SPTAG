@@ -2691,7 +2691,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                     continue;
                 }
                 let mut placed_all = false;
-                for _reroute_attempt in 0..4 {
+                for reroute_attempt in 0..8u64 {
                     let (_, selections) = self.rng_selection(ws, vec_slice, -1)?;
                     if selections.is_empty() {
                         return Err(ErrorCode::Fail);
@@ -2735,7 +2735,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                         placed_all = true;
                         break;
                     }
-                    thread::sleep(Duration::from_millis(5));
+                    thread::sleep(Duration::from_millis((10 * (reroute_attempt + 1)).min(50)));
                 }
                 if !placed_all {
                     return Err(ErrorCode::Fail);

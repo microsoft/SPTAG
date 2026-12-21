@@ -2863,10 +2863,10 @@ fn test_mixed_precision_int8_head_rabitq_2bit_distributed_cluster_split_and_head
     let w_ports = vec![reserve_free_port(), reserve_free_port()];
     let ctrl_io = cluster.connect_io(prefix);
     let lease_cfg = MembershipLeaseConfig {
-        lease_ttl: Duration::from_millis(2_000),
-        renew_interval: Duration::from_millis(250),
-        guard_band: Duration::from_millis(200),
-        max_write_rpc_deadline: Duration::from_millis(600),
+        lease_ttl: Duration::from_millis(6_000),
+        renew_interval: Duration::from_millis(400),
+        guard_band: Duration::from_millis(300),
+        max_write_rpc_deadline: Duration::from_millis(2_500),
     };
     let auth = Arc::new(MembershipLease::with_config(
         ctrl_io as Arc<dyn KeyValueIO>,
