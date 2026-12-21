@@ -3617,7 +3617,19 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                             };
                             absent = cur_opt.is_none();
                             if absent == self.parent.contain_sample_in_layer(cid, self.layer + 1) {
-                                return Err(ErrorCode::DiskIOFail);
+                                if let Some(ref hs_log) = *self.head_sync_log.read() {
+                                    let n_shards = worker_opt
+                                        .as_ref()
+                                        .map_or(1, |wk| wk.num_worker_nodes().max(1));
+                                    for s in 0..n_shards {
+                                        hs_log.reconcile_shard(s);
+                                    }
+                                }
+                                if absent
+                                    == self.parent.contain_sample_in_layer(cid, self.layer + 1)
+                                {
+                                    return Err(ErrorCode::DiskIOFail);
+                                }
                             }
                             existing = cur_opt.unwrap_or_default();
                         }

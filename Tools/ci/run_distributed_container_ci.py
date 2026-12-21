@@ -277,7 +277,9 @@ def main() -> int:
         assert c_ro == 503 and b_ro.get("code") == "storage_error", f"Expected 503 storage_error on read outage, got {c_ro} {b_ro}"
         http_json("POST", f"{kv_url}/v1/fault/clear", {})
 
-        # Full storage write outage fails closed, and retrying same request_id after recovery converges to identical VIDs!
+        # Full storage write outage fails closed (either 503 storage_error before lease expiry,
+        # or 409 lease_fenced once blocked lease renewal expires the write grant!), and retrying
+        # the same request_id after recovery converges to identical VIDs!
         outage_vecs = [make_distinct_vector(9, j) for j in range(6)]
         http_json("POST", f"{kv_url}/v1/fault/configure", {"fail_all_writes": True})
         c_wo, b_wo = http_json(
@@ -285,8 +287,15 @@ def main() -> int:
             f"{disp_url}/v1/insert",
             {"request_id": "c3-idem-req", "vectors": outage_vecs, "allow_failover": False},
         )
-        assert c_wo == 503 and b_wo.get("code") in ("storage_error", "lease_fenced"), f"Expected write outage error, got {c_wo} {b_wo}"
+        assert c_wo in (409, 503) and b_wo.get("code") in ("storage_error", "lease_fenced"), (
+            f"Expected write outage fail-closed error, got {c_wo} {b_wo}"
+        )
         http_json("POST", f"{kv_url}/v1/fault/clear", {})
+        wait_until(
+            "workers re-acquire healthy lease grants after write outage clears",
+            6.0,
+            lambda: all(http_json("GET", f"{u}/healthz", timeout=2.0)[0] == 200 for u in w_urls),
+        )
 
         c_r1, b_r1 = http_json("POST", f"{disp_url}/v1/insert", {"request_id": "c3-idem-req", "vectors": outage_vecs})
         c_r2, b_r2 = http_json("POST", f"{disp_url}/v1/insert", {"request_id": "c3-idem-req", "vectors": outage_vecs})
