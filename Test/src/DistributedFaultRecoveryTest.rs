@@ -63,13 +63,17 @@ use tonic::{Request, Response, Status};
 // ============================================================================
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+static CLUSTER_TEST_MUTEX: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 struct ScopedDir {
+    _serial_guard: parking_lot::MutexGuard<'static, ()>,
     path: PathBuf,
 }
 
 impl ScopedDir {
     fn new(prefix: &str) -> Self {
+        let guard = CLUSTER_TEST_MUTEX.lock();
+        sptag::Core::SPANN::Distributed::global_faults().clear();
         let id = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -80,7 +84,10 @@ impl ScopedDir {
             let _ = fs::remove_dir_all(&path);
         }
         fs::create_dir_all(&path).expect("create test dir");
-        Self { path }
+        Self {
+            _serial_guard: guard,
+            path,
+        }
     }
 
     fn path(&self) -> &Path {
@@ -90,6 +97,7 @@ impl ScopedDir {
 
 impl Drop for ScopedDir {
     fn drop(&mut self) {
+        sptag::Core::SPANN::Distributed::global_faults().clear();
         let _ = fs::remove_dir_all(&self.path);
     }
 }
