@@ -86,13 +86,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: nightly-asan
-      - name: Run core, concurrent, and visibility suites under AddressSanitizer
+      - name: Run core, concurrent, visibility, and distributed suites under AddressSanitizer
         run: >-
           cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu
           --test CommonHelperTest
           --test IniReaderTest
           --test ConcurrentHashMapTest
           --test DedupCandidateTest
+          --test DistributedTest
 
   linux-feature-matrix:
     runs-on: ubuntu-24.04

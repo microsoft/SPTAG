@@ -179,7 +179,7 @@ run_asan() {
     ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:strict_string_checks=1" \
     RUSTFLAGS="-Zsanitizer=address" \
       cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu \
-      --test CommonHelperTest --test IniReaderTest --test ConcurrentHashMapTest --test DedupCandidateTest
+      --test CommonHelperTest --test IniReaderTest --test ConcurrentHashMapTest --test DedupCandidateTest --test DistributedTest
   else
     echo "WARN: nightly toolchain not installed; install via 'rustup toolchain install nightly -c rust-src' for ASAN."
     cargo test --release --test CommonHelperTest --test IniReaderTest --test ConcurrentHashMapTest --test DedupCandidateTest
