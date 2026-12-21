@@ -1,7 +1,8 @@
 # Distributed SPANN / SPFresh Execution Flow Graphs & Fault-Tolerance Architecture
 
 [Documentation index](README.md) | [TiKV storage integration](TiKV-Integration.md) |
-[System architecture](Architecture.md) | [CI/CD verification](CI-CD.md)
+[System architecture](Architecture.md) | [CI/CD verification](CI-CD.md) |
+[Editable Excalidraw flow diagrams (`G1–E6` + error model)](figures/distributed-fault-tolerance.excalidraw)
 
 This document defines the execution flow graphs, step-by-step state machines,
 failure modes, storage-commit fencing invariants, and client feedback contracts
