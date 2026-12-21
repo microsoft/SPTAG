@@ -2,8 +2,8 @@
 //! cluster gateway, cold index publisher, and membership control-plane CLI.
 
 use crate::Core::SPANN::Distributed::{
-    global_faults, hit_fault, purge_insert_receipts_by_prefix, DispatcherNode, FaultAction,
-    FaultRule, MembershipLease, MembershipLeaseConfig, WorkerNode,
+    global_faults, hit_fault, insert_payload_digest, purge_insert_receipts_by_prefix,
+    DispatcherNode, FaultAction, FaultRule, MembershipLease, MembershipLeaseConfig, WorkerNode,
 };
 use crate::Core::SPANN::{
     open_distributed_base, publish_distributed_base, SpannIndex, TikvIo, TikvIoConfig,
@@ -440,6 +440,51 @@ async fn http_post_json(
     }
 }
 
+async fn http_get_json(
+    endpoint: &str,
+    path: &str,
+    timeout: Duration,
+) -> Result<(u16, serde_json::Value), &'static str> {
+    let req_bytes = format!(
+        "GET {path} HTTP/1.1\r\nHost: {endpoint}\r\nConnection: close\r\n\r\n"
+    );
+    let fut = async {
+        let mut stream = TcpStream::connect(endpoint)
+            .await
+            .map_err(|_| "unavailable")?;
+        stream
+            .write_all(req_bytes.as_bytes())
+            .await
+            .map_err(|_| "unavailable")?;
+        let mut resp_buf = Vec::with_capacity(2048);
+        stream
+            .read_to_end(&mut resp_buf)
+            .await
+            .map_err(|_| "unavailable")?;
+        let Some(hdr_end) = resp_buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|p| p + 4)
+        else {
+            return Err("protocol_error");
+        };
+        let hdr = std::str::from_utf8(&resp_buf[..hdr_end]).map_err(|_| "protocol_error")?;
+        let status_code: u16 = hdr
+            .lines()
+            .next()
+            .and_then(|l| l.split_ascii_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .ok_or("protocol_error")?;
+        let json_val: serde_json::Value =
+            serde_json::from_slice(&resp_buf[hdr_end..]).unwrap_or_else(|_| serde_json::json!({}));
+        Ok((status_code, json_val))
+    };
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(res) => res,
+        Err(_) => Err("timeout"),
+    }
+}
+
 async fn wait_for_os_shutdown_signal() {
     #[cfg(unix)]
     {
@@ -466,6 +511,7 @@ trait TypedWorkerHandle: Send + Sync {
         vectors: &[Vec<f32>],
         item_keys: Option<&[String]>,
     ) -> Result<Vec<SizeType>, ErrorCode>;
+    fn has_idempotency_conflict(&self, vectors: &[Vec<f32>], item_keys: &[String]) -> bool;
     fn delete_vid(&self, vid: SizeType) -> Result<(), ErrorCode>;
     fn force_split(&self, head_id: SizeType) -> Result<(), ErrorCode>;
     fn force_merge(&self, head_id: SizeType) -> Result<(), ErrorCode>;
@@ -566,6 +612,40 @@ impl<T: VectorElement> TypedWorkerHandle for TypedSpannHandle<T> {
             item_keys,
             None,
         )
+    }
+
+    fn has_idempotency_conflict(&self, vectors: &[Vec<f32>], item_keys: &[String]) -> bool {
+        let Some(ds0) = self.idx.dynamic_searcher(0) else {
+            return false;
+        };
+        let dim = self.feature_dim();
+        let row_width = (dim * std::mem::size_of::<T>()) as u32;
+        let vid_sz = std::mem::size_of::<SizeType>();
+        for (row, key) in vectors.iter().zip(item_keys.iter()) {
+            if key.is_empty() || row.len() != dim {
+                continue;
+            }
+            let row_bytes = f32_row_to_elem_bytes::<T>(row);
+            let full_key = format!("insert/item/{key}");
+            if let Ok(Some(val)) = ds0.baseline_db().get_str(&full_key, Duration::from_secs(2)) {
+                if val.len() == vid_sz + 8 + 4 {
+                    let stored_digest =
+                        u64::from_le_bytes(val[vid_sz..vid_sz + 8].try_into().unwrap());
+                    let stored_width =
+                        u32::from_le_bytes(val[vid_sz + 8..vid_sz + 12].try_into().unwrap());
+                    if stored_width != row_width
+                        || stored_digest != insert_payload_digest(&row_bytes)
+                    {
+                        return true;
+                    }
+                } else if val.len() == vid_sz + row_bytes.len() {
+                    if &val[vid_sz..] != row_bytes.as_slice() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn delete_vid(&self, vid: SizeType) -> Result<(), ErrorCode> {
@@ -1231,6 +1311,35 @@ pub fn run_with_stop_signal(
                                     }
                                     if let Some(new_http) = req.worker_http_endpoints {
                                         *whttp.write() = new_http;
+                                    }
+                                    let _ = d.refresh_authority();
+                                    let target_ep = req.expected_epoch + 1;
+                                    // Prompt surviving reachable workers to synchronously complete their Epoch E+1 rebind
+                                    // so subsequent peer RPCs see converged grant_epoch with zero handover race!
+                                    let eps_snap = whttp.read().clone();
+                                    for ep in eps_snap.iter().filter(|s| !s.is_empty()) {
+                                        let poke_deadline = Instant::now() + Duration::from_secs(2);
+                                        while Instant::now() < poke_deadline {
+                                            match http_get_json(
+                                                ep,
+                                                "/healthz",
+                                                Duration::from_millis(400),
+                                            )
+                                            .await
+                                            {
+                                                Ok((200, j))
+                                                    if j.get("grant_epoch")
+                                                        .and_then(|v| v.as_u64())
+                                                        == Some(target_ep as u64) =>
+                                                {
+                                                    break;
+                                                }
+                                                _ => {
+                                                    tokio::time::sleep(Duration::from_millis(50))
+                                                        .await;
+                                                }
+                                            }
+                                        }
                                     }
                                     let _ = d.refresh_authority();
                                     write_http_json(
@@ -2002,6 +2111,8 @@ pub fn run_with_stop_signal(
                                         })
                                     };
                                     let has_keys = keys_opt.is_some();
+                                    let keys_for_check = keys_opt.clone();
+                                    let vecs_for_check = req.vectors.clone();
                                     let h_blocking = Arc::clone(&h);
                                     let vecs = req.vectors;
                                     let res = tokio::task::spawn_blocking(move || {
@@ -2032,22 +2143,49 @@ pub fn run_with_stop_signal(
                                             .await;
                                         }
                                         Err(ErrorCode::Fail) if has_keys => {
-                                            // Distinguish idempotent payload conflict vs peer/storage failure:
-                                            let code = if w.has_healthy_grant() {
-                                                "idempotency_conflict"
+                                            let h_chk = Arc::clone(&h);
+                                            let is_conflict = tokio::task::spawn_blocking(move || {
+                                                keys_for_check.as_deref().is_some_and(|ks| {
+                                                    h_chk.has_idempotency_conflict(&vecs_for_check, ks)
+                                                })
+                                            })
+                                            .await
+                                            .unwrap_or(false);
+
+                                            if is_conflict {
+                                                write_http_json(
+                                                    &mut stream,
+                                                    "HTTP/1.1 409 Conflict",
+                                                    &serde_json::json!({
+                                                        "status": "error",
+                                                        "code": "idempotency_conflict",
+                                                        "worker": worker_index,
+                                                    }),
+                                                )
+                                                .await;
+                                            } else if !w.has_healthy_grant() {
+                                                write_http_json(
+                                                    &mut stream,
+                                                    "HTTP/1.1 409 Conflict",
+                                                    &serde_json::json!({
+                                                        "status": "error",
+                                                        "code": "lease_fenced",
+                                                        "worker": worker_index,
+                                                    }),
+                                                )
+                                                .await;
                                             } else {
-                                                "lease_fenced"
-                                            };
-                                            write_http_json(
-                                                &mut stream,
-                                                "HTTP/1.1 409 Conflict",
-                                                &serde_json::json!({
-                                                    "status": "error",
-                                                    "code": code,
-                                                    "worker": worker_index,
-                                                }),
-                                            )
-                                            .await;
+                                                write_http_json(
+                                                    &mut stream,
+                                                    "HTTP/1.1 503 Service Unavailable",
+                                                    &serde_json::json!({
+                                                        "status": "error",
+                                                        "code": "worker_error",
+                                                        "worker": worker_index,
+                                                    }),
+                                                )
+                                                .await;
+                                            }
                                         }
                                         Err(e) => {
                                             let (st, code) = classify_error_code(e);
