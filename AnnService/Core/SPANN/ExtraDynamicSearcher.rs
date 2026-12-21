@@ -1875,49 +1875,12 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
 
     fn make_upper_layer_query(&self, stored_vec: &[u8], count: usize) -> QueryResult {
         let opts = self.parent.options_ref();
+        let unquantized_top = self
+            .parent
+            .top_index()
+            .is_some_and(|top| top.get_quantizer().is_none());
+        let needs_raw = opts.index_algo_type == crate::Core::IndexAlgoType::KDT || unquantized_top;
         if let Some(q) = self.parent.quantizer_ref() {
-            if self.layer + 1 >= self.parent.extra_layer_count() {
-                if let Some(top) = self.parent.top_index() {
-                    if top.get_quantizer().is_none() {
-                        let feat_dim = top.get_feature_dim().max(1) as usize;
-                        let mut rec_bytes = vec![0u8; q.reconstruct_size()];
-                        q.reconstruct_vector(stored_vec, &mut rec_bytes);
-                        let top_vt = top.get_vector_value_type();
-                        if top_vt == q.reconstruct_type() {
-                            return QueryResult::new(&rec_bytes, count, false);
-                        }
-                        if q.reconstruct_type() == VectorValueType::Float
-                            && rec_bytes.len() >= feat_dim * std::mem::size_of::<f32>()
-                        {
-                            let rec_f32: &[f32] =
-                                bytemuck::cast_slice(&rec_bytes[..feat_dim * 4]);
-                            let converted: Vec<u8> = match top_vt {
-                                VectorValueType::Int8 => {
-                                    let v: Vec<i8> = rec_f32
-                                        .iter()
-                                        .map(|&x| (x * 127.0).round().clamp(-128.0, 127.0) as i8)
-                                        .collect();
-                                    bytemuck::cast_slice(&v).to_vec()
-                                }
-                                VectorValueType::Int16 => {
-                                    let v: Vec<i16> = rec_f32
-                                        .iter()
-                                        .map(|&x| x.round().clamp(-32768.0, 32767.0) as i16)
-                                        .collect();
-                                    bytemuck::cast_slice(&v).to_vec()
-                                }
-                                VectorValueType::UInt8 => rec_f32
-                                    .iter()
-                                    .map(|&x| x.round().clamp(0.0, 255.0) as u8)
-                                    .collect(),
-                                _ => rec_bytes,
-                            };
-                            return QueryResult::new(&converted, count, false);
-                        }
-                    }
-                }
-            }
-            let needs_raw = opts.index_algo_type == crate::Core::IndexAlgoType::KDT;
             make_query_from_stored_code(stored_vec, count, false, q, needs_raw)
         } else {
             QueryResult::new(stored_vec, count, false)
