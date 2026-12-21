@@ -1444,6 +1444,21 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                         let was_missing =
                             !me.parent.contain_sample_in_layer(head_id, me.layer + 1);
                         if was_missing {
+                            if fencing_token == 0 && head_vec.is_none() {
+                                // `I1` / `I4` head miss on non-fenced single-record reroute:
+                                // synchronously place into live heads via `batch_append_ex`!
+                                let mut map = HashMap::with_capacity(1);
+                                map.insert(head_id, append_posting.to_vec());
+                                let reroute_res = me.batch_append_ex(
+                                    &mut ws,
+                                    &map,
+                                    "PeerBatch",
+                                    false,
+                                    None,
+                                );
+                                me.return_bg_ws(ws);
+                                return reroute_res;
+                            }
                             let Some(ref hv) = head_vec else {
                                 me.return_bg_ws(ws);
                                 return Err(ErrorCode::Fail);
@@ -2664,41 +2679,66 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             };
             for record in posting.chunks_exact(vec_info_size) {
                 let (vid, ver, vec_slice) = parse_entry(record, vec_data_size);
-                if self.version_map.get_version(vid) != ver {
-                    return Err(ErrorCode::Fail);
-                }
-                let (_, selections) = self.rng_selection(ws, vec_slice, -1)?;
-                if selections.is_empty() {
-                    return Err(ErrorCode::Fail);
-                }
-                for sel in &selections {
-                    let head = sel.vid;
-                    if head == retired {
+                let cur_ver = self.version_map.get_version(vid);
+                if cur_ver != ver {
+                    if !self.db().available() {
+                        return Err(ErrorCode::DiskIOFail);
+                    }
+                    if cur_ver == VERSION_DELETED {
                         return Err(ErrorCode::Fail);
                     }
-                    if let Some(owner) = self.is_remote_owned_head(head) {
-                        let w = self.worker.read().clone().ok_or(ErrorCode::Fail)?;
-                        w.send_fenced_remote_append(
-                            owner,
-                            self.layer as i32,
-                            head,
-                            None,
-                            1,
-                            record,
-                            0,
-                        )?;
-                    } else {
-                        self.append_with_flags(
-                            ws,
-                            head,
-                            1,
-                            record,
-                            0,
-                            disable_split,
-                            false,
-                            true,
-                        )?;
+                    // `vid` was already reassigned to a newer live version (`I5`); stale copy can be skipped.
+                    continue;
+                }
+                let mut placed_all = false;
+                for _reroute_attempt in 0..4 {
+                    let (_, selections) = self.rng_selection(ws, vec_slice, -1)?;
+                    if selections.is_empty() {
+                        return Err(ErrorCode::Fail);
                     }
+                    let mut attempt_ok = true;
+                    for sel in &selections {
+                        let head = sel.vid;
+                        if head == retired {
+                            attempt_ok = false;
+                            break;
+                        }
+                        let step_res = if let Some(owner) = self.is_remote_owned_head(head) {
+                            let w = self.worker.read().clone().ok_or(ErrorCode::Fail)?;
+                            w.send_fenced_remote_append(
+                                owner,
+                                self.layer as i32,
+                                head,
+                                None,
+                                1,
+                                record,
+                                0,
+                            )
+                        } else {
+                            self.append_with_flags(
+                                ws,
+                                head,
+                                1,
+                                record,
+                                0,
+                                disable_split,
+                                false,
+                                true,
+                            )
+                        };
+                        if step_res.is_err() {
+                            attempt_ok = false;
+                            break;
+                        }
+                    }
+                    if attempt_ok {
+                        placed_all = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                if !placed_all {
+                    return Err(ErrorCode::Fail);
                 }
             }
         }

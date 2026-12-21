@@ -22,27 +22,13 @@ services:
       - kv-store
     entrypoint: ["/bin/bash", "-lc"]
     command:
-      - >
+      - |
+        set -euo pipefail
         for i in $$(seq 1 40); do
-          /usr/local/bin/distributed build-cold
-            --index-dir /tmp/cold_base
-            --pd kv-store:2379
-            --prefix dist_ci
-            --shards 4
-            --initial-vectors 180
-            --dim 16
-            --posting-vector-limit 18
-            --publish-spb1 && break;
-          sleep 0.25;
-        done &&
-        /usr/local/bin/distributed lease
-          --pd kv-store:2379
-          --prefix dist_ci
-          --lease-ttl-ms 2000
-          --guard-band-ms 400
-          bootstrap
-          --slots "worker-0:19001,worker-1:19001,worker-2:19001"
-          --vnodes 64
+          /usr/local/bin/distributed build-cold --index-dir /tmp/cold_base --pd kv-store:2379 --prefix dist_ci --shards 4 --initial-vectors 180 --dim 16 --posting-vector-limit 18 --publish-spb1 && break
+          sleep 0.25
+        done
+        /usr/local/bin/distributed lease --pd kv-store:2379 --prefix dist_ci --lease-ttl-ms 2000 --guard-band-ms 400 bootstrap --slots "worker-0:19001,worker-1:19001,worker-2:19001" --vnodes 64
     networks:
       - sptag_dist_net
 
