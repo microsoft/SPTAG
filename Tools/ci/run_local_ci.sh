@@ -33,6 +33,7 @@ Usage: ./Tools/ci/run_local_ci.sh [options]
 
 Options:
   --suite <name>         Suite to run: quick (default), all, docs, unit, dynamic-layer,
+                         distributed, distributed-containers,
                          asan, tikv-mock, rabitq, record-sift10m, verify-sift10m, ab, sift
   --profile <name>       Benchmark profile name in Tools/ci/profiles/ (for --suite sift)
   --profile-file <path>  Custom benchmark profile JSON file (for --suite sift)
@@ -197,6 +198,20 @@ run_rabitq() {
     --only-suite RaBitQQuantizerTest --only-suite ReconstructIndexSimilarityTest --run
 }
 
+run_distributed() {
+  build_baseline
+  echo "=== [distributed] Running DistributedTest & DistributedFaultRecoveryTest ==="
+  cargo test --release --test DistributedTest -- --test-threads=1
+  cargo test --release --test DistributedFaultRecoveryTest -- --test-threads=1
+}
+
+run_distributed_containers() {
+  echo "=== [distributed-containers] Running Multi-Container Docker Distributed & Fault-Injection CI ==="
+  python3 Tools/ci/run_distributed_container_ci.py \
+    --repo-root "$REPO_ROOT" \
+    --output-json "$WORK_DIR/distributed-containers-report.json"
+}
+
 run_ab() {
   build_baseline
   mkdir -p "$WORK_DIR/ab"
@@ -341,6 +356,8 @@ case "$SUITE" in
   asan) run_asan ;;
   tikv-mock) run_tikv_mock ;;
   rabitq) run_rabitq ;;
+  distributed) run_distributed ;;
+  distributed-containers) run_distributed_containers ;;
   record-sift10m) run_record_sift10m ;;
   verify-sift10m) run_verify_sift10m ;;
   ab) run_ab ;;

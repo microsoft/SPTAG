@@ -45,6 +45,7 @@ in-memory ANN.
 - [GitHub CI/CD correctness and SIFT performance gates](CI-CD.md).
 - [Recorded local validation and limits](Validation.md).
 - [Architecture and storage boundaries](Architecture.md).
+- [Distributed SPANN / SPFresh execution flow graphs and fault-tolerance architecture](Distributed-Architecture.md).
 - [Local version tracking](development/LocalVersionMap.md).
 - [RaBitQ implementation and model compatibility](development/RaBitQ.md).
 - [TiKV distributed version-map design](TiKVDistributedVersionMapDesign.md)

@@ -2,6 +2,7 @@
 
 use crate::Core::SPANN::options::Options;
 use crate::Core::SPANN::stats::SearchStats;
+use crate::Core::SPANN::Distributed::InsertDelivery;
 use crate::Core::SPANN::extra_workspace::ExtraWorkSpace;
 use dashmap::DashMap;
 use crate::Core::{
@@ -74,6 +75,11 @@ pub trait SpannParentOps: Send + Sync {
 
     fn delete_in_layer(&self, vid: SizeType, layer: usize) -> SptagResult<()>;
 
+    fn has_disk_layer(&self, layer: usize) -> bool {
+        let _ = layer;
+        false
+    }
+
     fn search_head_index(
         &self,
         query: &mut QueryResult,
@@ -90,6 +96,28 @@ pub trait SpannParentOps: Send + Sync {
     ) -> SptagResult<()> {
         let _ = max_check;
         self.search_head_index(query, to_layer, ws)
+    }
+
+    fn loaded_head_cut(&self) -> crate::Core::SPANN::Distributed::HeadSyncCursors {
+        std::collections::BTreeMap::new()
+    }
+
+    fn install_head_snapshot(
+        &self,
+        _entries: &[crate::Core::SPANN::Distributed::VersionedHeadSyncEntry],
+        _cut: &crate::Core::SPANN::Distributed::HeadSyncCursors,
+        _version: u64,
+        _checkpoint_only: bool,
+    ) -> bool {
+        false
+    }
+
+    fn persist_head_suffix(
+        &self,
+        _entries: &[crate::Core::SPANN::Distributed::VersionedHeadSyncEntry],
+        _count: usize,
+    ) -> bool {
+        true
     }
 }
 
@@ -171,6 +199,35 @@ pub trait IExtraSearcher: Send + Sync {
         self.add_index(ws, vector_set, begin, disable_split)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn add_index_distributed(
+        &self,
+        ws: &mut ExtraWorkSpace,
+        vector_set: &BasicVectorSet,
+        assign_vectors: Option<&BasicVectorSet>,
+        begin: SizeType,
+        disable_split: bool,
+        ids: Option<&[SizeType]>,
+        delivery: Option<&InsertDelivery>,
+    ) -> SptagResult<()> {
+        let _ = (ids, delivery);
+        self.add_index_with_assign(ws, vector_set, assign_vectors, begin, disable_split)
+    }
+
+    fn has_shared_insert_allocator(&self) -> bool {
+        false
+    }
+
+    fn resolve_insert_ids(
+        &self,
+        _count: SizeType,
+        _keys: Option<&[String]>,
+        _data: &[u8],
+        _width: usize,
+    ) -> SptagResult<Vec<SizeType>> {
+        Err(ErrorCode::Undefined)
+    }
+
     fn delete_index(&self, _id: SizeType) -> SptagResult<()> {
         Err(ErrorCode::Undefined)
     }
@@ -236,5 +293,9 @@ pub trait IExtraSearcher: Send + Sync {
 
     fn checkpoint(&self, _prefix: &str) -> SptagResult<()> {
         Ok(())
+    }
+
+    fn checkpoint_heads(&self) -> SptagResult<()> {
+        Err(ErrorCode::Undefined)
     }
 }

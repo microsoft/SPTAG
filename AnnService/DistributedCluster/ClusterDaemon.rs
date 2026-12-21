@@ -1,0 +1,2286 @@
+//! Implementation of the `distributed` production daemon, HTTP/JSON Search/Insert/Delete/Fault
+//! cluster gateway, cold index publisher, and membership control-plane CLI.
+
+use crate::Core::SPANN::Distributed::{
+    global_faults, hit_fault, purge_insert_receipts_by_prefix, DispatcherNode, FaultAction,
+    FaultRule, MembershipLease, MembershipLeaseConfig, WorkerNode,
+};
+use crate::Core::SPANN::{
+    open_distributed_base, publish_distributed_base, SpannIndex, TikvIo, TikvIoConfig,
+};
+use crate::Core::{
+    DistCalcMethod, ErrorCode, IndexAlgoType, KeyValueIO, QueryResult, SizeType, Storage,
+    VectorElement, VectorIndex, VectorValueType,
+};
+use crate::DistributedCluster::kv_server::{run_kv_server, KvServerConfig};
+use crate::Server::search_service::{SearchService, ServiceContext, ServiceSettings};
+use clap::{Parser, Subcommand};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "distributed",
+    about = "SPTAG Distributed SPFresh Production Daemon, Gateway, KV Server & Control-Plane CLI"
+)]
+pub struct DistributedCli {
+    #[command(subcommand)]
+    pub command: SubCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SubCommand {
+    /// Run a standalone PD + TiKV RawKV gRPC server (`kvproto`) with optional disk persistence
+    /// and HTTP fault-injection API (`POST /v1/fault/configure`), ideal for hermetic container CI.
+    KvServer {
+        #[arg(long, default_value = "0.0.0.0:2379")]
+        pd_listen: String,
+        #[arg(long, default_value = "0.0.0.0:20160")]
+        tikv_listen: String,
+        #[arg(long)]
+        advertise_pd: Option<String>,
+        #[arg(long)]
+        advertise_tikv: Option<String>,
+        #[arg(long)]
+        http_addr: Option<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+
+    /// Build a synthetic or file-seeded cold `TIKVIO` SPANN base index and optionally publish `SPB1`.
+    BuildCold {
+        #[arg(long)]
+        index_dir: PathBuf,
+        #[arg(long)]
+        pd: String,
+        #[arg(long)]
+        prefix: String,
+        #[arg(long, default_value_t = 3)]
+        shards: i32,
+        #[arg(long, default_value_t = 240)]
+        initial_vectors: usize,
+        #[arg(long, default_value_t = 16)]
+        dim: usize,
+        #[arg(long, default_value_t = 24)]
+        posting_vector_limit: i32,
+        #[arg(long, default_value = "Float")]
+        value_type: String,
+        #[arg(long, default_value_t = true)]
+        publish_spb1: bool,
+    },
+
+    /// Publish an immutable cold SPANN index directory to TiKV `hs/base/v1/*` (`SPB1`) for stateless empty-disk workers.
+    PublishBase {
+        #[arg(long)]
+        index_dir: PathBuf,
+        #[arg(long)]
+        pd: String,
+        #[arg(long)]
+        prefix: String,
+        #[arg(long, default_value_t = 1)]
+        shards: i32,
+        #[arg(long, default_value = "Float")]
+        value_type: String,
+    },
+
+    /// Inspect or transition cluster `MembershipLease` epochs, or purge expired `insert/item/*` receipts.
+    Lease {
+        #[arg(long)]
+        pd: String,
+        #[arg(long)]
+        prefix: String,
+        #[arg(long, default_value_t = 10_000)]
+        lease_ttl_ms: u64,
+        #[arg(long, default_value_t = 2_000)]
+        guard_band_ms: u64,
+        #[command(subcommand)]
+        action: LeaseAction,
+    },
+
+    /// Run a `DispatcherNode` daemon with external HTTP/JSON Search/Insert/Delete/Reconfigure
+    /// gateway, continuous `MembershipLease` reconciliation, `/healthz`, and `/metrics`.
+    Dispatcher {
+        #[arg(long, default_value = "0.0.0.0:19000")]
+        listen: String,
+        /// Comma-separated initial worker peer RPC endpoints (`host:port,host:port,...`).
+        #[arg(long)]
+        workers: String,
+        /// Optional comma-separated worker HTTP gateway endpoints (`host:port,host:port,...`)
+        /// used by Dispatcher's `/v1/search`, `/v1/insert`, and `/v1/delete` external gateway.
+        #[arg(long)]
+        worker_http_endpoints: Option<String>,
+        #[arg(long)]
+        pd: String,
+        #[arg(long)]
+        prefix: String,
+        #[arg(long, default_value_t = 150)]
+        vnodes: i32,
+        #[arg(long, default_value_t = 10_000)]
+        lease_ttl_ms: u64,
+        #[arg(long, default_value_t = 2_000)]
+        guard_band_ms: u64,
+        #[arg(long, default_value_t = 500)]
+        heartbeat_ms: u64,
+        #[arg(long, default_value_t = 3_000)]
+        request_timeout_ms: u64,
+        /// Optional HTTP gateway & observability address (`0.0.0.0:9100`).
+        #[arg(long)]
+        http_addr: Option<String>,
+    },
+
+    /// Run a production `WorkerNode` + `SpannIndex` (from local `--index-dir` OR stateless empty-disk `--open-base-dir`),
+    /// with `/v1/search`, `/v1/insert`, `/v1/delete`, `/v1/fault/*`, `/healthz`, `/metrics`, and graceful `SIGTERM` lease surrender.
+    Worker {
+        /// 0-based worker slot index (`0..N-1`).
+        #[arg(long)]
+        worker_index: i32,
+        /// Dispatcher endpoint (`host:port`).
+        #[arg(long)]
+        dispatcher: String,
+        /// Comma-separated worker slot endpoints (`host:port,host:port,...`; use empty slot `""` for evacuated slots).
+        #[arg(long)]
+        workers: String,
+        #[arg(long)]
+        pd: String,
+        #[arg(long)]
+        prefix: String,
+        #[arg(long, default_value = "Float")]
+        value_type: String,
+        /// Load from an existing local cold index directory (mutually exclusive with `--open-base-dir`).
+        #[arg(long)]
+        index_dir: Option<PathBuf>,
+        /// Bootstrap statelessly onto an empty local directory directly from TiKV `hs/base/v1/root` (`OpenDistributedBase`).
+        #[arg(long)]
+        open_base_dir: Option<PathBuf>,
+        /// Optional local `PersistentBufferPath` for sealed `HeadGeneration` cuts + `HSR1` redo logs.
+        #[arg(long)]
+        persistent_buffer_path: Option<PathBuf>,
+        #[arg(long, default_value_t = 150)]
+        vnodes: i32,
+        #[arg(long, default_value_t = 10_000)]
+        lease_ttl_ms: u64,
+        #[arg(long, default_value_t = 2_000)]
+        renew_interval_ms: u64,
+        #[arg(long, default_value_t = 2_000)]
+        guard_band_ms: u64,
+        #[arg(long, default_value_t = 3_000)]
+        max_write_rpc_ms: u64,
+        /// Optional client `SearchService` TCP listen address (e.g. `0.0.0.0:8000`).
+        #[arg(long)]
+        query_listen: Option<String>,
+        #[arg(long, default_value = "default")]
+        index_name: String,
+        #[arg(long, default_value_t = 8)]
+        query_threads: usize,
+        /// Maximum concurrent HTTP `/v1/search` requests admitted before returning `429 resource_exhausted` (`S1`).
+        #[arg(long, default_value_t = 64)]
+        max_concurrent_queries: usize,
+        /// Optional HTTP gateway & observability address (`0.0.0.0:9101`).
+        #[arg(long)]
+        http_addr: Option<String>,
+        /// Enable `/v1/fault/*` deterministic boundary fault injection endpoints on this worker.
+        #[arg(long, default_value_t = false)]
+        enable_fault_injection: bool,
+        /// Optional automatic checkpoint interval in seconds (`0` = disabled, checkpoints on graceful shutdown).
+        #[arg(long, default_value_t = 0)]
+        checkpoint_interval_sec: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LeaseAction {
+    /// Print current authoritative `membership/v1/roster` and per-slot lease status as JSON.
+    Status,
+    /// Bootstrap Epoch 1 with comma-separated `slots` (`host1:port1,host2:port2,...`).
+    Bootstrap {
+        #[arg(long)]
+        slots: String,
+        #[arg(long, default_value_t = 150)]
+        vnodes: u32,
+    },
+    /// Authorize transition from `expected_epoch` to `expected_epoch + 1` and wait until activated.
+    Reconfigure {
+        #[arg(long)]
+        expected_epoch: u32,
+        #[arg(long)]
+        slots: String,
+        #[arg(long, default_value_t = 150)]
+        vnodes: u32,
+        #[arg(long, default_value_t = 30)]
+        timeout_sec: u64,
+    },
+    /// Purge expired idempotent insert receipts under `insert/item/<receipt_prefix>*`.
+    PurgeReceipts {
+        #[arg(long, default_value = "")]
+        receipt_prefix: String,
+        #[arg(long, default_value_t = 1024)]
+        batch_size: usize,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHttpRequest {
+    pub query: Vec<f32>,
+    #[serde(default = "default_top_k")]
+    pub k: usize,
+    #[serde(default)]
+    pub target_worker: Option<usize>,
+    #[serde(default = "default_true")]
+    pub allow_failover: bool,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+fn default_top_k() -> usize {
+    10
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsertHttpRequest {
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub item_keys: Option<Vec<String>>,
+    pub vectors: Vec<Vec<f32>>,
+    #[serde(default)]
+    pub target_worker: Option<usize>,
+    #[serde(default = "default_true")]
+    pub allow_failover: bool,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteHttpRequest {
+    pub vid: SizeType,
+    #[serde(default)]
+    pub target_worker: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReconfigureHttpRequest {
+    pub expected_epoch: u32,
+    pub slots: Vec<String>,
+    #[serde(default)]
+    pub worker_http_endpoints: Option<Vec<String>>,
+    #[serde(default = "default_vnodes")]
+    pub vnodes: u32,
+    #[serde(default = "default_reconfig_timeout")]
+    pub timeout_sec: u64,
+}
+
+fn default_vnodes() -> u32 {
+    150
+}
+fn default_reconfig_timeout() -> u64 {
+    30
+}
+
+fn parse_host_port(spec: &str) -> Result<(String, String), String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Ok((String::new(), String::new()));
+    }
+    let Some((h, p)) = trimmed.rsplit_once(':') else {
+        return Err(format!("Invalid host:port endpoint '{trimmed}'"));
+    };
+    Ok((h.trim().to_string(), p.trim().to_string()))
+}
+
+fn parse_worker_list(spec: &str) -> Result<Vec<(String, String)>, String> {
+    spec.split(',').map(parse_host_port).collect()
+}
+
+fn parse_value_type(s: &str) -> Result<VectorValueType, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "float" | "f32" => Ok(VectorValueType::Float),
+        "int8" | "i8" => Ok(VectorValueType::Int8),
+        "uint8" | "u8" => Ok(VectorValueType::UInt8),
+        "int16" | "i16" => Ok(VectorValueType::Int16),
+        other => Err(format!("Unsupported ValueType '{other}'")),
+    }
+}
+
+fn connect_control_io(pd: &str, prefix: &str) -> Result<Arc<TikvIo>, String> {
+    let root_io = TikvIo::from_config(TikvIoConfig {
+        pd_addresses: pd.to_string(),
+        key_prefix: prefix.to_string(),
+        use_multi_chunk_posting: false,
+        ..TikvIoConfig::default()
+    })
+    .map_err(|e| format!("Failed connecting to PD '{pd}': {e:?}"))?;
+    Ok(Arc::new(root_io))
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let mut header_end = None;
+    while header_end.is_none() && buf.len() < 32 * 1024 * 1024 {
+        let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk)).await
+        else {
+            return None;
+        };
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+    }
+    let hdr_end = header_end?;
+    let hdr_str = std::str::from_utf8(&buf[..hdr_end]).ok()?;
+    let mut lines = hdr_str.lines();
+    let req_line = lines.next()?;
+    let mut parts = req_line.split_ascii_whitespace();
+    let method = parts.next()?.to_ascii_uppercase();
+    let path = parts.next()?.to_string();
+    let mut content_len = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    while buf.len() < hdr_end + content_len {
+        let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_secs(30), stream.read(&mut chunk)).await
+        else {
+            return None;
+        };
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let body_end = (hdr_end + content_len).min(buf.len());
+    Some((method, path, buf[hdr_end..body_end].to_vec()))
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status_line: &str,
+    content_type: &str,
+    body: &str,
+) {
+    let resp = format!(
+        "{status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+async fn write_http_json(stream: &mut TcpStream, status_line: &str, val: &serde_json::Value) {
+    let body = serde_json::to_string(val).unwrap_or_else(|_| "{}".to_string()) + "\n";
+    write_http_response(stream, status_line, "application/json", &body).await;
+}
+
+async fn http_post_json(
+    endpoint: &str,
+    path: &str,
+    payload: &serde_json::Value,
+    timeout: Duration,
+) -> Result<(u16, serde_json::Value), &'static str> {
+    let body = serde_json::to_vec(payload).map_err(|_| "encode_error")?;
+    let req_bytes = format!(
+        "POST {path} HTTP/1.1\r\nHost: {endpoint}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+
+    let fut = async {
+        let mut stream = TcpStream::connect(endpoint)
+            .await
+            .map_err(|_| "unavailable")?;
+        stream
+            .write_all(req_bytes.as_bytes())
+            .await
+            .map_err(|_| "unavailable")?;
+        stream.write_all(&body).await.map_err(|_| "unavailable")?;
+        let mut resp_buf = Vec::with_capacity(4096);
+        stream
+            .read_to_end(&mut resp_buf)
+            .await
+            .map_err(|_| "unavailable")?;
+        if resp_buf.is_empty() {
+            return Err("unavailable");
+        }
+        let Some(hdr_end) = resp_buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|p| p + 4)
+        else {
+            return Err("protocol_error");
+        };
+        let hdr = std::str::from_utf8(&resp_buf[..hdr_end]).map_err(|_| "protocol_error")?;
+        let status_code: u16 = hdr
+            .lines()
+            .next()
+            .and_then(|l| l.split_ascii_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .ok_or("protocol_error")?;
+        let json_val: serde_json::Value =
+            serde_json::from_slice(&resp_buf[hdr_end..]).unwrap_or_else(|_| serde_json::json!({}));
+        Ok((status_code, json_val))
+    };
+
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(res) => res,
+        Err(_) => Err("timeout"),
+    }
+}
+
+async fn wait_for_os_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).expect("register SIGTERM");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+trait TypedWorkerHandle: Send + Sync {
+    fn vector_index(&self) -> Arc<dyn VectorIndex>;
+    fn feature_dim(&self) -> usize;
+    fn num_heads(&self) -> usize;
+    fn search_f32(&self, query: &[f32], k: usize) -> Result<Vec<(SizeType, f32)>, ErrorCode>;
+    fn insert_f32(
+        &self,
+        vectors: &[Vec<f32>],
+        item_keys: Option<&[String]>,
+    ) -> Result<Vec<SizeType>, ErrorCode>;
+    fn delete_vid(&self, vid: SizeType) -> Result<(), ErrorCode>;
+    fn force_split(&self, head_id: SizeType) -> Result<(), ErrorCode>;
+    fn force_merge(&self, head_id: SizeType) -> Result<(), ErrorCode>;
+    fn checkpoint(&self) -> Result<(), String>;
+    fn all_finished(&self) -> bool;
+    fn detach_and_surrender(&self);
+}
+
+struct TypedSpannHandle<T: VectorElement> {
+    idx: Arc<SpannIndex<T>>,
+}
+
+fn f32_row_to_elem_bytes<T: VectorElement>(row: &[f32]) -> Vec<u8> {
+    match T::VALUE_TYPE {
+        VectorValueType::Float => bytemuck::cast_slice(row).to_vec(),
+        VectorValueType::Int8 => {
+            let v: Vec<i8> = row
+                .iter()
+                .map(|&x| x.round().clamp(-128.0, 127.0) as i8)
+                .collect();
+            bytemuck::cast_slice(&v).to_vec()
+        }
+        VectorValueType::UInt8 => row
+            .iter()
+            .map(|&x| x.round().clamp(0.0, 255.0) as u8)
+            .collect(),
+        VectorValueType::Int16 => {
+            let v: Vec<i16> = row
+                .iter()
+                .map(|&x| x.round().clamp(-32768.0, 32767.0) as i16)
+                .collect();
+            bytemuck::cast_slice(&v).to_vec()
+        }
+        VectorValueType::Undefined => Vec::new(),
+    }
+}
+
+impl<T: VectorElement> TypedWorkerHandle for TypedSpannHandle<T> {
+    fn vector_index(&self) -> Arc<dyn VectorIndex> {
+        Arc::clone(&self.idx) as Arc<dyn VectorIndex>
+    }
+
+    fn feature_dim(&self) -> usize {
+        self.idx.get_feature_dim().max(1) as usize
+    }
+
+    fn num_heads(&self) -> usize {
+        self.idx
+            .shared_state()
+            .top_index
+            .load()
+            .as_ref()
+            .map(|t| (t.get_num_samples() - t.get_num_deleted()).max(0) as usize)
+            .unwrap_or(0)
+    }
+
+    fn search_f32(&self, query: &[f32], k: usize) -> Result<Vec<(SizeType, f32)>, ErrorCode> {
+        if query.len() != self.feature_dim() || k == 0 {
+            return Err(ErrorCode::DimensionSizeMismatch);
+        }
+        let qbytes = f32_row_to_elem_bytes::<T>(query);
+        let mut qr = QueryResult::new(&qbytes, k, false);
+        self.idx.search_index(&mut qr, false)?;
+        let mut out = Vec::with_capacity(k);
+        for r in &qr.results {
+            if r.vid >= 0 {
+                out.push((r.vid, r.dist));
+            }
+        }
+        Ok(out)
+    }
+
+    fn insert_f32(
+        &self,
+        vectors: &[Vec<f32>],
+        item_keys: Option<&[String]>,
+    ) -> Result<Vec<SizeType>, ErrorCode> {
+        if vectors.is_empty() {
+            return Err(ErrorCode::EmptyData);
+        }
+        let dim = self.feature_dim();
+        let elem_sz = std::mem::size_of::<T>();
+        let mut flat = Vec::with_capacity(vectors.len() * dim * elem_sz);
+        for row in vectors {
+            if row.len() != dim {
+                return Err(ErrorCode::DimensionSizeMismatch);
+            }
+            flat.extend_from_slice(&f32_row_to_elem_bytes::<T>(row));
+        }
+        self.idx.add_index_distributed(
+            &flat,
+            vectors.len() as SizeType,
+            dim as i32,
+            None,
+            false,
+            false,
+            item_keys,
+            None,
+        )
+    }
+
+    fn delete_vid(&self, vid: SizeType) -> Result<(), ErrorCode> {
+        self.idx.delete_index_by_id(vid)
+    }
+
+    fn force_split(&self, head_id: SizeType) -> Result<(), ErrorCode> {
+        let Some(ds) = self.idx.dynamic_searcher(0) else {
+            return Err(ErrorCode::Fail);
+        };
+        let mut ws = self.idx.shared_state().rent_extra_workspace();
+        let res = ds.split(&mut ws, head_id, true);
+        self.idx.shared_state().return_extra_workspace(ws);
+        res
+    }
+
+    fn force_merge(&self, head_id: SizeType) -> Result<(), ErrorCode> {
+        let Some(ds) = self.idx.dynamic_searcher(0) else {
+            return Err(ErrorCode::Fail);
+        };
+        ds.merge_async(head_id);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.idx.all_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    fn checkpoint(&self) -> Result<(), String> {
+        self.idx
+            .checkpoint()
+            .map_err(|e| format!("Checkpoint failed: {e:?}"))
+    }
+
+    fn all_finished(&self) -> bool {
+        self.idx.all_finished()
+    }
+
+    fn detach_and_surrender(&self) {
+        let _ = self.idx.set_worker(None);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_typed_worker<T: VectorElement>(
+    index_dir: Option<&PathBuf>,
+    open_base_dir: Option<&PathBuf>,
+    pb_path: Option<&PathBuf>,
+    pd: &str,
+    prefix: &str,
+    worker: &Arc<WorkerNode>,
+) -> Result<Box<dyn TypedWorkerHandle>, String> {
+    let idx: Arc<SpannIndex<T>> = match (index_dir, open_base_dir) {
+        (Some(dir), None) => {
+            let s = Arc::new(SpannIndex::<T>::new());
+            s.update_options(|o| {
+                o.tikv_pd_addresses = pd.to_string();
+                o.tikv_key_prefix = prefix.to_string();
+                if let Some(pb) = pb_path {
+                    o.persistent_buffer_path = pb.to_string_lossy().into_owned();
+                    o.recovery = true;
+                }
+            });
+            s.load_from_folder(dir)
+                .map_err(|e| format!("Failed loading SPANN index from '{}': {e:?}", dir.display()))?;
+            s
+        }
+        (None, Some(base_root)) => open_distributed_base::<T>(base_root, pd, prefix).ok_or_else(
+            || {
+                format!(
+                    "OpenDistributedBase failed for root='{}', pd='{pd}', prefix='{prefix}'",
+                    base_root.display()
+                )
+            },
+        )?,
+        _ => {
+            return Err(
+                "Specify exactly one of `--index-dir <PATH>` or `--open-base-dir <PATH>`"
+                    .to_string(),
+            );
+        }
+    };
+
+    idx.set_worker(Some(Arc::clone(worker)))
+        .map_err(|e| format!("Failed binding WorkerNode to SpannIndex: {e:?}"))?;
+
+    Ok(Box::new(TypedSpannHandle { idx }))
+}
+
+fn build_cold_base_index<T: VectorElement>(
+    index_dir: &PathBuf,
+    pd: &str,
+    prefix: &str,
+    shards: i32,
+    initial_vectors: usize,
+    dim: usize,
+    posting_vector_limit: i32,
+    publish_spb1: bool,
+) -> Result<(), String> {
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    std::fs::create_dir_all(index_dir).map_err(|e| e.to_string())?;
+    let mut rng = ChaCha8Rng::seed_from_u64(0x51A7_2026);
+    let elem_sz = std::mem::size_of::<T>();
+    let mut raw = Vec::with_capacity(initial_vectors * dim * elem_sz);
+    for i in 0..initial_vectors {
+        let cluster = (i % 12) as f32 * 10.0;
+        let mut row = Vec::with_capacity(dim);
+        for d in 0..dim {
+            let v = if d == (i % dim) {
+                cluster + rng.gen_range(-0.5..0.5)
+            } else {
+                rng.gen_range(-1.0..1.0)
+            };
+            row.push(v);
+        }
+        raw.extend_from_slice(&f32_row_to_elem_bytes::<T>(&row));
+    }
+
+    let builder = SpannIndex::<T>::new();
+    builder.update_options(|o| {
+        o.value_type = T::VALUE_TYPE;
+        o.dist_calc_method = DistCalcMethod::L2;
+        o.index_algo_type = IndexAlgoType::BKT;
+        o.dim = dim as i32;
+        o.index_directory = index_dir.to_string_lossy().into_owned();
+        o.head_id_file = "head_ids.bin".to_string();
+        o.head_vector_file = "head_vecs.bin".to_string();
+        o.head_index_folder = "HeadIndex".to_string();
+        o.ssd_mapping_file = "posting.bin".to_string();
+        o.delete_id_file = "version.map".to_string();
+        o.select_dynamically = true;
+        o.select_threshold = 8;
+        o.split_factor = 4;
+        o.split_threshold = 16;
+        o.ratio = 0.15;
+        o.replica_count = 2;
+        o.posting_page_limit = 2;
+        o.posting_vector_limit = posting_vector_limit.max(8);
+        o.merge_threshold = 4;
+        o.internal_result_num = 16;
+        o.search_internal_result_num = 16;
+        o.storage = Storage::TIKVIO;
+        o.tikv_pd_addresses = pd.to_string();
+        o.tikv_key_prefix = prefix.to_string();
+        o.distributed_version_map = true;
+        o.update = true;
+        o.in_place = false;
+        o.disable_reassign = false;
+        o.reassign_k = 8;
+        o.ssd_number_of_threads = 2;
+        o.append_thread_num = 2;
+        o.insert_thread_num = 2;
+        o.max_id = 1_000_000;
+    });
+
+    builder
+        .build_index(&raw, initial_vectors as SizeType, dim as i32, false)
+        .map_err(|e| format!("build_index failed: {e:?}"))?;
+    builder
+        .save_index_to_folder(index_dir)
+        .map_err(|e| format!("save_index_to_folder failed: {e:?}"))?;
+    drop(builder);
+
+    if publish_spb1 && !publish_distributed_base::<T>(index_dir, pd, prefix, shards) {
+        return Err("publish_distributed_base (SPB1) failed after build-cold".to_string());
+    }
+    Ok(())
+}
+
+fn classify_error_code(err: ErrorCode) -> (&'static str, &'static str) {
+    match err {
+        ErrorCode::MemoryOverFlow => ("HTTP/1.1 429 Too Many Requests", "resource_exhausted"),
+        ErrorCode::KeyConflict => ("HTTP/1.1 409 Conflict", "lease_fenced"),
+        ErrorCode::DiskIOFail => ("HTTP/1.1 503 Service Unavailable", "storage_error"),
+        ErrorCode::VectorNotFound => ("HTTP/1.1 404 Not Found", "vector_not_found"),
+        ErrorCode::DimensionSizeMismatch => ("HTTP/1.1 400 Bad Request", "dimension_mismatch"),
+        _ => ("HTTP/1.1 500 Internal Server Error", "worker_error"),
+    }
+}
+
+pub fn run_distributed_cli<I, S>(args: I) -> Result<(), String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString> + Clone,
+{
+    let cli = DistributedCli::try_parse_from(args).map_err(|e| e.to_string())?;
+    run_with_stop_signal(cli, None)
+}
+
+/// Programmable entrypoint used by both `main()` (OS `SIGINT`/`SIGTERM`) and integration tests.
+pub fn run_with_stop_signal(
+    cli: DistributedCli,
+    external_stop: Option<Arc<AtomicBool>>,
+) -> Result<(), String> {
+    match cli.command {
+        SubCommand::KvServer {
+            pd_listen,
+            tikv_listen,
+            advertise_pd,
+            advertise_tikv,
+            http_addr,
+            data_dir,
+        } => run_kv_server(
+            KvServerConfig {
+                pd_listen,
+                tikv_listen,
+                advertise_pd,
+                advertise_tikv,
+                http_listen: http_addr,
+                data_dir,
+            },
+            external_stop,
+        ),
+
+        SubCommand::BuildCold {
+            index_dir,
+            pd,
+            prefix,
+            shards,
+            initial_vectors,
+            dim,
+            posting_vector_limit,
+            value_type,
+            publish_spb1,
+        } => {
+            let vt = parse_value_type(&value_type)?;
+            match vt {
+                VectorValueType::Float => build_cold_base_index::<f32>(
+                    &index_dir,
+                    &pd,
+                    &prefix,
+                    shards,
+                    initial_vectors,
+                    dim,
+                    posting_vector_limit,
+                    publish_spb1,
+                )?,
+                VectorValueType::Int8 => build_cold_base_index::<i8>(
+                    &index_dir,
+                    &pd,
+                    &prefix,
+                    shards,
+                    initial_vectors,
+                    dim,
+                    posting_vector_limit,
+                    publish_spb1,
+                )?,
+                VectorValueType::UInt8 => build_cold_base_index::<u8>(
+                    &index_dir,
+                    &pd,
+                    &prefix,
+                    shards,
+                    initial_vectors,
+                    dim,
+                    posting_vector_limit,
+                    publish_spb1,
+                )?,
+                VectorValueType::Int16 => build_cold_base_index::<i16>(
+                    &index_dir,
+                    &pd,
+                    &prefix,
+                    shards,
+                    initial_vectors,
+                    dim,
+                    posting_vector_limit,
+                    publish_spb1,
+                )?,
+                VectorValueType::Undefined => return Err("Invalid ValueType".to_string()),
+            }
+            println!(
+                "{{\"status\":\"ok\",\"action\":\"build-cold\",\"prefix\":\"{prefix}\",\"vectors\":{initial_vectors},\"spb1\":{publish_spb1}}}"
+            );
+            Ok(())
+        }
+
+        SubCommand::PublishBase {
+            index_dir,
+            pd,
+            prefix,
+            shards,
+            value_type,
+        } => {
+            let vt = parse_value_type(&value_type)?;
+            let ok = match vt {
+                VectorValueType::Float => {
+                    publish_distributed_base::<f32>(&index_dir, &pd, &prefix, shards)
+                }
+                VectorValueType::Int8 => {
+                    publish_distributed_base::<i8>(&index_dir, &pd, &prefix, shards)
+                }
+                VectorValueType::UInt8 => {
+                    publish_distributed_base::<u8>(&index_dir, &pd, &prefix, shards)
+                }
+                VectorValueType::Int16 => {
+                    publish_distributed_base::<i16>(&index_dir, &pd, &prefix, shards)
+                }
+                VectorValueType::Undefined => false,
+            };
+            if !ok {
+                return Err(format!(
+                    "PublishDistributedBase failed for dir='{}', prefix='{prefix}', shards={shards}",
+                    index_dir.display()
+                ));
+            }
+            println!(
+                "{{\"status\":\"ok\",\"action\":\"publish-base\",\"prefix\":\"{prefix}\",\"shards\":{shards}}}"
+            );
+            Ok(())
+        }
+
+        SubCommand::Lease {
+            pd,
+            prefix,
+            lease_ttl_ms,
+            guard_band_ms,
+            action,
+        } => {
+            let db = connect_control_io(&pd, &prefix)?;
+            let cfg = MembershipLeaseConfig {
+                lease_ttl: Duration::from_millis(lease_ttl_ms.max(200)),
+                renew_interval: Duration::from_millis((lease_ttl_ms / 4).max(50)),
+                guard_band: Duration::from_millis(guard_band_ms.max(50)),
+                max_write_rpc_deadline: Duration::from_millis((lease_ttl_ms / 3).max(100)),
+            };
+            let auth = MembershipLease::with_config(Arc::clone(&db) as Arc<dyn KeyValueIO>, cfg);
+
+            match action {
+                LeaseAction::Status => {
+                    let (r, _) = auth
+                        .read()
+                        .map_err(|e| format!("Failed reading roster: {e:?}"))?;
+                    let mut slot_json = Vec::new();
+                    for (i, ep) in r.slots.iter().enumerate() {
+                        let slot_no = (i + 1) as u32;
+                        let lease_info = match auth.read_slot_lease(r.epoch, slot_no) {
+                            Ok(l) => serde_json::json!({
+                                "slot": slot_no,
+                                "endpoint": ep,
+                                "seq": l.seq,
+                                "surrendered": l.surrendered,
+                            }),
+                            Err(_) => serde_json::json!({
+                                "slot": slot_no,
+                                "endpoint": ep,
+                                "lease": null,
+                            }),
+                        };
+                        slot_json.push(lease_info);
+                    }
+                    let out = serde_json::json!({
+                        "epoch": r.epoch,
+                        "revision": r.revision,
+                        "vnodes": r.vnodes,
+                        "active": r.active,
+                        "slots": slot_json,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                    Ok(())
+                }
+                LeaseAction::Bootstrap { slots, vnodes } => {
+                    let parsed: Vec<String> = slots
+                        .split(',')
+                        .map(|s| {
+                            parse_host_port(s)
+                                .map(|(h, p)| MembershipLease::format_endpoint(&h, &p))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    auth.bootstrap(&parsed, vnodes)
+                        .map_err(|e| format!("Bootstrap failed: {e:?}"))?;
+                    println!(
+                        "{{\"status\":\"ok\",\"action\":\"bootstrap\",\"epoch\":1,\"slots\":{}}}",
+                        parsed.len()
+                    );
+                    Ok(())
+                }
+                LeaseAction::Reconfigure {
+                    expected_epoch,
+                    slots,
+                    vnodes,
+                    timeout_sec,
+                } => {
+                    let parsed: Vec<String> = slots
+                        .split(',')
+                        .map(|s| {
+                            let t = s.trim();
+                            if t.is_empty() || t == "-" {
+                                Ok(String::new())
+                            } else {
+                                parse_host_port(t)
+                                    .map(|(h, p)| MembershipLease::format_endpoint(&h, &p))
+                            }
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    auth.authorize(expected_epoch, &parsed, vnodes)
+                        .map_err(|e| format!("Authorize failed: {e:?}"))?;
+                    auth.wait_and_activate_epoch(
+                        expected_epoch + 1,
+                        Instant::now() + Duration::from_secs(timeout_sec.max(1)),
+                    )
+                    .map_err(|e| format!("WaitAndActivateEpoch failed: {e:?}"))?;
+                    println!(
+                        "{{\"status\":\"ok\",\"action\":\"reconfigure\",\"epoch\":{}}}",
+                        expected_epoch + 1
+                    );
+                    Ok(())
+                }
+                LeaseAction::PurgeReceipts {
+                    receipt_prefix,
+                    batch_size,
+                } => {
+                    let mut deleted =
+                        purge_insert_receipts_by_prefix(db.as_ref(), &receipt_prefix, batch_size)
+                            .map_err(|e| format!("PurgeReceipts failed: {e:?}"))?;
+                    if let Ok(l0_io) = TikvIo::from_config(TikvIoConfig {
+                        pd_addresses: pd.clone(),
+                        key_prefix: format!("{prefix}_0"),
+                        use_multi_chunk_posting: false,
+                        ..TikvIoConfig::default()
+                    }) {
+                        deleted += purge_insert_receipts_by_prefix(
+                            &l0_io,
+                            &receipt_prefix,
+                            batch_size,
+                        )
+                        .unwrap_or(0);
+                    }
+                    println!(
+                        "{{\"status\":\"ok\",\"action\":\"purge-receipts\",\"deleted\":{deleted}}}"
+                    );
+                    Ok(())
+                }
+            }
+        }
+
+        SubCommand::Dispatcher {
+            listen,
+            workers,
+            worker_http_endpoints,
+            pd,
+            prefix,
+            vnodes,
+            lease_ttl_ms,
+            guard_band_ms,
+            heartbeat_ms,
+            request_timeout_ms,
+            http_addr,
+        } => {
+            let disp_addr = parse_host_port(&listen)?;
+            let worker_addrs = parse_worker_list(&workers)?;
+            let initial_http_eps: Vec<String> = match worker_http_endpoints {
+                Some(ref spec) => spec.split(',').map(|s| s.trim().to_string()).collect(),
+                None => Vec::new(),
+            };
+            let worker_http_table = Arc::new(parking_lot::RwLock::new(initial_http_eps));
+
+            let db = connect_control_io(&pd, &prefix)?;
+            let cfg = MembershipLeaseConfig {
+                lease_ttl: Duration::from_millis(lease_ttl_ms.max(200)),
+                renew_interval: Duration::from_millis((lease_ttl_ms / 4).max(50)),
+                guard_band: Duration::from_millis(guard_band_ms.max(50)),
+                max_write_rpc_deadline: Duration::from_millis((lease_ttl_ms / 3).max(100)),
+            };
+            let auth = Arc::new(MembershipLease::with_config(
+                Arc::clone(&db) as Arc<dyn KeyValueIO>,
+                cfg,
+            ));
+
+            let disp = Arc::new(
+                DispatcherNode::initialize(disp_addr, worker_addrs, vnodes)
+                    .map_err(|e| format!("DispatcherNode::initialize failed: {e:?}"))?,
+            );
+            disp.set_authority(Some(Arc::clone(&auth)));
+            disp.start()
+                .map_err(|e| format!("DispatcherNode::start failed: {e:?}"))?;
+            if heartbeat_ms > 0 {
+                disp.start_heartbeat(Duration::from_millis(heartbeat_ms));
+            }
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            let http_stop = Arc::new(AtomicBool::new(false));
+            let rr_cursor = Arc::new(AtomicUsize::new(0));
+            let default_timeout = Duration::from_millis(request_timeout_ms.max(100));
+
+            if let Some(ref haddr) = http_addr {
+                let listener = rt
+                    .block_on(tokio::net::TcpListener::bind(haddr))
+                    .map_err(|e| format!("Failed binding Dispatcher HTTP '{haddr}': {e}"))?;
+                let d_ref = Arc::clone(&disp);
+                let auth_ref = Arc::clone(&auth);
+                let whttp_ref = Arc::clone(&worker_http_table);
+                let rr_ref = Arc::clone(&rr_cursor);
+                let stop_ref = Arc::clone(&http_stop);
+
+                rt.spawn(async move {
+                    while !stop_ref.load(Ordering::Acquire) {
+                        let Ok(Ok((mut stream, _))) =
+                            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                                .await
+                        else {
+                            continue;
+                        };
+                        let d = Arc::clone(&d_ref);
+                        let auth_c = Arc::clone(&auth_ref);
+                        let whttp = Arc::clone(&whttp_ref);
+                        let rr = Arc::clone(&rr_ref);
+
+                        tokio::spawn(async move {
+                            let Some((method, path, body)) = read_http_request(&mut stream).await
+                            else {
+                                return;
+                            };
+
+                            // Reconcile ring before routing external requests so fresh epoch activations are visible.
+                            let _ = d.refresh_authority();
+
+                            let active_worker_slots = || -> Vec<(usize, String)> {
+                                let eps = whttp.read().clone();
+                                let ring = d.hash_ring();
+                                let mut out = Vec::new();
+                                for (idx, ep) in eps.into_iter().enumerate() {
+                                    if !ep.is_empty() && ring.has_node((idx + 1) as i32) {
+                                        out.push((idx, ep));
+                                    }
+                                }
+                                out
+                            };
+
+                            match (method.as_str(), path.as_str()) {
+                                ("GET", "/healthz") | ("GET", "/") => {
+                                    let healthy = d.hash_ring().node_count() > 0;
+                                    let status = if healthy {
+                                        "HTTP/1.1 200 OK"
+                                    } else {
+                                        "HTTP/1.1 503 Service Unavailable"
+                                    };
+                                    write_http_json(
+                                        &mut stream,
+                                        status,
+                                        &serde_json::json!({
+                                            "role": "dispatcher",
+                                            "healthy": healthy,
+                                            "epoch": d.current_ring_version(),
+                                            "active_nodes": d.hash_ring().node_count(),
+                                        }),
+                                    )
+                                    .await;
+                                }
+                                ("GET", "/metrics") => {
+                                    let m = format!(
+                                        "sptag_dispatcher_ring_epoch {}\nsptag_dispatcher_active_nodes {}\nsptag_dispatcher_all_acked {}\n",
+                                        d.current_ring_version(),
+                                        d.hash_ring().node_count(),
+                                        u8::from(d.all_workers_acked())
+                                    );
+                                    write_http_response(
+                                        &mut stream,
+                                        "HTTP/1.1 200 OK",
+                                        "text/plain; version=0.0.4",
+                                        &m,
+                                    )
+                                    .await;
+                                }
+                                ("GET", "/v1/status") => {
+                                    let roster_info = match auth_c.read() {
+                                        Ok((r, _)) => serde_json::json!({
+                                            "epoch": r.epoch,
+                                            "revision": r.revision,
+                                            "active": r.active,
+                                            "vnodes": r.vnodes,
+                                            "slots": r.slots,
+                                        }),
+                                        Err(e) => serde_json::json!({
+                                            "error": format!("{e:?}"),
+                                        }),
+                                    };
+                                    write_http_json(
+                                        &mut stream,
+                                        "HTTP/1.1 200 OK",
+                                        &serde_json::json!({
+                                            "status": "ok",
+                                            "dispatcher_epoch": d.current_ring_version(),
+                                            "active_ring_nodes": d.hash_ring().node_count(),
+                                            "worker_http_endpoints": *whttp.read(),
+                                            "roster": roster_info,
+                                        }),
+                                    )
+                                    .await;
+                                }
+                                ("POST", "/v1/admin/reconfigure") => {
+                                    let req: ReconfigureHttpRequest =
+                                        match serde_json::from_slice(&body) {
+                                            Ok(r) => r,
+                                            Err(e) => {
+                                                write_http_json(
+                                                    &mut stream,
+                                                    "HTTP/1.1 400 Bad Request",
+                                                    &serde_json::json!({"status": "error", "code": "bad_request", "message": e.to_string()}),
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                        };
+                                    let mut encoded_slots = Vec::with_capacity(req.slots.len());
+                                    for s in &req.slots {
+                                        let t = s.trim();
+                                        if t.is_empty() || t == "-" {
+                                            encoded_slots.push(String::new());
+                                        } else {
+                                            match parse_host_port(t) {
+                                                Ok((h, p)) => encoded_slots
+                                                    .push(MembershipLease::format_endpoint(&h, &p)),
+                                                Err(e) => {
+                                                    write_http_json(
+                                                        &mut stream,
+                                                        "HTTP/1.1 400 Bad Request",
+                                                        &serde_json::json!({"status": "error", "code": "bad_request", "message": e}),
+                                                    )
+                                                    .await;
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Err(e) = auth_c.authorize(
+                                        req.expected_epoch,
+                                        &encoded_slots,
+                                        req.vnodes,
+                                    ) {
+                                        let (st, code) = classify_error_code(e);
+                                        write_http_json(
+                                            &mut stream,
+                                            st,
+                                            &serde_json::json!({"status": "error", "code": code, "detail": format!("{e:?}")}),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                    let deadline =
+                                        Instant::now() + Duration::from_secs(req.timeout_sec.max(1));
+                                    if let Err(e) = auth_c
+                                        .wait_and_activate_epoch(req.expected_epoch + 1, deadline)
+                                    {
+                                        let (st, code) = classify_error_code(e);
+                                        write_http_json(
+                                            &mut stream,
+                                            st,
+                                            &serde_json::json!({"status": "error", "code": code, "detail": format!("{e:?}")}),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                    if let Some(new_http) = req.worker_http_endpoints {
+                                        *whttp.write() = new_http;
+                                    }
+                                    let _ = d.refresh_authority();
+                                    write_http_json(
+                                        &mut stream,
+                                        "HTTP/1.1 200 OK",
+                                        &serde_json::json!({
+                                            "status": "ok",
+                                            "epoch": req.expected_epoch + 1,
+                                            "active_nodes": d.hash_ring().node_count(),
+                                        }),
+                                    )
+                                    .await;
+                                }
+                                ("POST", "/v1/search") => {
+                                    let req: SearchHttpRequest = match serde_json::from_slice(&body)
+                                    {
+                                        Ok(r) => r,
+                                        Err(e) => {
+                                            write_http_json(
+                                                &mut stream,
+                                                "HTTP/1.1 400 Bad Request",
+                                                &serde_json::json!({"status": "error", "code": "bad_request", "message": e.to_string()}),
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                    };
+                                    let per_try_timeout = req
+                                        .timeout_ms
+                                        .map(Duration::from_millis)
+                                        .unwrap_or(default_timeout);
+
+                                    let candidates: Vec<(usize, String)> =
+                                        if let Some(tw) = req.target_worker {
+                                            let eps = whttp.read().clone();
+                                            match eps.get(tw).filter(|s| !s.is_empty()) {
+                                                Some(ep) => vec![(tw, ep.clone())],
+                                                None => Vec::new(),
+                                            }
+                                        } else {
+                                            let active = active_worker_slots();
+                                            if active.is_empty() {
+                                                Vec::new()
+                                            } else {
+                                                let start =
+                                                    rr.fetch_add(1, Ordering::Relaxed) % active.len();
+                                                let count = if req.allow_failover {
+                                                    active.len()
+                                                } else {
+                                                    1
+                                                };
+                                                (0..count)
+                                                    .map(|i| active[(start + i) % active.len()].clone())
+                                                    .collect()
+                                            }
+                                        };
+
+                                    if candidates.is_empty() {
+                                        write_http_json(
+                                            &mut stream,
+                                            "HTTP/1.1 503 Service Unavailable",
+                                            &serde_json::json!({"status": "error", "code": "unavailable", "message": "no active worker endpoints"}),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+
+                                    let forward_payload = serde_json::json!({
+                                        "query": req.query,
+                                        "k": req.k,
+                                    });
+                                    let mut last_status = "HTTP/1.1 503 Service Unavailable";
+                                    let mut last_body = serde_json::json!({"status": "error", "code": "unavailable"});
+                                    let mut degraded_failover = false;
+
+                                    for (attempt_idx, (widx, ep)) in candidates.iter().enumerate() {
+                                        if attempt_idx > 0 {
+                                            degraded_failover = true;
+                                        }
+                                        match http_post_json(
+                                            ep,
+                                            "/v1/search",
+                                            &forward_payload,
+                                            per_try_timeout,
+                                        )
+                                        .await
+                                        {
+                                            Ok((200, mut val)) => {
+                                                val["routed_worker"] = serde_json::json!(widx);
+                                                val["epoch"] =
+                                                    serde_json::json!(d.current_ring_version());
+                                                val["failover"] =
+                                                    serde_json::json!(degraded_failover);
+                                                write_http_json(
+                                                    &mut stream,
+                                                    "HTTP/1.1 200 OK",
+                                                    &val,
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                            Ok((code, mut val)) => {
+                                                val["routed_worker"] = serde_json::json!(widx);
+                                                // Storage / dimension errors affect shared backend or caller input; do not mask them!
+                                                let err_code = val
+                                                    .get("code")
+                                                    .and_then(|c| c.as_str())
+                                                    .unwrap_or("")
+                                                    .to_string();
+                                                last_status = match code {
+                                                    400 => "HTTP/1.1 400 Bad Request",
+                                                    429 => "HTTP/1.1 429 Too Many Requests",
+                                                    504 => "HTTP/1.1 504 Gateway Timeout",
+                                                    _ => "HTTP/1.1 503 Service Unavailable",
+                                                };
+                                                last_body = val;
+                                                if err_code == "storage_error"
+                                                    || err_code == "dimension_mismatch"
+                                                    || !req.allow_failover
+                                                {
+                                                    break;
+                                                }
+                                            }
+                                            Err("timeout") => {
+                                                last_status = "HTTP/1.1 504 Gateway Timeout";
+                                                last_body = serde_json::json!({
+                                                    "status": "error",
+                                                    "code": "timeout",
+                                                    "routed_worker": widx,
+                                                });
+                                                if !req.allow_failover {
+                                                    break;
+                                                }
+                                            }
+                                            Err(net_code) => {
+                                                last_status = "HTTP/1.1 503 Service Unavailable";
+                                                last_body = serde_json::json!({
+                                                    "status": "error",
+                                                    "code": net_code,
+                                                    "routed_worker": widx,
+                                                });
+                                                if !req.allow_failover {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    write_http_json(&mut stream, last_status, &last_body).await;
+                                }
+                                ("POST", "/v1/insert") => {
+                                    let req: InsertHttpRequest = match serde_json::from_slice(&body)
+                                    {
+                                        Ok(r) => r,
+                                        Err(e) => {
+                                            write_http_json(
+                                                &mut stream,
+                                                "HTTP/1.1 400 Bad Request",
+                                                &serde_json::json!({"status": "error", "code": "bad_request", "message": e.to_string()}),
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                    };
+                                    let per_try_timeout = req
+                                        .timeout_ms
+                                        .map(Duration::from_millis)
+                                        .unwrap_or(default_timeout.max(Duration::from_secs(5)));
+
+                                    let derived_keys: Option<Vec<String>> =
+                                        if let Some(ks) = req.item_keys.clone() {
+                                            Some(ks)
+                                        } else {
+                                            req.request_id.as_ref().map(|rid| {
+                                                (0..req.vectors.len())
+                                                    .map(|i| format!("{rid}:{i}"))
+                                                    .collect()
+                                            })
+                                        };
+                                    let idempotent_safe = derived_keys.is_some();
+
+                                    let candidates: Vec<(usize, String)> =
+                                        if let Some(tw) = req.target_worker {
+                                            let eps = whttp.read().clone();
+                                            match eps.get(tw).filter(|s| !s.is_empty()) {
+                                                Some(ep) => vec![(tw, ep.clone())],
+                                                None => Vec::new(),
+                                            }
+                                        } else {
+                                            let active = active_worker_slots();
+                                            if active.is_empty() {
+                                                Vec::new()
+                                            } else {
+                                                let start =
+                                                    rr.fetch_add(1, Ordering::Relaxed) % active.len();
+                                                // Safe automatic failover across workers ONLY when idempotent item_keys are bound!
+                                                let count = if req.allow_failover && idempotent_safe {
+                                                    active.len()
+                                                } else {
+                                                    1
+                                                };
+                                                (0..count)
+                                                    .map(|i| active[(start + i) % active.len()].clone())
+                                                    .collect()
+                                            }
+                                        };
+
+                                    if candidates.is_empty() {
+                                        write_http_json(
+                                            &mut stream,
+                                            "HTTP/1.1 503 Service Unavailable",
+                                            &serde_json::json!({"status": "error", "code": "unavailable"}),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+
+                                    let forward_payload = serde_json::json!({
+                                        "item_keys": derived_keys,
+                                        "vectors": req.vectors,
+                                    });
+                                    let mut last_status = "HTTP/1.1 503 Service Unavailable";
+                                    let mut last_body = serde_json::json!({"status": "error", "code": "unavailable"});
+
+                                    for (attempt_idx, (widx, ep)) in candidates.iter().enumerate() {
+                                        match http_post_json(
+                                            ep,
+                                            "/v1/insert",
+                                            &forward_payload,
+                                            per_try_timeout,
+                                        )
+                                        .await
+                                        {
+                                            Ok((200, mut val)) => {
+                                                val["routed_worker"] = serde_json::json!(widx);
+                                                val["epoch"] =
+                                                    serde_json::json!(d.current_ring_version());
+                                                val["retried"] =
+                                                    serde_json::json!(attempt_idx > 0);
+                                                write_http_json(
+                                                    &mut stream,
+                                                    "HTTP/1.1 200 OK",
+                                                    &val,
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                            Ok((code, mut val)) => {
+                                                val["routed_worker"] = serde_json::json!(widx);
+                                                let err_code = val
+                                                    .get("code")
+                                                    .and_then(|c| c.as_str())
+                                                    .unwrap_or("")
+                                                    .to_string();
+                                                last_status = match code {
+                                                    400 => "HTTP/1.1 400 Bad Request",
+                                                    409 => "HTTP/1.1 409 Conflict",
+                                                    504 => "HTTP/1.1 504 Gateway Timeout",
+                                                    _ => "HTTP/1.1 503 Service Unavailable",
+                                                };
+                                                last_body = val;
+                                                if err_code == "idempotency_conflict"
+                                                    || err_code == "dimension_mismatch"
+                                                    || !req.allow_failover
+                                                    || !idempotent_safe
+                                                {
+                                                    break;
+                                                }
+                                            }
+                                            Err("timeout") => {
+                                                last_status = "HTTP/1.1 504 Gateway Timeout";
+                                                last_body = serde_json::json!({
+                                                    "status": "error",
+                                                    "code": "timeout",
+                                                    "routed_worker": widx,
+                                                });
+                                                if !req.allow_failover || !idempotent_safe {
+                                                    break;
+                                                }
+                                            }
+                                            Err(net_code) => {
+                                                last_status = "HTTP/1.1 503 Service Unavailable";
+                                                last_body = serde_json::json!({
+                                                    "status": "error",
+                                                    "code": net_code,
+                                                    "routed_worker": widx,
+                                                });
+                                                if !req.allow_failover || !idempotent_safe {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    write_http_json(&mut stream, last_status, &last_body).await;
+                                }
+                                ("POST", "/v1/delete") => {
+                                    let req: DeleteHttpRequest = match serde_json::from_slice(&body)
+                                    {
+                                        Ok(r) => r,
+                                        Err(e) => {
+                                            write_http_json(
+                                                &mut stream,
+                                                "HTTP/1.1 400 Bad Request",
+                                                &serde_json::json!({"status": "error", "code": "bad_request", "message": e.to_string()}),
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                    };
+                                    let active = active_worker_slots();
+                                    if active.is_empty() {
+                                        write_http_json(
+                                            &mut stream,
+                                            "HTTP/1.1 503 Service Unavailable",
+                                            &serde_json::json!({"status": "error", "code": "unavailable"}),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                    let start = rr.fetch_add(1, Ordering::Relaxed) % active.len();
+                                    let (_, ep) = &active[start];
+                                    let payload = serde_json::json!({"vid": req.vid});
+                                    match http_post_json(ep, "/v1/delete", &payload, default_timeout)
+                                        .await
+                                    {
+                                        Ok((200, val)) => {
+                                            write_http_json(&mut stream, "HTTP/1.1 200 OK", &val)
+                                                .await;
+                                        }
+                                        Ok((404, val)) => {
+                                            write_http_json(
+                                                &mut stream,
+                                                "HTTP/1.1 404 Not Found",
+                                                &val,
+                                            )
+                                            .await;
+                                        }
+                                        Ok((_, val)) => {
+                                            write_http_json(
+                                                &mut stream,
+                                                "HTTP/1.1 503 Service Unavailable",
+                                                &val,
+                                            )
+                                            .await;
+                                        }
+                                        Err("timeout") => {
+                                            write_http_json(
+                                                &mut stream,
+                                                "HTTP/1.1 504 Gateway Timeout",
+                                                &serde_json::json!({"status": "error", "code": "timeout"}),
+                                            )
+                                            .await;
+                                        }
+                                        Err(c) => {
+                                            write_http_json(
+                                                &mut stream,
+                                                "HTTP/1.1 503 Service Unavailable",
+                                                &serde_json::json!({"status": "error", "code": c}),
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    write_http_json(
+                                        &mut stream,
+                                        "HTTP/1.1 404 Not Found",
+                                        &serde_json::json!({"status": "error", "code": "not_found"}),
+                                    )
+                                    .await;
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+
+            rt.block_on(async {
+                if let Some(ext) = external_stop {
+                    while !ext.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                } else {
+                    wait_for_os_shutdown_signal().await;
+                }
+            });
+
+            http_stop.store(true, Ordering::Release);
+            disp.shutdown();
+            Ok(())
+        }
+
+        SubCommand::Worker {
+            worker_index,
+            dispatcher,
+            workers,
+            pd,
+            prefix,
+            value_type,
+            index_dir,
+            open_base_dir,
+            persistent_buffer_path,
+            vnodes,
+            lease_ttl_ms,
+            renew_interval_ms,
+            guard_band_ms,
+            max_write_rpc_ms,
+            query_listen,
+            index_name,
+            query_threads,
+            max_concurrent_queries,
+            http_addr,
+            enable_fault_injection,
+            checkpoint_interval_sec,
+        } => {
+            let disp_addr = parse_host_port(&dispatcher)?;
+            let worker_addrs = parse_worker_list(&workers)?;
+            let vt = parse_value_type(&value_type)?;
+            let db = connect_control_io(&pd, &prefix)?;
+            let cfg = MembershipLeaseConfig {
+                lease_ttl: Duration::from_millis(lease_ttl_ms.max(200)),
+                renew_interval: Duration::from_millis(renew_interval_ms.max(50)),
+                guard_band: Duration::from_millis(guard_band_ms.max(50)),
+                max_write_rpc_deadline: Duration::from_millis(max_write_rpc_ms.max(100)),
+            };
+            let auth = Arc::new(MembershipLease::with_config(db as Arc<dyn KeyValueIO>, cfg));
+
+            let worker = WorkerNode::initialize(
+                worker_index,
+                disp_addr,
+                worker_addrs,
+                vec![pd.clone()],
+                vnodes,
+            )
+            .map_err(|e| format!("WorkerNode::initialize failed: {e:?}"))?;
+            worker.set_authority(auth);
+
+            let effective_pb = persistent_buffer_path.clone();
+            let typed_handle: Arc<Box<dyn TypedWorkerHandle>> = Arc::new(match vt {
+                VectorValueType::Float => open_typed_worker::<f32>(
+                    index_dir.as_ref(),
+                    open_base_dir.as_ref(),
+                    effective_pb.as_ref(),
+                    &pd,
+                    &prefix,
+                    &worker,
+                )?,
+                VectorValueType::Int8 => open_typed_worker::<i8>(
+                    index_dir.as_ref(),
+                    open_base_dir.as_ref(),
+                    effective_pb.as_ref(),
+                    &pd,
+                    &prefix,
+                    &worker,
+                )?,
+                VectorValueType::UInt8 => open_typed_worker::<u8>(
+                    index_dir.as_ref(),
+                    open_base_dir.as_ref(),
+                    effective_pb.as_ref(),
+                    &pd,
+                    &prefix,
+                    &worker,
+                )?,
+                VectorValueType::Int16 => open_typed_worker::<i16>(
+                    index_dir.as_ref(),
+                    open_base_dir.as_ref(),
+                    effective_pb.as_ref(),
+                    &pd,
+                    &prefix,
+                    &worker,
+                )?,
+                VectorValueType::Undefined => return Err("Invalid ValueType".to_string()),
+            });
+
+            worker
+                .start()
+                .map_err(|e| format!("WorkerNode::start failed: {e:?}"))?;
+
+            let mut search_srv_opt = None;
+            if let Some(ref q_spec) = query_listen {
+                let (qh, qp) = parse_host_port(q_spec)?;
+                let mut map = BTreeMap::new();
+                map.insert(index_name, typed_handle.vector_index());
+                let settings = ServiceSettings {
+                    listen_addr: qh,
+                    listen_port: qp,
+                    thread_num: query_threads.max(1),
+                    socket_thread_num: query_threads.clamp(1, 8),
+                    ..ServiceSettings::default()
+                };
+                let mut srv = SearchService::from_context(Arc::new(ServiceContext::from_parts(
+                    settings,
+                    map,
+                )));
+                srv.start_listen()
+                    .map_err(|e| format!("SearchService::start_listen failed: {e:?}"))?;
+                search_srv_opt = Some(srv);
+            }
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            let http_stop = Arc::new(AtomicBool::new(false));
+            let inflight_queries = Arc::new(AtomicUsize::new(0));
+            let query_cap = max_concurrent_queries.max(1);
+
+            if let Some(ref haddr) = http_addr {
+                let listener = rt
+                    .block_on(tokio::net::TcpListener::bind(haddr))
+                    .map_err(|e| format!("Failed binding Worker HTTP '{haddr}': {e}"))?;
+                let w_ref = Arc::clone(&worker);
+                let h_ref = Arc::clone(&typed_handle);
+                let stop_ref = Arc::clone(&http_stop);
+                let inflight_ref = Arc::clone(&inflight_queries);
+
+                rt.spawn(async move {
+                    while !stop_ref.load(Ordering::Acquire) {
+                        let Ok(Ok((mut stream, _))) =
+                            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                                .await
+                        else {
+                            continue;
+                        };
+                        let w = Arc::clone(&w_ref);
+                        let h = Arc::clone(&h_ref);
+                        let inflight = Arc::clone(&inflight_ref);
+
+                        tokio::spawn(async move {
+                            let Some((method, path, body)) = read_http_request(&mut stream).await
+                            else {
+                                return;
+                            };
+
+                            match (method.as_str(), path.as_str()) {
+                                ("GET", "/healthz") | ("GET", "/") => {
+                                    let healthy = w.has_healthy_grant();
+                                    let status = if healthy {
+                                        "HTTP/1.1 200 OK"
+                                    } else {
+                                        "HTTP/1.1 503 Service Unavailable"
+                                    };
+                                    write_http_json(
+                                        &mut stream,
+                                        status,
+                                        &serde_json::json!({
+                                            "role": "worker",
+                                            "worker_index": worker_index,
+                                            "healthy": healthy,
+                                            "grant_epoch": w.grant_epoch(),
+                                            "samples": h.vector_index().get_num_samples(),
+                                            "heads": h.num_heads(),
+                                        }),
+                                    )
+                                    .await;
+                                }
+                                ("GET", "/metrics") => {
+                                    let rs = w.route_stats();
+                                    let m = format!(
+                                        "sptag_worker_grant_epoch {}\nsptag_worker_healthy_grant {}\nsptag_worker_num_samples {}\nsptag_worker_num_heads {}\nsptag_worker_route_local_total {}\nsptag_worker_route_remote_total {}\n",
+                                        w.grant_epoch(),
+                                        u8::from(w.has_healthy_grant()),
+                                        h.vector_index().get_num_samples(),
+                                        h.num_heads(),
+                                        rs.local.load(Ordering::Relaxed),
+                                        rs.remote.load(Ordering::Relaxed),
+                                    );
+                                    write_http_response(
+                                        &mut stream,
+                                        "HTTP/1.1 200 OK",
+                                        "text/plain; version=0.0.4",
+                                        &m,
+                                    )
+                                    .await;
+                                }
+                                ("POST", "/v1/search") => {
+                                    if let Some(act) =
+                                        hit_fault("worker.search.admission", worker_index as i64)
+                                    {
+                                        match act {
+                                            FaultAction::ResourceExhausted => {
+                                                write_http_json(
+                                                    &mut stream,
+                                                    "HTTP/1.1 429 Too Many Requests",
+                                                    &serde_json::json!({"status": "error", "code": "resource_exhausted", "worker": worker_index}),
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                            FaultAction::Timeout => {
+                                                tokio::time::sleep(Duration::from_secs(10)).await;
+                                                return;
+                                            }
+                                            _ => {
+                                                write_http_json(
+                                                    &mut stream,
+                                                    "HTTP/1.1 503 Service Unavailable",
+                                                    &serde_json::json!({"status": "error", "code": "storage_error", "worker": worker_index}),
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                        }
+                                    }
+
+                                    let cur_in = inflight.fetch_add(1, Ordering::AcqRel);
+                                    struct DecGuard(Arc<AtomicUsize>);
+                                    impl Drop for DecGuard {
+                                        fn drop(&mut self) {
+                                            self.0.fetch_sub(1, Ordering::AcqRel);
+                                        }
+                                    }
+                                    let _dg = DecGuard(Arc::clone(&inflight));
+                                    if cur_in >= query_cap {
+                                        write_http_json(
+                                            &mut stream,
+                                            "HTTP/1.1 429 Too Many Requests",
+                                            &serde_json::json!({"status": "error", "code": "resource_exhausted", "worker": worker_index}),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+
+                                    let req: SearchHttpRequest = match serde_json::from_slice(&body)
+                                    {
+                                        Ok(r) => r,
+                                        Err(e) => {
+                                            write_http_json(
+                                                &mut stream,
+                                                "HTTP/1.1 400 Bad Request",
+                                                &serde_json::json!({"status": "error", "code": "bad_request", "message": e.to_string()}),
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                    };
+
+                                    let h_blocking = Arc::clone(&h);
+                                    let q_vec = req.query;
+                                    let k = req.k;
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        h_blocking.search_f32(&q_vec, k)
+                                    })
+                                    .await
+                                    .unwrap_or(Err(ErrorCode::Fail));
+
+                                    if hit_fault("worker.search.drop_reply", worker_index as i64)
+                                        .is_some()
+                                    {
+                                        tokio::time::sleep(Duration::from_secs(10)).await;
+                                        return;
+                                    }
+
+                                    match res {
+                                        Ok(hits) => {
+                                            let items: Vec<serde_json::Value> = hits
+                                                .into_iter()
+                                                .map(|(vid, dist)| {
+                                                    serde_json::json!({"vid": vid, "dist": dist})
+                                                })
+                                                .collect();
+                                            write_http_json(
+                                                &mut stream,
+                                                "HTTP/1.1 200 OK",
+                                                &serde_json::json!({
+                                                    "status": "ok",
+                                                    "worker": worker_index,
+                                                    "results": items,
+                                                }),
+                                            )
+                                            .await;
+                                        }
+                                        Err(e) => {
+                                            let (st, code) = classify_error_code(e);
+                                            write_http_json(
+                                                &mut stream,
+                                                st,
+                                                &serde_json::json!({
+                                                    "status": "error",
+                                                    "code": code,
+                                                    "worker": worker_index,
+                                                    "detail": format!("{e:?}"),
+                                                }),
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                                ("POST", "/v1/insert") => {
+                                    if !w.has_healthy_grant() {
+                                        write_http_json(
+                                            &mut stream,
+                                            "HTTP/1.1 409 Conflict",
+                                            &serde_json::json!({
+                                                "status": "error",
+                                                "code": "lease_fenced",
+                                                "worker": worker_index,
+                                                "grant_epoch": w.grant_epoch(),
+                                            }),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+
+                                    let req: InsertHttpRequest = match serde_json::from_slice(&body)
+                                    {
+                                        Ok(r) => r,
+                                        Err(e) => {
+                                            write_http_json(
+                                                &mut stream,
+                                                "HTTP/1.1 400 Bad Request",
+                                                &serde_json::json!({"status": "error", "code": "bad_request", "message": e.to_string()}),
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                    };
+                                    let keys_opt = if let Some(ks) = req.item_keys {
+                                        Some(ks)
+                                    } else {
+                                        req.request_id.map(|rid| {
+                                            (0..req.vectors.len())
+                                                .map(|i| format!("{rid}:{i}"))
+                                                .collect()
+                                        })
+                                    };
+                                    let has_keys = keys_opt.is_some();
+                                    let h_blocking = Arc::clone(&h);
+                                    let vecs = req.vectors;
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        h_blocking.insert_f32(&vecs, keys_opt.as_deref())
+                                    })
+                                    .await
+                                    .unwrap_or(Err(ErrorCode::Fail));
+
+                                    if hit_fault("worker.insert.drop_reply", worker_index as i64)
+                                        .is_some()
+                                    {
+                                        tokio::time::sleep(Duration::from_secs(15)).await;
+                                        return;
+                                    }
+
+                                    match res {
+                                        Ok(vids) => {
+                                            write_http_json(
+                                                &mut stream,
+                                                "HTTP/1.1 200 OK",
+                                                &serde_json::json!({
+                                                    "status": "ok",
+                                                    "worker": worker_index,
+                                                    "grant_epoch": w.grant_epoch(),
+                                                    "vids": vids,
+                                                }),
+                                            )
+                                            .await;
+                                        }
+                                        Err(ErrorCode::Fail) if has_keys => {
+                                            // Distinguish idempotent payload conflict vs peer/storage failure:
+                                            let code = if w.has_healthy_grant() {
+                                                "idempotency_conflict"
+                                            } else {
+                                                "lease_fenced"
+                                            };
+                                            write_http_json(
+                                                &mut stream,
+                                                "HTTP/1.1 409 Conflict",
+                                                &serde_json::json!({
+                                                    "status": "error",
+                                                    "code": code,
+                                                    "worker": worker_index,
+                                                }),
+                                            )
+                                            .await;
+                                        }
+                                        Err(e) => {
+                                            let (st, code) = classify_error_code(e);
+                                            write_http_json(
+                                                &mut stream,
+                                                st,
+                                                &serde_json::json!({
+                                                    "status": "error",
+                                                    "code": code,
+                                                    "worker": worker_index,
+                                                    "detail": format!("{e:?}"),
+                                                }),
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                                ("POST", "/v1/delete") => {
+                                    if !w.has_healthy_grant() {
+                                        write_http_json(
+                                            &mut stream,
+                                            "HTTP/1.1 409 Conflict",
+                                            &serde_json::json!({"status": "error", "code": "lease_fenced"}),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                    let req: DeleteHttpRequest = match serde_json::from_slice(&body)
+                                    {
+                                        Ok(r) => r,
+                                        Err(e) => {
+                                            write_http_json(
+                                                &mut stream,
+                                                "HTTP/1.1 400 Bad Request",
+                                                &serde_json::json!({"status": "error", "code": "bad_request", "message": e.to_string()}),
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                    };
+                                    let h_blocking = Arc::clone(&h);
+                                    let vid = req.vid;
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        h_blocking.delete_vid(vid)
+                                    })
+                                    .await
+                                    .unwrap_or(Err(ErrorCode::Fail));
+                                    match res {
+                                        Ok(()) => {
+                                            write_http_json(
+                                                &mut stream,
+                                                "HTTP/1.1 200 OK",
+                                                &serde_json::json!({"status": "ok", "vid": vid}),
+                                            )
+                                            .await;
+                                        }
+                                        Err(e) => {
+                                            let (st, code) = classify_error_code(e);
+                                            write_http_json(
+                                                &mut stream,
+                                                st,
+                                                &serde_json::json!({"status": "error", "code": code}),
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                                ("POST", "/v1/admin/split") => {
+                                    #[derive(Deserialize)]
+                                    struct HeadOp {
+                                        head_id: SizeType,
+                                    }
+                                    let Ok(op) = serde_json::from_slice::<HeadOp>(&body) else {
+                                        write_http_json(
+                                            &mut stream,
+                                            "HTTP/1.1 400 Bad Request",
+                                            &serde_json::json!({"status": "error", "code": "bad_request"}),
+                                        )
+                                        .await;
+                                        return;
+                                    };
+                                    let h_blocking = Arc::clone(&h);
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        h_blocking.force_split(op.head_id)
+                                    })
+                                    .await
+                                    .unwrap_or(Err(ErrorCode::Fail));
+                                    match res {
+                                        Ok(()) => {
+                                            write_http_json(
+                                                &mut stream,
+                                                "HTTP/1.1 200 OK",
+                                                &serde_json::json!({"status": "ok", "head_id": op.head_id}),
+                                            )
+                                            .await;
+                                        }
+                                        Err(e) => {
+                                            let (st, code) = classify_error_code(e);
+                                            write_http_json(
+                                                &mut stream,
+                                                st,
+                                                &serde_json::json!({"status": "error", "code": code, "detail": format!("{e:?}")}),
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                                ("POST", "/v1/admin/merge") => {
+                                    #[derive(Deserialize)]
+                                    struct HeadOp {
+                                        head_id: SizeType,
+                                    }
+                                    let Ok(op) = serde_json::from_slice::<HeadOp>(&body) else {
+                                        write_http_json(
+                                            &mut stream,
+                                            "HTTP/1.1 400 Bad Request",
+                                            &serde_json::json!({"status": "error", "code": "bad_request"}),
+                                        )
+                                        .await;
+                                        return;
+                                    };
+                                    let h_blocking = Arc::clone(&h);
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        h_blocking.force_merge(op.head_id)
+                                    })
+                                    .await
+                                    .unwrap_or(Err(ErrorCode::Fail));
+                                    match res {
+                                        Ok(()) => {
+                                            write_http_json(
+                                                &mut stream,
+                                                "HTTP/1.1 200 OK",
+                                                &serde_json::json!({"status": "ok", "head_id": op.head_id}),
+                                            )
+                                            .await;
+                                        }
+                                        Err(e) => {
+                                            let (st, code) = classify_error_code(e);
+                                            write_http_json(
+                                                &mut stream,
+                                                st,
+                                                &serde_json::json!({"status": "error", "code": code, "detail": format!("{e:?}")}),
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                                ("POST", "/v1/admin/checkpoint") => {
+                                    let h_blocking = Arc::clone(&h);
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        let dl = Instant::now() + Duration::from_secs(10);
+                                        while !h_blocking.all_finished() && Instant::now() < dl {
+                                            std::thread::sleep(Duration::from_millis(10));
+                                        }
+                                        h_blocking.checkpoint()
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| Err(e.to_string()));
+                                    match res {
+                                        Ok(()) => {
+                                            write_http_json(
+                                                &mut stream,
+                                                "HTTP/1.1 200 OK",
+                                                &serde_json::json!({"status": "ok"}),
+                                            )
+                                            .await;
+                                        }
+                                        Err(msg) => {
+                                            write_http_json(
+                                                &mut stream,
+                                                "HTTP/1.1 500 Internal Server Error",
+                                                &serde_json::json!({"status": "error", "message": msg}),
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                                ("POST", "/v1/fault/arm") if enable_fault_injection => {
+                                    match serde_json::from_slice::<FaultRule>(&body) {
+                                        Ok(rule) => {
+                                            let id = global_faults().arm(rule);
+                                            write_http_json(
+                                                &mut stream,
+                                                "HTTP/1.1 200 OK",
+                                                &serde_json::json!({"status": "ok", "rule_id": id}),
+                                            )
+                                            .await;
+                                        }
+                                        Err(e) => {
+                                            write_http_json(
+                                                &mut stream,
+                                                "HTTP/1.1 400 Bad Request",
+                                                &serde_json::json!({"status": "error", "message": e.to_string()}),
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                                ("POST", "/v1/fault/resume") if enable_fault_injection => {
+                                    global_faults().resume_all();
+                                    write_http_json(
+                                        &mut stream,
+                                        "HTTP/1.1 200 OK",
+                                        &serde_json::json!({"status": "ok"}),
+                                    )
+                                    .await;
+                                }
+                                ("POST", "/v1/fault/clear") if enable_fault_injection => {
+                                    global_faults().clear();
+                                    write_http_json(
+                                        &mut stream,
+                                        "HTTP/1.1 200 OK",
+                                        &serde_json::json!({"status": "ok"}),
+                                    )
+                                    .await;
+                                }
+                                ("GET", "/v1/fault/snapshot") if enable_fault_injection => {
+                                    write_http_json(
+                                        &mut stream,
+                                        "HTTP/1.1 200 OK",
+                                        &global_faults().snapshot_json(),
+                                    )
+                                    .await;
+                                }
+                                _ => {
+                                    let _ = (&h, &w);
+                                    write_http_json(
+                                        &mut stream,
+                                        "HTTP/1.1 404 Not Found",
+                                        &serde_json::json!({"status": "error", "code": "not_found"}),
+                                    )
+                                    .await;
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+
+            rt.block_on(async {
+                let mut next_ckpt = if checkpoint_interval_sec > 0 {
+                    Some(Instant::now() + Duration::from_secs(checkpoint_interval_sec))
+                } else {
+                    None
+                };
+                if let Some(ext) = external_stop {
+                    while !ext.load(Ordering::Acquire) {
+                        if let Some(deadline) = next_ckpt {
+                            if Instant::now() >= deadline {
+                                let _ = typed_handle.checkpoint();
+                                next_ckpt = Some(
+                                    Instant::now() + Duration::from_secs(checkpoint_interval_sec),
+                                );
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                } else {
+                    wait_for_os_shutdown_signal().await;
+                }
+            });
+
+            // Graceful production shutdown sequence:
+            http_stop.store(true, Ordering::Release);
+            if enable_fault_injection {
+                global_faults().clear();
+            }
+            if let Some(mut srv) = search_srv_opt {
+                srv.shutdown();
+            }
+            let drain_deadline = Instant::now() + Duration::from_secs(15);
+            while !typed_handle.all_finished() && Instant::now() < drain_deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if effective_pb.is_some() || open_base_dir.is_some() {
+                let _ = typed_handle.checkpoint();
+            }
+            let _ = worker.flush_remote_appends();
+            let _ = worker.flush_remote_merges();
+            typed_handle.detach_and_surrender();
+            worker.shutdown();
+            Ok(())
+        }
+    }
+}

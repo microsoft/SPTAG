@@ -175,11 +175,15 @@ pub struct Options {
     pub use_multi_chunk_posting: bool,
     pub posting_count_cache_capacity: i32,
 
-    // Distributed VersionMap
+    // Distributed VersionMap & Routing
     pub distributed_version_map: bool,
     pub search_check_version_map_only_layer0: bool,
     pub version_chunk_size: i32,
     pub async_rpc_max_inflight: i32,
+    pub remote_lock_ttl_ms: i32,
+    pub remote_append_chunk_size: i32,
+    pub remote_append_retry: i32,
+    pub remote_append_timeout_sec: i32,
 
     // GPU building
     pub gpu_ssd_num_trees: i32,
@@ -379,6 +383,10 @@ impl Default for Options {
             search_check_version_map_only_layer0: false,
             version_chunk_size: 4096,
             async_rpc_max_inflight: 0,
+            remote_lock_ttl_ms: 30_000,
+            remote_append_chunk_size: 4096,
+            remote_append_retry: 3,
+            remote_append_timeout_sec: 30,
 
             gpu_ssd_num_trees: 100,
             gpu_ssd_leaf_size: 200,
@@ -854,6 +862,26 @@ impl Options {
                 "asyncrpcmaxinflight" => {
                     if let Ok(v) = val.parse() {
                         self.async_rpc_max_inflight = v;
+                    }
+                }
+                "remotelockttlms" => {
+                    if let Ok(v) = val.parse() {
+                        self.remote_lock_ttl_ms = v;
+                    }
+                }
+                "remoteappendchunksize" => {
+                    if let Ok(v) = val.parse() {
+                        self.remote_append_chunk_size = v;
+                    }
+                }
+                "remoteappendretry" => {
+                    if let Ok(v) = val.parse() {
+                        self.remote_append_retry = v;
+                    }
+                }
+                "remoteappendtimeoutsec" => {
+                    if let Ok(v) = val.parse() {
+                        self.remote_append_timeout_sec = v;
                     }
                 }
                 "gpussdnumtrees" => {

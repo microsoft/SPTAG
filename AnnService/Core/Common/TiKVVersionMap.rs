@@ -28,6 +28,8 @@ pub struct TikvVersionMap {
     db: Arc<dyn KeyValueIO>,
     layer: i32,
     count: AtomicI64,
+    max_vid: AtomicI64,
+    initial_count: AtomicI64,
     deleted: AtomicI64,
     default_version: AtomicU8,
     metadata_dirty: AtomicBool,
@@ -46,6 +48,8 @@ impl TikvVersionMap {
             db,
             layer,
             count: AtomicI64::new(0),
+            max_vid: AtomicI64::new(-1),
+            initial_count: AtomicI64::new(0),
             deleted: AtomicI64::new(0),
             // Commit bbb454c: default alive slot version is VERSION_UNINIT (0xff).
             default_version: AtomicU8::new(VERSION_UNINIT),
@@ -54,6 +58,26 @@ impl TikvVersionMap {
             metadata_lock: Mutex::new(()),
             write_stripes: stripes.into_boxed_slice(),
         }
+    }
+
+    #[inline]
+    pub fn initial_count(&self) -> SizeType {
+        self.initial_count.load(Ordering::Acquire).max(0) as SizeType
+    }
+
+    #[inline]
+    pub fn max_vid(&self) -> SizeType {
+        self.max_vid.load(Ordering::Acquire) as SizeType
+    }
+
+    #[inline]
+    pub fn max_vid_key(&self) -> String {
+        format!("vm:{}", self.layer)
+    }
+
+    #[inline]
+    pub fn initial_count_key(&self) -> String {
+        format!("vi:{}", self.layer)
     }
 
     #[inline]
@@ -110,17 +134,6 @@ impl TikvVersionMap {
         self.db.put_str(key, &val.to_le_bytes(), MAX_TIMEOUT)
     }
 
-    fn read_size_type(&self, key: &str) -> Option<SizeType> {
-        let bytes = self.db.get_str(key, MAX_TIMEOUT).ok()??;
-        let sz = std::mem::size_of::<SizeType>();
-        if bytes.len() < sz {
-            return None;
-        }
-        let mut buf = [0u8; std::mem::size_of::<SizeType>()];
-        buf.copy_from_slice(&bytes[..sz]);
-        Some(SizeType::from_le_bytes(buf))
-    }
-
     /// Reads one version byte; missing/empty maps to `layer_default_version()`,
     /// and TiKV read failure fails closed (`Err`) while returning `VERSION_DELETED`.
     fn read_byte(&self, key: &str) -> Result<u8, ()> {
@@ -158,12 +171,97 @@ impl TikvVersionMap {
         }
     }
 
+    fn advance_monotonic_size_key(&self, key: &str, desired: SizeType) -> SptagResult<SizeType> {
+        for _ in 0..32 {
+            match self.db.get_str(key, MAX_TIMEOUT)? {
+                Some(raw) if raw.len() == std::mem::size_of::<SizeType>() => {
+                    let mut b = [0u8; std::mem::size_of::<SizeType>()];
+                    b.copy_from_slice(&raw);
+                    let cur = SizeType::from_le_bytes(b);
+                    if cur >= desired {
+                        return Ok(cur);
+                    }
+                    let next_bytes = desired.to_le_bytes();
+                    let cas =
+                        self.db
+                            .compare_and_swap(key, &next_bytes, false, &raw, MAX_TIMEOUT)?;
+                    if cas.swapped {
+                        return Ok(desired);
+                    }
+                }
+                None => {
+                    let next_bytes = desired.to_le_bytes();
+                    let cas = self
+                        .db
+                        .compare_and_swap(key, &next_bytes, true, &[], MAX_TIMEOUT)?;
+                    if cas.swapped {
+                        return Ok(desired);
+                    }
+                }
+                Some(raw) => {
+                    let next_bytes = desired.to_le_bytes();
+                    let cas =
+                        self.db
+                            .compare_and_swap(key, &next_bytes, false, &raw, MAX_TIMEOUT)?;
+                    if cas.swapped {
+                        return Ok(desired);
+                    }
+                }
+            }
+        }
+        Err(ErrorCode::KeyConflict)
+    }
+
+    /// Monotonically advances both local and TiKV `vc:{layer}` / `vm:{layer}` watermarks to at
+    /// least `min_count` via atomic CAS, so concurrent distributed workers never roll `vc:0` backward.
+    pub fn advance_count_to(&self, min_count: SizeType) -> SptagResult<()> {
+        if min_count <= 0 {
+            return Ok(());
+        }
+        let target = min_count as i64;
+        let mut cur = self.count.load(Ordering::Acquire);
+        while cur < target {
+            match self.count.compare_exchange_weak(
+                cur,
+                target,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        self.save_metadata()
+    }
+
     fn save_metadata(&self) -> SptagResult<()> {
         let _guard = self.metadata_lock.lock();
         let current = self.count.load(Ordering::Acquire).max(0) as SizeType;
-        self.put_size_type(&self.count_key(), current)?;
+        let persisted_vc = self.advance_monotonic_size_key(&self.count_key(), current)?;
+        if (persisted_vc as i64) > self.count.load(Ordering::Acquire) {
+            self.count.store(persisted_vc as i64, Ordering::Release);
+        }
+        // Advance `vm:{layer}` monotonically via CAS so concurrent distributed VID reservations
+        // on `vm:0` are never rolled backward by a lagging local count flush.
+        let desired_max =
+            (persisted_vc as i64 - 1).max(self.max_vid.load(Ordering::Acquire));
+        if desired_max >= 0 {
+            if let Ok(persisted_vm) =
+                self.advance_monotonic_size_key(&self.max_vid_key(), desired_max as SizeType)
+            {
+                self.max_vid.store(persisted_vm as i64, Ordering::Release);
+            }
+        } else if desired_max == -1 {
+            let vm_key = self.max_vid_key();
+            if let Ok(None) = self.db.get_str(&vm_key, MAX_TIMEOUT) {
+                let neg1 = (-1 as SizeType).to_le_bytes();
+                let _ = self
+                    .db
+                    .compare_and_swap(&vm_key, &neg1, true, &[], MAX_TIMEOUT);
+            }
+        }
         self.last_persisted_count
-            .store(current as i64, Ordering::Release);
+            .store(persisted_vc as i64, Ordering::Release);
         self.metadata_dirty.store(false, Ordering::Release);
         Ok(())
     }
@@ -263,19 +361,54 @@ impl TikvVersionMap {
 
     pub fn load_metadata_from_tikv(&self) -> SptagResult<()> {
         let _guard = self.metadata_lock.lock();
-        let Some(loaded_count) = self.read_size_type(&self.count_key()) else {
+        let loaded_count_res = self.db.get_str(&self.count_key(), MAX_TIMEOUT)?;
+        let Some(raw_count) = loaded_count_res else {
             self.count.store(0, Ordering::Release);
+            self.max_vid.store(-1, Ordering::Release);
+            self.initial_count.store(0, Ordering::Release);
             self.deleted.store(0, Ordering::Release);
             self.last_persisted_count.store(0, Ordering::Release);
             self.metadata_dirty.store(false, Ordering::Release);
             return Ok(());
         };
-
+        if raw_count.len() < std::mem::size_of::<SizeType>() {
+            return Err(ErrorCode::Fail);
+        }
+        let mut buf = [0u8; std::mem::size_of::<SizeType>()];
+        buf.copy_from_slice(&raw_count[..std::mem::size_of::<SizeType>()]);
+        let loaded_count = SizeType::from_le_bytes(buf);
         let cnt = loaded_count.max(0) as i64;
-        self.count.store(cnt, Ordering::Release);
-        let init_deleted = if self.layer != 0 { cnt } else { 0 };
+
+        // Read `vm:{layer}` strictly (fail closed on IO error so we never overwrite a durable
+        // distributed reservation watermark with `count - 1`).
+        let loaded_max = match self.db.get_str(&self.max_vid_key(), MAX_TIMEOUT)? {
+            Some(raw_vm) => {
+                if raw_vm.len() < std::mem::size_of::<SizeType>() {
+                    return Err(ErrorCode::Fail);
+                }
+                let mut vb = [0u8; std::mem::size_of::<SizeType>()];
+                vb.copy_from_slice(&raw_vm[..std::mem::size_of::<SizeType>()]);
+                SizeType::from_le_bytes(vb) as i64
+            }
+            None => cnt - 1,
+        };
+        let loaded_init = match self.db.get_str(&self.initial_count_key(), MAX_TIMEOUT)? {
+            Some(raw_vi) if raw_vi.len() >= std::mem::size_of::<SizeType>() => {
+                let mut ib = [0u8; std::mem::size_of::<SizeType>()];
+                ib.copy_from_slice(&raw_vi[..std::mem::size_of::<SizeType>()]);
+                SizeType::from_le_bytes(ib).max(0) as i64
+            }
+            _ => cnt,
+        };
+
+        let effective_cnt = cnt.max(loaded_max + 1);
+        self.count.store(effective_cnt, Ordering::Release);
+        self.max_vid.store(loaded_max, Ordering::Release);
+        self.initial_count.store(loaded_init, Ordering::Release);
+        let init_deleted = if self.layer != 0 { effective_cnt } else { 0 };
         self.deleted.store(init_deleted, Ordering::Release);
-        self.last_persisted_count.store(cnt, Ordering::Release);
+        self.last_persisted_count
+            .store(effective_cnt, Ordering::Release);
         self.metadata_dirty.store(false, Ordering::Release);
         Ok(())
     }
@@ -514,6 +647,10 @@ impl IVersionMap for TikvVersionMap {
     ) -> SptagResult<()> {
         let sz = vector_size.max(0);
         self.count.store(sz as i64, Ordering::Release);
+        self.max_vid.store((sz as i64) - 1, Ordering::Release);
+        self.initial_count.store(sz as i64, Ordering::Release);
+        let _ = self.put_size_type(&self.initial_count_key(), sz);
+        let _ = self.put_size_type(&self.max_vid_key(), sz - 1);
 
         if self.layer > 0 {
             if let Some(ids) = global_ids {

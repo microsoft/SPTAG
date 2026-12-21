@@ -240,6 +240,20 @@ pub trait KeyValueIO: Send + Sync {
         Err(crate::Core::definition_list::ErrorCode::Undefined)
     }
 
+    /// Atomic single-key compare-and-swap on an integer posting key (`key`).
+    /// If `value` is empty and `previous_not_exist == false`, backends supporting delete-on-empty
+    /// or posting overwrite atomically replace/clear `key` iff current bytes match `previous_value`.
+    fn compare_and_swap_posting(
+        &self,
+        _key: SizeType,
+        _value: &[u8],
+        _previous_not_exist: bool,
+        _previous_value: &[u8],
+        _timeout: Duration,
+    ) -> SptagResult<CasResult> {
+        Err(crate::Core::definition_list::ErrorCode::Undefined)
+    }
+
     /// Appends `value` bytes to posting `key` and returns new byte length.
     fn merge(&self, key: SizeType, value: &[u8], timeout: Duration) -> SptagResult<usize>;
 
@@ -259,6 +273,20 @@ pub trait KeyValueIO: Send + Sync {
 
     fn delete(&self, key: SizeType) -> SptagResult<()>;
     fn delete_str(&self, _key: &str, _timeout: Duration) -> SptagResult<()> {
+        Err(crate::Core::definition_list::ErrorCode::Undefined)
+    }
+    fn multi_delete_str(&self, keys: &[String], timeout: Duration) -> SptagResult<()> {
+        for k in keys {
+            self.delete_str(k, timeout)?;
+        }
+        Ok(())
+    }
+    fn scan_prefix(
+        &self,
+        _prefix: &str,
+        _limit: usize,
+        _timeout: Duration,
+    ) -> SptagResult<Vec<(String, Vec<u8>)>> {
         Err(crate::Core::definition_list::ErrorCode::Undefined)
     }
     fn delete_range(&self, _start: SizeType, _end: SizeType) -> SptagResult<()> {

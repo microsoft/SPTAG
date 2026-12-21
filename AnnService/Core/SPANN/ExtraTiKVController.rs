@@ -2734,6 +2734,67 @@ impl KeyValueIO for TikvIo {
         self.block_on(self.core.raw_delete_prefixed(&prefixed, timeout))
     }
 
+    fn compare_and_swap_posting(
+        &self,
+        key: SizeType,
+        value: &[u8],
+        previous_not_exist: bool,
+        previous_value: &[u8],
+        timeout: Duration,
+    ) -> SptagResult<CasResult> {
+        if !self.available() {
+            return Err(ErrorCode::Fail);
+        }
+        if self.core.config.use_multi_chunk_posting {
+            return Err(ErrorCode::Undefined);
+        }
+        self.core.check_posting_limit(value.len())?;
+        let prefixed = self.core.make_posting_key(key);
+        self.block_on(self.core.raw_cas_prefixed(
+            &prefixed,
+            value,
+            previous_not_exist,
+            previous_value,
+            timeout,
+        ))
+    }
+
+    fn multi_delete_str(&self, keys: &[String], timeout: Duration) -> SptagResult<()> {
+        TikvIo::multi_delete_str(self, keys, timeout)
+    }
+
+    fn scan_prefix(
+        &self,
+        prefix: &str,
+        limit: usize,
+        timeout: Duration,
+    ) -> SptagResult<Vec<(String, Vec<u8>)>> {
+        if !self.available() {
+            return Err(ErrorCode::Fail);
+        }
+        let mut end = prefix.as_bytes().to_vec();
+        let mut incremented = false;
+        for b in end.iter_mut().rev() {
+            if *b < 0xFF {
+                *b += 1;
+                incremented = true;
+                break;
+            }
+            *b = 0;
+        }
+        let end_slice: &[u8] = if incremented { &end } else { &[] };
+        let kvs = self.raw_scan(prefix.as_bytes(), end_slice, limit, timeout)?;
+        let mut out = Vec::with_capacity(kvs.len());
+        for (k, v) in kvs {
+            if let Ok(s) = String::from_utf8(k) {
+                if s.starts_with(prefix) {
+                    out.push((s, v));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn delete_range(&self, start: SizeType, end: SizeType) -> SptagResult<()> {
         if !self.available() {
             return Err(ErrorCode::Fail);
