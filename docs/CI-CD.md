@@ -13,6 +13,12 @@ latency without manual line-by-line policing.
 
 ## 1. Pipeline Overview (Two-Tier Gates + AI Auto-Merge)
 
+Release jobs, local Cargo builds and both sides of the SIFT comparison use
+Rust **1.100.1** from [rust-toolchain.toml](../rust-toolchain.toml). Run
+`rustup show active-toolchain` from the checkout to confirm the selection.
+Keep the Cargo minimum and release Docker image aligned with this pin.
+ASAN explicitly uses `cargo +nightly` because it requires `-Zbuild-std`.
+
 On every push and pull request, [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
 runs the following pipeline automatically:
 
@@ -35,7 +41,7 @@ runs the following pipeline automatically:
 
 ### Case A: Docs, Tests, or Tooling Only (No Core Engine Diff)
 
-If your PR does **not** touch `AnnService/`, `Cargo.toml`, `Cargo.lock`, or
+If your PR does **not** touch `AnnService/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, or
 `ThirdParty/kvproto/`, **no SIFT10M run is required**. Run the fast local check
 and open your PR:
 
@@ -45,7 +51,7 @@ and open your PR:
 ./Tools/ci/run_local_ci.sh --docker --suite quick
 ```
 
-### Case B: Core Engine Changes (`AnnService/`, `Cargo.toml`, `Cargo.lock`, `ThirdParty/kvproto/`)
+### Case B: Core Engine Changes (`AnnService/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `ThirdParty/kvproto/`)
 
 **Step 1 — Finalize code edits and run fast local correctness + ASAN checks**
 
@@ -79,7 +85,7 @@ This single command automatically:
    `source_tree_sha256`.
 
 > **Important**: Do **not** modify any files under `AnnService/`,
-> `Cargo.toml`, `Cargo.lock`, or `ThirdParty/kvproto/` after recording — even a
+> `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, or `ThirdParty/kvproto/` after recording — even a
 > 1-byte edit changes `source_tree_sha256` and fails cloud verification.
 
 **Step 3 — Commit `ci-evidence/sift10m-fileio/` with your code and push**

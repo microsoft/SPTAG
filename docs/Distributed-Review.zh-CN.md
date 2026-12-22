@@ -8,9 +8,9 @@
 **建议先审三个问题：旧 Owner 还能不能写，客户端超时后能不能安全重试，结构变更中途崩溃后能不能找回数据。**
 这三个问题分别由倒排代际、请求收据和结构日志回答。它们有各自的提交点，TiKV RawKV 不会把它们合成一笔跨键事务。
 
-**当前合并阻塞项：** [这次 GitHub Actions](https://github.com/microsoft/SPTAG/actions/runs/50969472482) 的 5 个 Release 构建任务失败。云端 Rust 1.100.1 将
-[`AtomicUsize::fetch_update`](../AnnService/Core/SPANN/Distributed/RemotePostingOps.rs#L733) 标为弃用，`-D warnings` 将其视为错误。
-云端容器测试尚未执行。下文的故障实验来自 Linux `sdr`，其 stable 工具链为 Rust 1.94.1。验证范围见第 6 节。
+**评审版本的构建记录：** `db4f408` 的 [GitHub Actions](https://github.com/microsoft/SPTAG/actions/runs/50969472482) 有 5 个 Release 构建任务失败。云端 Rust 1.100.1 将
+`AtomicUsize::fetch_update` 标为弃用，`-D warnings` 将其视为错误。该轮云端容器测试未执行；第 6 节的本地数据来自使用 Rust 1.94.1 的 Linux `sdr`。
+后续版本统一使用 [Rust 1.100.1](../rust-toolchain.toml)，[WAL 准入计数](../AnnService/Core/SPANN/Distributed/RemotePostingOps.rs#L733) 改用等价的 `try_update`。
 
 ## 1. 一条请求经过哪些节点
 
@@ -215,7 +215,7 @@ Lock / Unlock 校验 `grant_epoch`，令牌包含持久化的进程代数和序�
 
 C5 在空盘 Worker 上关闭 failover，逐条查验跟踪 VID 是否进入 Top-5。该轮 `0.400 s` 是 `docker stop` **完成后**到重配置成功的时间，不含停机排空，也不是故障切换的延迟上界。
 
-在 Linux、Rust stable 与 nightly（含 `rust-src`）、Docker Compose 可用的环境中，从仓库根目录运行：
+在 Linux、rustup、nightly（含 `rust-src`）和 Docker Compose 可用的环境中，从仓库根目录运行：
 
 ```bash
 bash Tools/ci/run_local_ci.sh --suite quick
@@ -225,7 +225,7 @@ bash Tools/ci/run_local_ci.sh --suite distributed-tikv
 bash Tools/ci/run_local_ci.sh --suite asan
 ```
 
-[SIFT10M 同机报告](../ci-evidence/sift10m-fileio/ab-summary.md) 对比 `a405288` 与评审版本，测的是**单机 FILEIO 回归**。下表为基线 → 候选，召回指标是 Recall@5。
+[评审版本的 SIFT10M 同机报告](https://github.com/microsoft/SPTAG/blob/db4f40812b2ec3d1f8e0025904b4ddd7c0ea65da/ci-evidence/sift10m-fileio/ab-summary.md) 对比 `a405288` 与 `db4f408`，测的是**单机 FILEIO 回归**。下表为基线 → 候选，召回指标是 Recall@5。工具链升级后的数据见[当前报告](../ci-evidence/sift10m-fileio/ab-summary.md)。
 
 | 层数 | Recall@5 | 平均延迟 ms | P95 ms | QPS | 插入 vec/s |
 | --- | --- | --- | --- | --- | --- |

@@ -511,6 +511,11 @@ SiftLifecycleTest
             self.assertEqual(paired["num_insert_batches"], 10)
             self.assertAlmostEqual(paired["phase_median_mean_latency_ratio"], 1.0)
 
+            pin = fake_repo / "rust-toolchain.toml"
+            pin.write_text('[toolchain]\nchannel = "1.100.1"\n', encoding="utf-8")
+            self.assertNotEqual(gate.compute_source_tree_sha256(fake_repo)[0], src_sha)
+            pin.unlink()
+
             # 2. Editing even 1 byte of AnnService/ without re-running SIFT10M fails immediately!
             cpp_file.write_text("int x = 2;\n", encoding="utf-8")
             out_stale = Path(tmp) / "out-stale"

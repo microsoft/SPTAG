@@ -75,7 +75,7 @@ if [ "$USE_DOCKER" -eq 1 ]; then
   done
   IMAGE_TAG="sptag-ci-ubuntu2404:local"
   echo "=== Building reproducible CI container ($IMAGE_TAG) ==="
-  docker build -t "$IMAGE_TAG" -f "$REPO_ROOT/Tools/ci/Dockerfile" "$REPO_ROOT/Tools/ci"
+  docker build -t "$IMAGE_TAG" -f "$REPO_ROOT/Tools/ci/Dockerfile" "$REPO_ROOT"
   echo "=== Running inside container ($IMAGE_TAG) ==="
   exec docker run --rm \
     -u "$(id -u):$(id -g)" \
@@ -118,6 +118,7 @@ fi
 
 build_baseline() {
   echo "=== Building Release Rust binaries & test suites (jobs=$JOBS) ==="
+  rustc -Vv
   RUSTFLAGS="${RUSTFLAGS:--D warnings}" cargo build --release --bins -j "$JOBS"
   RUSTFLAGS="${RUSTFLAGS:--D warnings}" cargo test --release --no-run -j "$JOBS"
 }

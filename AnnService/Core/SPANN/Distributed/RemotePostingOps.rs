@@ -730,7 +730,7 @@ impl RemotePostingOps {
         let ops = Arc::clone(self);
         let total = batch_req.items.len();
         let cap = self.wal_pending_cap.load(Ordering::Relaxed);
-        if total == 0 || self.wal_pending_items.fetch_update(
+        if total == 0 || self.wal_pending_items.try_update(
             Ordering::AcqRel, Ordering::Acquire,
             |n| n.checked_add(total).filter(|&next| next <= cap),
         ).is_err() {

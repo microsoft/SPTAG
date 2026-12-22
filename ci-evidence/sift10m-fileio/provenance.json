@@ -1,21 +1,22 @@
 {
   "schema_version": 2,
   "comparison_mode": "same-host-base-vs-pr",
-  "recorded_at_utc": "2026-12-22T03:31:19Z",
+  "recorded_at_utc": "2026-12-22T08:19:20Z",
   "base_commit": "a405288ce5ffbb9fbfd38d29746c4acc5d3793eb",
   "base_source_tree_sha256": "35adbfe0a1782ae9b31fd305cbf56338174e233b327799e0f77b0911e25ae41f",
-  "base_binary_sha256": "a193e768e1bb39fe6c17795a6c0d9149dd96a71a3221f42452722bdcf129b393",
-  "source_tree_sha256": "ed5282feb6ddd0925c86276fc11d8765847dc6b679fe90e9b3214f12c8e2f39d",
+  "base_binary_sha256": "c6f127841c9fa2116c57053c52f2e73c2cd9a574f3b9663b8b8043f790db8a19",
+  "source_tree_sha256": "c75eaefa852163b1e90171194e92a986364846b2a7c0898ec779535a72483d7a",
   "engine_paths": [
     "AnnService",
     "Cargo.toml",
     "Cargo.lock",
+    "rust-toolchain.toml",
     "ThirdParty/kvproto",
     "CMakeLists.txt",
     "GPUSupport",
     "Wrappers"
   ],
-  "engine_file_count": 123,
+  "engine_file_count": 124,
   "profiles": [
     "sift10m-fileio-layer1-matched",
     "sift10m-fileio-layer2"
@@ -26,11 +27,12 @@
     "logical_cpus": 128,
     "ram_gib": 125.5
   },
-  "binary_sha256": "561e6294a7132f0d184e42151a0de036dfdd2169d68fa28099178284b1cb6769",
-  "count_checker_sha256": "99fd292b32b43e99e16363dcdd08a9328963a77d894b05267d81ee7340a845ae",
+  "binary_sha256": "e998f9425b7f970dc2a83e5d494abd5025f4e06cacd7175ff24d9f13524e6772",
+  "count_checker_sha256": "cf30223166e3d35b04af88c90e0fec20901105787a304b90c9ce78625971c1b8",
   "input_checksums": {
     "native_base_sha256": "3f92342f582ebe3aa50751be105791e11894c4caac5b9d3321999457c56b054d",
     "native_queries_sha256": "eca755831fc9a8004e14886df48b81109a8ed3bfc6b632509c93c0460a30d552",
     "phase_truth_sha256": "2cfad2347ac180705e701d43e9fd5a46cbc9e4cd4bd2695b8fe4959dfc287c1b"
-  }
+  },
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.1\nLLVM version: 23.1.5"
 }

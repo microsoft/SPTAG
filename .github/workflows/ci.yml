@@ -44,7 +44,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         env:
           GIT_LFS_SKIP_SMUDGE: '1'
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install --no-self-update && rustc -Vv
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -75,6 +76,7 @@ jobs:
   linux-asan:
     runs-on: ubuntu-24.04
     env:
+      RUSTUP_TOOLCHAIN: nightly
       ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1:strict_string_checks=1'
       RUSTFLAGS: '-Zsanitizer=address'
     steps:
@@ -114,7 +116,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         env:
           GIT_LFS_SKIP_SMUDGE: '1'
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install --no-self-update && rustc -Vv
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build SPTAGTest and feature suites (${{ matrix.name }})
         run: |
@@ -135,7 +138,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         env:
           GIT_LFS_SKIP_SMUDGE: '1'
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install --no-self-update && rustc -Vv
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build distributed daemon binary
         run: cargo build --release --bin distributed

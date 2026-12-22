@@ -41,6 +41,7 @@ ENGINE_SOURCE_PATHS = (
     "AnnService",
     "Cargo.toml",
     "Cargo.lock",
+    "rust-toolchain.toml",
     "ThirdParty/kvproto",
     "CMakeLists.txt",
     "GPUSupport",
@@ -1662,7 +1663,7 @@ def cmd_sift_profile(args):
 
 
 def compute_source_tree_sha256(repo_root=REPO_ROOT, engine_paths=ENGINE_SOURCE_PATHS):
-    """Compute a deterministic SHA256 over all C++/CMake engine source files.
+    """Compute a deterministic SHA256 over engine sources, manifests and the toolchain pin.
 
     Independent of git commit SHA, mtimes, or absolute paths so committing the
     generated `ci-evidence/` report afterwards preserves the exact hash, while
@@ -2088,6 +2089,10 @@ def cmd_record_pr_evidence(args):
             "phase_truth_sha256": KNOWN_SIFT_HASHES["truth_10m_top5"],
         },
     }
+    if (repo_root / "rust-toolchain.toml").is_file():
+        provenance["rustc"] = subprocess.check_output(
+            ["rustc", "-Vv"], cwd=repo_root, text=True,
+        ).strip()
     (evidence_dir / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
 
     markdown = format_ab_markdown(
@@ -2136,7 +2141,7 @@ def cmd_verify_pr_evidence(args):
     if not engine_changed:
         md = (
             "## SIFT10M FILEIO Performance Evidence Gate — `PASS` (no engine code changes)\n\n"
-            "No files under `AnnService/`, `Cargo.toml`, `Cargo.lock`, `ThirdParty/kvproto/`, `CMakeLists.txt`, "
+            "No files under `AnnService/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `ThirdParty/kvproto/`, `CMakeLists.txt`, "
             "`GPUSupport/`, or `Wrappers/` changed relative to the target base revision; local SIFT10M "
             "re-measurement is not required.\n"
         )
@@ -2173,7 +2178,7 @@ def cmd_verify_pr_evidence(args):
         recorded_sha == current_source_sha,
         f"Stale SIFT10M performance evidence: recorded post-PR source_tree_sha256={recorded_sha} != "
         f"current engine source tree {current_source_sha}. Re-run "
-        "`./Tools/ci/run_local_ci.sh --suite record-sift10m` after your latest C++/CMake changes.",
+        "`./Tools/ci/run_local_ci.sh --suite record-sift10m` after your latest engine or toolchain changes.",
     )
 
     require(
