@@ -1442,6 +1442,20 @@ fn test_insert_i1_through_i8_fault_boundaries() {
         .expect("retry after write outage recovers");
     assert_eq!(assigned_i2.len(), 10);
 
+    // I2 blocks lease renewals too. Start the independent stale-head case
+    // only after both owners have renewed, not on the tail of a pre-outage grant.
+    let authority = w0.authority().unwrap();
+    let epoch = w0.grant_epoch();
+    let previous = [1, 2].map(|slot| authority.read_slot_lease(epoch, slot).unwrap());
+    wait_until(
+        Duration::from_secs(10),
+        || previous.iter().all(|old| {
+            authority.read_slot_lease(epoch, old.slot)
+                .is_ok_and(|now| !now.surrendered && now.seq > old.seq)
+        }) && w0.has_healthy_grant() && w1.has_healthy_grant(),
+        "both worker leases renewed after I2 write outage",
+    );
+
     // I1 & I4: Sender has stale head view (either retired head I1 or not-yet-applied child head I4 on receiver).
     // Delete one head owned by worker 1 ONLY on worker 1's local in-memory top index (simulating
     // worker 0 still routing to a head that worker 1 has already retired via Split/Merge).

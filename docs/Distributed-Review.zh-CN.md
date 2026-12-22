@@ -210,7 +210,7 @@ Lock / Unlock 校验 `grant_epoch`，令牌包含持久化的进程代数和序�
 | --- | --- | --- |
 | `sdr` Release | 库内 12、分布式协议 17、故障恢复 9、TiKV I/O 10、SPFresh 12 通过 | 普通故障恢复套件明确忽略真实 TiKV 用例，由单独任务执行 |
 | [Docker C1–C5](../Tools/ci/run_distributed_container_ci.py) | 5 阶段通过 | 真实 Dispatcher 和 Worker 进程，模拟 PD/TiKV。含丢 ACK 后跨 Worker 重试、暂停、强杀、空盘扩容、离线目标与重复删除 |
-| [真实 TiKV](../Tools/ci/run_real_tikv_ci.sh) | 显式执行 1 个用例并通过 | 1 PD、3 Store；两个 Worker 各写 40 条。对比 Head 集合，分别从当前倒排读回并[逐条比对 80 条载荷](../Test/src/DistributedFaultRecoveryTest.rs#L2694) |
+| [真实 TiKV](../Tools/ci/run_real_tikv_ci.sh) | 显式执行 1 个用例并通过 | 1 PD、3 Store；两个 Worker 各写 40 条。对比 Head 集合，分别从当前倒排读回并[逐条比对 80 条载荷](../Test/src/DistributedFaultRecoveryTest.rs#L2708) |
 | [GitHub Actions](https://github.com/microsoft/SPTAG/actions/runs/50969472482) | 文档、ASAN、SIFT 证据通过；baseline、3 个 feature matrix 和容器构建失败 | 构建失败的任务没有执行后续用例；合并审查任务跳过 |
 
 C5 在空盘 Worker 上关闭 failover，逐条查验跟踪 VID 是否进入 Top-5。该轮 `0.400 s` 是 `docker stop` **完成后**到重配置成功的时间，不含停机排空，也不是故障切换的延迟上界。

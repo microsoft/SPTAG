@@ -31,7 +31,9 @@ start pd -p 127.0.0.1::2379 pingcap/pd:v8.5.5 --name=pd \
   --initial-cluster=pd=http://pd:2380 --data-dir=/data/pd
 pd=$(docker port "${ids[0]}" 2379/tcp)
 for i in 1 2 3; do
-  start "kv$i" --cpus=2 --memory=2g pingcap/tikv:v8.5.5 --pd-endpoints=pd:2379 \
+  # TiKV 8.5.5 needs at least 123880 descriptors; hosted runners default to 65536.
+  start "kv$i" --cpus=2 --memory=2g --ulimit nofile=131072:131072 \
+    pingcap/tikv:v8.5.5 --pd-endpoints=pd:2379 \
     --addr=0.0.0.0:20160 --advertise-addr="kv$i:20160" --data-dir=/data/tikv
 done
 for i in {1..90}; do
