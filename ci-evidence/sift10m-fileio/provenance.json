@@ -1,11 +1,11 @@
 {
   "schema_version": 2,
   "comparison_mode": "same-host-base-vs-pr",
-  "recorded_at_utc": "2026-12-16T04:53:20Z",
-  "base_commit": "4910c385fef48ffff54a6ec519deb1eaba5064c4",
-  "base_source_tree_sha256": "5a6575ed174ba747033939079c3101124d763d9e260043cadbc10096dc9073c0",
-  "base_binary_sha256": "aa95a397a7126e70f8f2ef247530e9347a2441bb2e05da9fe30a1463fd232136",
-  "source_tree_sha256": "f4afa7558237365112eaeba77c4fa49cc583e043f28f313a154e4b59d74c155d",
+  "recorded_at_utc": "2026-12-22T03:54:19Z",
+  "base_commit": "9b3ef24da02a9899c55c49d2ce890887859d5306",
+  "base_source_tree_sha256": "f4afa7558237365112eaeba77c4fa49cc583e043f28f313a154e4b59d74c155d",
+  "base_binary_sha256": "e2b903d75ceaadf64539c83cd6369137bb9127867b70d5a58e7ff82a307903f4",
+  "source_tree_sha256": "e7e98ca401e48c558407ad4f0de5e1cff61fcf5ad86e348fa75860196c1b7acb",
   "engine_paths": [
     "AnnService",
     "CMakeLists.txt",
@@ -23,8 +23,8 @@
     "logical_cpus": 24,
     "ram_gib": 216.3
   },
-  "binary_sha256": "dcba149ee28f1437fc3583c12d46f674f09fd9dfb4298e67daf6cbd3758bca0f",
-  "count_checker_sha256": "7b314a701e07a8dd1ff686a435905df2689a46e7e798fe8586d9d39309e44523",
+  "binary_sha256": "b70cee9dd5656be9391eb37ac452eca02bf189f29c21b7b3da29983fec791c37",
+  "count_checker_sha256": "63595c007450ee982a496e92d9fed9723b41127e05c807156cb2d687684da7ff",
   "input_checksums": {
     "native_base_sha256": "3f92342f582ebe3aa50751be105791e11894c4caac5b9d3321999457c56b054d",
     "native_queries_sha256": "eca755831fc9a8004e14886df48b81109a8ed3bfc6b632509c93c0460a30d552",
