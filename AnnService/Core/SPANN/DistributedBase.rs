@@ -423,9 +423,7 @@ pub fn open_distributed_base<T: VectorElement>(
 
     {
         let hg = idx.shared_state().head_gen.lock();
-        if hg.loaded_cut.len() != (shards as usize) {
-            return None;
-        }
+        // A scale-out can add logical shards after this base was sealed.
         for s in 0..shards {
             if !hg.loaded_cut.contains_key(&s) {
                 return None;

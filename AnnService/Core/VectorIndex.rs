@@ -254,6 +254,20 @@ pub trait KeyValueIO: Send + Sync {
         Err(crate::Core::definition_list::ErrorCode::Undefined)
     }
 
+    /// A leased posting is a versioned record in the roster's namespace (including
+    /// when the immutable cold posting is stored in a separate layer namespace).
+    fn commit_posting(
+        &self,
+        control: &dyn KeyValueIO,
+        _head: SizeType,
+        record: &str,
+        expected: Option<&[u8]>,
+        next: &[u8],
+        timeout: Duration,
+    ) -> SptagResult<CasResult> {
+        control.compare_and_swap(record, next, expected.is_none(), expected.unwrap_or_default(), timeout)
+    }
+
     /// Appends `value` bytes to posting `key` and returns new byte length.
     fn merge(&self, key: SizeType, value: &[u8], timeout: Duration) -> SptagResult<usize>;
 

@@ -1335,7 +1335,12 @@ fn test_dynamic_membership_handover_zombie_fencing_and_scale_in_recovery() {
             orphan_wal.scan().unwrap().len()
         ),
     );
-    assert!(auth_db.get(999_999, Duration::from_secs(1)).unwrap().is_none());
+    // Read the fenced generation, including its tombstones, rather than the immutable cold bytes.
+    for index in &e3_indices {
+        let postings = index.dynamic_searcher(0).unwrap().db();
+        assert!(postings.get(999_999, Duration::from_secs(1)).unwrap().is_none());
+        assert_eq!(postings.get(owned_by_w0, Duration::from_secs(1)).unwrap().unwrap(), orig_posting);
+    }
     let _ = &mut interrupted_split;
 
     drop(e3_indices);
@@ -2507,14 +2512,11 @@ fn test_distributed_multichunk_and_pq_quantizer_split_merge_headsync() {
 // ============================================================================
 
 #[test]
+#[ignore = "requires an isolated PD/TiKV deployment; run --suite distributed-tikv"]
 fn test_optional_real_tikv_cluster_end_to_end() {
-    let Ok(real_pd) = std::env::var("SPTAG_REAL_TIKV_PD") else {
-        return; // Skips cleanly when no external TiKV cluster env var is supplied
-    };
+    let real_pd = std::env::var("SPTAG_REAL_TIKV_PD").expect("missing SPTAG_REAL_TIKV_PD");
     let real_pd = real_pd.trim().to_string();
-    if real_pd.is_empty() {
-        return;
-    }
+    assert!(!real_pd.is_empty());
 
     let dir = ScopedDir::new("real_tikv_e2e");
     let now_ms = std::time::SystemTime::now()
@@ -2689,8 +2691,23 @@ fn test_optional_real_tikv_cluster_end_to_end() {
     .collect();
     assert_eq!(h0, h1, "Real TiKV HeadSync topology diverged!");
 
-    for &v in vids0.iter().chain(vids1.iter()) {
-        assert!(indices[0].contain_sample(v) && indices[1].contain_sample(v));
+    let heads: Vec<_> = h0.into_iter().collect();
+    for idx in &indices {
+        let layer = idx.dynamic_searcher(0).unwrap();
+        let records = layer.db().multi_get(&heads, Duration::from_secs(5)).unwrap();
+        let mut reachable = BTreeMap::new();
+        let n = std::mem::size_of::<SizeType>();
+        for posting in records.into_iter().flatten() {
+            for record in posting.chunks_exact(n + 1 + DIM * 4) {
+                let id = SizeType::from_le_bytes(record[..n].try_into().unwrap());
+                if record[n] == layer.version_map().get_version(id) {
+                    reachable.insert(id, record[n+1..].to_vec());
+                }
+            }
+        }
+        for (&id, row) in vids0.iter().chain(&vids1).zip(add_vecs.chunks_exact(DIM)) {
+            assert_eq!(reachable[&id], bytemuck::cast_slice::<f32, u8>(row));
+        }
     }
 
     // 4. Clean up test keys from real TiKV

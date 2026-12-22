@@ -356,8 +356,13 @@ impl<T: VectorElement> SharedIndexState<T> {
                 }
                 if !unchecked_heads.is_empty() {
                     let head_ids: Vec<SizeType> = unchecked_heads.iter().map(|h| h.vid).collect();
-                    let alive_flags =
-                        searchers[to_layer].contain_samples(&head_ids, ex_ws.version_read_policy);
+                    let alive_flags = if storage == Storage::TIKVIO {
+                        let dynamic = self.dynamic_searchers.load().get(to_layer)
+                            .and_then(Option::as_ref).ok_or(ErrorCode::EmptyIndex)?;
+                        dynamic.try_contain_samples(&head_ids, ex_ws.version_read_policy)?
+                    } else {
+                        searchers[to_layer].contain_samples(&head_ids, ex_ws.version_read_policy)
+                    };
                     for (head, &alive) in unchecked_heads.iter().zip(alive_flags.iter()) {
                         if alive != 0 {
                             query_add_point(&mut local_results, head.vid, head.dist);

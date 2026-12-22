@@ -68,6 +68,7 @@ jobs:
           --run
       - name: Run DedupCandidateTest & SPANN FILEIO SPFresh suite
         run: |
+          cargo test --release --lib
           cargo test --release --test DedupCandidateTest
           cargo test --release --test SPFreshTest
 
@@ -144,6 +145,8 @@ jobs:
           --repo-root "$PWD"
           --skip-cargo-build
           --output-json "$PWD/distributed-containers-report.json"
+      - name: Check committed payloads against a three-store TiKV Raft group
+        run: bash Tools/ci/run_real_tikv_ci.sh
       - name: Upload multi-container fault-injection report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

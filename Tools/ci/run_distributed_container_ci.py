@@ -5,7 +5,7 @@
 Single-Host Multi-Container Distributed SPFresh & Fault-Injection CI Runner.
 
 Spins up an isolated 6-container (scaling out to 7-container) Linux cluster via Docker Compose:
-  - `kv-store` (real tonic gRPC PD + TiKV RawKV server with controllable storage/quorum faults)
+  - `kv-store` (single-region PD/TiKV protocol simulator with controllable I/O faults)
   - `bootstrap` (builds cold index, publishes SPB1 SHA-256 paged blobs, bootstraps Epoch 1 lease)
   - `dispatcher` (stateless ring reconciler + external HTTP/JSON Search/Insert/Delete/Reconfigure gateway)
   - `worker-0`, `worker-1`, `worker-2` (stateless empty-disk SPFresh compute nodes)
@@ -13,7 +13,7 @@ Spins up an isolated 6-container (scaling out to 7-container) Linux cluster via 
 
 Executes 5 end-to-end distributed & fault-injection acceptance stages (`C1`–`C5`) and verifies
 both exact client error feedback (`429 resource_exhausted`, `504 timeout`, `503 storage_error`,
-`503 unavailable`, `409 idempotency_conflict`, `409 lease_fenced`) and 100% data durability.
+`503 unavailable`, `409 idempotency_conflict`, `409 lease_fenced`) and post-recovery visibility.
 """
 
 from __future__ import annotations
@@ -287,7 +287,7 @@ def main() -> int:
             f"{disp_url}/v1/insert",
             {"request_id": "c3-idem-req", "vectors": outage_vecs, "allow_failover": False},
         )
-        assert c_wo in (409, 503) and b_wo.get("code") in ("storage_error", "lease_fenced"), (
+        assert (c_wo, b_wo.get("code")) in ((409, "lease_fenced"), (503, "storage_error")), (
             f"Expected write outage fail-closed error, got {c_wo} {b_wo}"
         )
         http_json("POST", f"{kv_url}/v1/fault/clear", {})
@@ -308,6 +308,42 @@ def main() -> int:
         mutated_vecs[0][0] += 123.0
         c_conf, b_conf = http_json("POST", f"{disp_url}/v1/insert", {"request_id": "c3-idem-req", "vectors": mutated_vecs})
         assert c_conf == 409 and b_conf.get("code") == "idempotency_conflict", f"Expected 409 idempotency_conflict, got {c_conf} {b_conf}"
+        for changed in (outage_vecs[:-1], outage_vecs + [qvec0]):
+            status, reply = http_json("POST", f"{disp_url}/v1/insert",
+                                      {"request_id": "c3-idem-req", "vectors": changed})
+            assert (status, reply["code"], reply["outcome"]) == (409, "idempotency_conflict", "conflict"), reply
+
+        # Successful posting reads do not imply that visibility metadata was available.
+        for op, fault, payload in [
+            ("search", "fail_get_substring", {"query": qvec0, "k": 5}),
+            ("delete", "fail_put_substring", {"vid": tracked_vectors[0][0]}),
+        ]:
+            assert http_json("POST", f"{kv_url}/v1/fault/configure", {fault: "v:0:"})[0] == 200
+            try:
+                status, reply = http_json("POST", f"{disp_url}/v1/{op}", payload, timeout=15)
+                assert (status, reply.get("code")) == (503, "storage_error"), (status, reply)
+                if op == "delete":
+                    assert reply["outcome"] == "unknown", reply
+            finally:
+                assert http_json("POST", f"{kv_url}/v1/fault/clear", {})[0] == 200
+            status, reply = http_json("POST", f"{disp_url}/v1/search", {"query": qvec0, "k": 5})
+            assert status == 200 and reply["results"][0]["vid"] == tracked_vectors[0][0], reply
+
+        # Lose a real committed insert reply and resolve the receipt on another worker.
+        assert http_json("POST", f"{w_urls[0]}/v1/fault/arm",
+                         {"point": "worker.insert.drop_reply", "subject": 0, "action": "fail"})[0] == 200
+        lost = {"request_id": "c3-lost", "vectors": [make_distinct_vector(7, 73)]}
+        status, reply = http_json("POST", f"{disp_url}/v1/insert",
+                                  dict(lost, target_worker=0, timeout_ms=600, allow_failover=False))
+        assert (status, reply.get("outcome")) == (504, "unknown"), reply
+        rules = http_json("GET", f"{w_urls[0]}/v1/fault/snapshot")[1]["armed_rules"]
+        assert any(r["point"] == "worker.insert.drop_reply" and r["injected_hits"] == 1 for r in rules)
+        assert http_json("POST", f"{w_urls[0]}/v1/fault/clear", {})[0] == 200
+        status, replay = http_json("POST", f"{disp_url}/v1/insert", dict(lost, target_worker=1))
+        assert status == 200 and replay["outcome"] == "committed", replay
+        status, reply = http_json("POST", f"{disp_url}/v1/insert", dict(lost, target_worker=2))
+        assert status == 200 and reply["vids"] == replay["vids"], reply
+        tracked_vectors.append((replay["vids"][0], lost["vectors"][0]))
 
         report["stages"]["C3_storage_outage_and_idempotency"] = {
             "passed": True,
@@ -410,7 +446,7 @@ def main() -> int:
         )
 
         # Verify brand-new empty-disk `worker-3` can find vectors inserted in Epoch 1 AND Epoch 2!
-        for check_vid, check_vec in [tracked_vectors[0], tracked_vectors[-1]]:
+        for check_vid, check_vec in tracked_vectors:
             c_w3, b_w3 = http_json(
                 "POST",
                 f"{disp_url}/v1/search",
@@ -450,6 +486,15 @@ def main() -> int:
         surr_sec = time.monotonic() - t_surr
         assert c_rec4 == 200 and b_rec4.get("epoch") == 4, f"Cooperative Epoch 4 scale-in failed: {c_rec4} {b_rec4}"
         assert surr_sec < 1.5, f"Graceful SIGTERM cooperative surrender should activate in <1.5s (vs 2.4s TTL), took {surr_sec:.3f}s"
+
+        # No process is serving this endpoint. The durable roster must remain staged.
+        status, reply = http_json("POST", f"{disp_url}/v1/admin/reconfigure", {
+            "expected_epoch": 4, "slots": ["offline:19001"],
+            "worker_http_endpoints": ["offline:9101"], "vnodes": 64, "timeout_sec": 2,
+        })
+        assert (status, reply.get("code")) == (503, "unavailable"), (status, reply)
+        roster = http_json("GET", f"{disp_url}/v1/status")[1]["roster"]
+        assert roster["epoch"] == 5 and not roster["active"], roster
 
         report["stages"]["C5_sigkill_empty_disk_scaleout_delete_and_sigterm_surrender"] = {
             "passed": True,

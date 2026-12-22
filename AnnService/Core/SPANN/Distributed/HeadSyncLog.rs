@@ -55,7 +55,6 @@ pub struct HeadSyncLog {
     db: Arc<dyn KeyValueIO>,
     node_index: i32,
     reconcile_interval: Duration,
-    shard_locks: Box<[Mutex<()>; 64]>,
     replay_state: Arc<Mutex<ReconcileState>>,
     stop_flag: Arc<(Mutex<bool>, Condvar)>,
     reconciler: Mutex<Option<JoinHandle<()>>>,
@@ -68,7 +67,6 @@ impl HeadSyncLog {
             db,
             node_index,
             reconcile_interval: Duration::from_millis(reconcile_interval_ms.max(20)),
-            shard_locks: Box::new(std::array::from_fn(|_| Mutex::new(()))),
             replay_state: Arc::new(Mutex::new(ReconcileState {
                 shards: Vec::new(),
                 apply: None,
@@ -127,6 +125,31 @@ impl HeadSyncLog {
         matches!(self.find_receipt(shard, &entry, latest), Some(v) if v != 0)
     }
 
+    pub(crate) fn partition_count(&self, initial: i32) -> SptagResult<i32> {
+        let init = self.db.compare_and_swap(
+            "hs/partitions", &initial.to_le_bytes(), true, &[], HS_TIMEOUT,
+        )?;
+        let count = if init.swapped {
+            initial
+        } else {
+            i32::from_le_bytes(init.actual_value.try_into().map_err(|_| ErrorCode::DiskIOFail)?)
+        };
+        if !(1..=65536).contains(&count) {
+            return Err(ErrorCode::DiskIOFail);
+        }
+        Ok(count)
+    }
+
+    pub(crate) fn shard_extent(&self, minimum: i32) -> SptagResult<i32> {
+        let mut extent = minimum;
+        for (key, _) in self.db.scan_prefix("hs/v/", 0, HS_TIMEOUT)? {
+            let shard = key.strip_prefix("hs/v/").and_then(|s| s.parse::<i32>().ok())
+                .filter(|s| (0..65536).contains(s)).ok_or(ErrorCode::DiskIOFail)?;
+            extent = extent.max(shard + 1);
+        }
+        Ok(extent)
+    }
+
     pub fn read_base_cut(
         &self,
         shards: i32,
@@ -148,8 +171,8 @@ impl HeadSyncLog {
     }
 
     /// Appends `entries` to `shard`'s log and publishes an updated `HSS2` snapshot.
-    /// Uses storage-level CAS on `hs/v/<shard>` and committed-slot protection so a paused/zombie
-    /// shard writer can never overwrite committed entries or roll `hs/v/<shard>` backward.
+    /// `hs/p/<shard>` selects one immutable batch per base version. Any writer can
+    /// finish that batch after a crash; only the `hs/v/<shard>` CAS makes it visible.
     /// Returns the committed version (`>= 1`) or `0` on failure.
     pub fn append(&self, shard: i32, entries: &mut [HeadSyncEntry]) -> u64 {
         if entries.is_empty() || shard < 0 {
@@ -160,8 +183,14 @@ impl HeadSyncLog {
         {
             return 0;
         }
-        let _writer_guard = self.shard_locks[(shard as u32 as usize) % 64].lock();
+        for e in entries.iter_mut() {
+            Self::ensure_event_id(e);
+        }
+        if !Self::prepare_batch(shard, entries) {
+            return 0;
+        }
         let ver_key = Self::make_version_key(shard);
+        let pending_key = format!("hs/p/{shard}");
 
         for _attempt in 0..8 {
             let (base, base_absent, base_raw) = match self.db.get_str(&ver_key, HS_TIMEOUT) {
@@ -173,109 +202,95 @@ impl HeadSyncLog {
                 }
                 _ => return 0,
             };
-            if (entries.len() as u64) > u64::MAX - base {
-                return 0;
-            }
-
-            let mut staged_triples: Vec<(u64, String, Vec<u8>, String, Vec<u8>, String, Vec<u8>)> =
-                Vec::with_capacity(entries.len());
             let mut fresh = Vec::new();
-            let mut seen_ids = BTreeSet::new();
-            let mut last_receipt = 0u64;
-            let mut v = base;
-
-            for e in entries.iter_mut() {
-                if e.head_vid < 0
-                    || e.layer != 0
-                    || ((e.op == HeadSyncOp::Add) != (!e.head_vector.is_empty()))
-                    || e.head_vector.len() > u32::MAX as usize
-                {
-                    return 0;
-                }
-                e.shard = shard;
-                Self::ensure_event_id(e);
-                if e.event_id.len() > 256 || !seen_ids.insert(e.event_id.clone()) {
-                    return 0;
-                }
+            let mut last_receipt = 0;
+            for e in entries.iter() {
                 let Some(prior) = self.find_receipt(shard, e, base) else {
                     return 0;
                 };
-                if prior != 0 {
+                if prior == 0 {
+                    fresh.push(e.clone());
+                } else {
                     last_receipt = last_receipt.max(prior);
-                    continue;
                 }
-                v += 1;
-                fresh.push(e.clone());
-                let encoded = Self::encode_entry(e);
-                let mut receipt = Vec::with_capacity(8 + encoded.len());
-                receipt.extend_from_slice(&v.to_le_bytes());
-                receipt.extend_from_slice(&encoded);
-
-                staged_triples.push((
-                    v,
-                    Self::make_entry_key(shard, v),
-                    encoded,
-                    Self::receipt_key(shard, &e.event_id),
-                    receipt,
-                    Self::event_key(shard, v),
-                    e.event_id.as_bytes().to_vec(),
-                ));
             }
-
             if fresh.is_empty() {
                 return last_receipt;
             }
-
-            // Guard every target slot `slot_v` against overwriting an already-committed version:
-            let mut conflict_retry = false;
-            for (slot_v, entry_k, entry_val, receipt_k, receipt_val, evt_k, evt_val) in
-                &staged_triples
-            {
-                let cas_entry = match self
-                    .db
-                    .compare_and_swap(entry_k, entry_val, true, &[], HS_TIMEOUT)
-                {
-                    Ok(c) => c,
-                    Err(_) => return 0,
+            let Ok(pending) = self.db.get_str(&pending_key, HS_TIMEOUT) else {
+                return 0;
+            };
+            let mut active = None;
+            if let Some(raw) = pending.as_deref() {
+                if raw.len() <= 8 {
+                    return 0;
+                }
+                let pending_base = u64::from_le_bytes(raw[..8].try_into().unwrap());
+                if pending_base > base {
+                    continue;
+                }
+                if pending_base == base {
+                    active = Some(&raw[8..]);
+                }
+            }
+            let batch = if let Some(bytes) = active {
+                let Some(mut batch) = HeadSyncEntry::decode_batch(bytes) else {
+                    return 0;
                 };
-                if !cas_entry.swapped {
-                    // Slot `slot_v` already has bytes: check if `hs/v/<shard>` already committed `>= slot_v`.
-                    let Some(cur_committed) = self.read_counter(&ver_key) else {
-                        return 0;
-                    };
-                    if cur_committed >= *slot_v {
-                        conflict_retry = true;
-                        break;
-                    }
-                    // Uncommitted leftover from an interrupted prior attempt at `slot_v`: CAS-replace it.
-                    let Ok(cas_over) = self.db.compare_and_swap(
-                        entry_k,
-                        entry_val,
-                        false,
-                        &cas_entry.actual_value,
-                        HS_TIMEOUT,
-                    ) else {
-                        return 0;
-                    };
-                    if !cas_over.swapped {
-                        conflict_retry = true;
-                        break;
-                    }
+                if !Self::prepare_batch(shard, &mut batch) {
+                    return 0;
                 }
-                match self.db.multi_put_str(
-                    &[receipt_k.clone(), evt_k.clone()],
-                    &[receipt_val.clone(), evt_val.clone()],
-                    HS_TIMEOUT,
-                ) {
-                    Ok(flags) if flags.iter().all(|&ok| ok) => {}
-                    _ => return 0,
+                batch
+            } else {
+                if base.checked_add(fresh.len() as u64).is_none() {
+                    return 0;
                 }
-            }
-            if conflict_retry {
-                continue;
-            }
 
-            if !self.publish_snapshot(shard, base, &fresh) {
+                // The protocol's unpublished batch form includes the event IDs.
+                for e in &mut fresh {
+                    e.shard = -1;
+                }
+                let Some(encoded) = HeadSyncEntry::encode_batch(&fresh) else {
+                    return 0;
+                };
+                for e in &mut fresh {
+                    e.shard = shard;
+                }
+                let mut proposal = base.to_le_bytes().to_vec();
+                proposal.extend_from_slice(&encoded);
+                // Never delete this key: increasing bases fence stale CAS attempts
+                // even after the corresponding log slots are compacted.
+                let Ok(claim) = self.db.compare_and_swap(
+                    &pending_key,
+                    &proposal,
+                    pending.is_none(),
+                    pending.as_deref().unwrap_or_default(),
+                    HS_TIMEOUT,
+                ) else {
+                    return 0;
+                };
+                if !claim.swapped {
+                    continue;
+                }
+                fresh
+            };
+
+            let Some(v) = base.checked_add(batch.len() as u64) else {
+                return 0;
+            };
+            for (i, e) in batch.iter().enumerate() {
+                let slot = base + i as u64 + 1;
+                let encoded = Self::encode_entry(e);
+                let mut receipt = slot.to_le_bytes().to_vec();
+                receipt.extend_from_slice(&encoded);
+                if !self.stage(shard, base, &Self::make_entry_key(shard, slot), &encoded)
+                    || !self.stage(shard, base, &Self::event_key(shard, slot), e.event_id.as_bytes())
+                    || !self.stage(shard, base, &Self::receipt_key(shard, &e.event_id), &receipt)
+                {
+                    return 0;
+                }
+            }
+            if !self.publish_snapshot(shard, base, &batch) {
                 return 0;
             }
             if crate::Core::SPANN::Distributed::hit_fault(
@@ -310,10 +325,47 @@ impl HeadSyncLog {
                 }
             }
 
-            return v;
+            if active.is_none() {
+                return v;
+            }
+            // Recheck the caller's receipts, including partial overlap with the
+            // batch we just helped publish. Never return another writer's version.
         }
 
         0
+    }
+
+    fn prepare_batch(shard: i32, entries: &mut [HeadSyncEntry]) -> bool {
+        let mut seen = BTreeSet::new();
+        !entries.is_empty() && entries.iter_mut().all(|e| {
+            e.shard = shard;
+            e.head_vid >= 0
+                && e.layer == 0
+                && (e.op == HeadSyncOp::Add) != e.head_vector.is_empty()
+                && e.head_vector.len() <= u32::MAX as usize
+                && !e.event_id.is_empty()
+                && e.event_id.len() <= 256
+                && seen.insert(e.event_id.clone())
+        })
+    }
+
+    fn stage(&self, shard: i32, base: u64, key: &str, bytes: &[u8]) -> bool {
+        let Ok(first) = self.db.compare_and_swap(key, bytes, true, &[], HS_TIMEOUT) else {
+            return false;
+        };
+        if first.swapped || (!first.actual_not_exist && first.actual_value == bytes) {
+            return true;
+        }
+        // A pre-proposal-format writer may have left a different uncommitted
+        // value. Only the selected batch can repair it: all helpers for this
+        // base agree on `bytes`, and advancement requires that repair first.
+        if first.actual_not_exist || self.read_counter(&Self::make_version_key(shard)) != Some(base) {
+            return false;
+        }
+        matches!(
+            self.db.compare_and_swap(key, bytes, false, &first.actual_value, HS_TIMEOUT),
+            Ok(cas) if cas.swapped || (!cas.actual_not_exist && cas.actual_value == bytes)
+        )
     }
 
     /// Deletes snapshot manifest `hs/s/<shard>/<obs>` and every page sub-key written specifically
@@ -407,12 +459,15 @@ impl HeadSyncLog {
                 continue;
             };
             if ver < before_version {
-                if let Ok(Some(evt_bytes)) = self.db.get_str(&Self::event_key(shard, ver), HS_TIMEOUT) {
-                    if let Ok(evt_id) = std::str::from_utf8(&evt_bytes) {
+                if let Some(evt_bytes) = self.db.get_str(&Self::event_key(shard, ver), HS_TIMEOUT)? {
+                    let evt_id = std::str::from_utf8(&evt_bytes).map_err(|_| ErrorCode::DiskIOFail)?;
+                    // A decided journal may replay long after log compaction.
+                    // Preserve its receipt and winner together to prevent a stale Add.
+                    if !evt_id.starts_with("wal/split/v2/") {
                         del_keys.push(Self::receipt_key(shard, evt_id));
+                        del_keys.push(Self::event_key(shard, ver));
                     }
                 }
-                del_keys.push(Self::event_key(shard, ver));
                 del_keys.push(k);
                 deleted += 1;
                 if del_keys.len() >= 256 {
@@ -438,46 +493,12 @@ impl HeadSyncLog {
         latest: u64,
         max_batch: usize,
     ) -> (Vec<VersionedHeadSyncEntry>, bool) {
-        let mut out = Vec::new();
-        if cursor >= latest {
-            return (out, false);
+        // A caller's upper bound is not proof that staged slots are committed.
+        HeadSyncLogView {
+            db: &self.db,
+            node_index: self.node_index,
         }
-        let want = max_batch.min((latest - cursor) as usize);
-        let keys: Vec<String> = (0..want)
-            .map(|i| Self::make_entry_key(shard, cursor + 1 + (i as u64)))
-            .collect();
-        let Ok(values) = self.db.multi_get_str(&keys, HS_TIMEOUT) else {
-            return (out, false);
-        };
-        if values.len() != want {
-            return (out, false);
-        }
-        let mut gap = false;
-        for (i, opt_val) in values.into_iter().enumerate() {
-            let Some(val) = opt_val else {
-                if i == 0 {
-                    gap = matches!(self.db.get_str(&keys[0], HS_TIMEOUT), Ok(None));
-                }
-                break;
-            };
-            if val.is_empty() {
-                if i == 0 {
-                    gap = matches!(self.db.get_str(&keys[0], HS_TIMEOUT), Ok(None));
-                }
-                break;
-            }
-            let Some(entry) = Self::decode_entry(&val) else {
-                break;
-            };
-            if entry.shard != shard {
-                break;
-            }
-            out.push(VersionedHeadSyncEntry {
-                version: cursor + 1 + (i as u64),
-                entry,
-            });
-        }
-        (out, gap)
+        .read_since(shard, cursor, latest.min(self.get_latest_version(shard)), max_batch)
     }
 
     pub fn load_cursor(&self, shard: i32) -> u64 {
@@ -561,6 +582,25 @@ impl HeadSyncLog {
 
     pub fn reconcile_shard(&self, shard: i32) {
         Self::reconcile_shard_with(&self.db, self.node_index, &self.replay_state, shard);
+    }
+
+    /// Verify the local head image, not a previous process's durable cursor.
+    pub fn catch_up(&self) -> SptagResult<()> {
+        let shards = self.replay_state.lock().shards.clone();
+        for shard in shards {
+            self.catch_up_shard(shard)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn catch_up_shard(&self, shard: i32) -> SptagResult<()> {
+        let committed = self.read_counter(&Self::make_version_key(shard))
+            .ok_or(ErrorCode::DiskIOFail)?;
+        self.reconcile_shard(shard);
+        if self.replay_state.lock().applied.get(&shard).copied().unwrap_or(0) < committed {
+            return Err(ErrorCode::DiskIOFail);
+        }
+        Ok(())
     }
 
     pub fn checkpoint_heads(&self, save: &InstallFn) -> bool {
@@ -876,11 +916,7 @@ impl HeadSyncLog {
             while pos < data.len() {
                 let end = (pos + PAGE_BYTES).min(data.len());
                 let page_key = format!("{}{}", page_prefix, pos / PAGE_BYTES);
-                if self
-                    .db
-                    .put_str(&page_key, &data[pos..end], HS_TIMEOUT)
-                    .is_err()
-                {
+                if !self.stage(shard, base, &page_key, &data[pos..end]) {
                     return false;
                 }
                 pos = end;
@@ -900,7 +936,7 @@ impl HeadSyncLog {
         to_check.extend_from_slice(&manifest);
         let csum = Self::checksum(&to_check);
         let _ = manifest.write_u64::<LittleEndian>(csum);
-        self.db.put_str(&img_key, &manifest, HS_TIMEOUT).is_ok()
+        self.stage(shard, base, &img_key, &manifest)
     }
 }
 
@@ -1110,5 +1146,68 @@ impl HeadSyncLogView<'_> {
         }
         out.sort_by_key(|ve| ve.version);
         !out.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Core::SPANN::Distributed::{FaultAction, FaultController, FaultRule, FaultStorage};
+    use crate::Core::SPANN::MemoryKV;
+
+    fn event(id: SizeType) -> HeadSyncEntry {
+        HeadSyncEntry {
+            head_vid: id,
+            head_vector: vec![id as u8],
+            event_id: format!("event-{id}"),
+            ..HeadSyncEntry::default()
+        }
+    }
+
+    #[test]
+    fn another_publisher_resumes_partial_batch_and_deduplicates_overlap() {
+        let db = Arc::new(MemoryKV::new());
+        let faults = FaultController::new();
+        let writer = HeadSyncLog::new(FaultStorage::new(db.clone(), faults.clone()), 0, 100);
+        // Lose the first slot's CAS reply, after selection but before its receipt.
+        faults.arm(FaultRule::one_shot("storage.cas.after", -1, 2, FaultAction::Fail));
+        let mut batch = [event(1), event(2)];
+        assert_eq!(writer.append(0, &mut batch), 0);
+        drop(writer);
+
+        let helper = HeadSyncLog::new(db, 1, 100);
+        assert_eq!(helper.read_since(0, 0, 2, 8), (Vec::new(), false));
+        assert!(!helper.published(0, event(1)));
+        assert_eq!(helper.append(0, &mut [event(2), event(3)]), 3);
+        assert_eq!(helper.append(0, &mut batch), 2);
+        let (cut, image) = helper.read_base_cut(1).unwrap();
+        assert_eq!(cut[&0], 3);
+        assert_eq!(helper.read_since(0, 0, 3, 8), (image, false));
+        assert!((1..=3).all(|id| helper.published(0, event(id))));
+    }
+
+    #[test]
+    fn catch_up_requires_local_replay_and_a_readable_version() {
+        let db = Arc::new(MemoryKV::new());
+        let log = HeadSyncLog::new(db.clone(), 0, 100);
+        assert_eq!(log.append(0, &mut [event(1)]), 1);
+        assert!(log.store_cursor(0, 1));
+        let ready = Arc::new(AtomicBool::new(false));
+        let apply = ready.clone();
+        log.start_reconciler(
+            vec![0],
+            Arc::new(move |_| apply.load(Ordering::Acquire)),
+            None,
+            BTreeMap::new(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(log.catch_up().is_err());
+        ready.store(true, Ordering::Release);
+        log.catch_up().unwrap();
+        db.put_str("hs/v/0", b"bad", HS_TIMEOUT).unwrap();
+        assert!(log.catch_up().is_err());
+        log.stop();
     }
 }

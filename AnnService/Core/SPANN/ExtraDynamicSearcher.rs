@@ -15,7 +15,7 @@ use crate::Core::{
     AbortOperation, BasicResult, BasicVectorSet, Dataset, ErrorCode, FineGrainedRWLock,
     IVersionMap, JobThreadPool, KeyValueIO, PostingSizeRecord, QueryResult, SizeType, SptagResult,
     Storage, VectorElement, VectorIndex, VectorSetReader, VectorValueType, VersionReadPolicy,
-    EPSILON, MAX_DIST, MAX_SIZE, PAGE_SIZE, VERSION_DELETED,
+    EPSILON, MAX_SIZE, PAGE_SIZE, VERSION_DELETED, VERSION_MASK, VERSION_UNINIT,
 };
 use crate::Core::Common::workspace::results_add_point;
 use crate::Core::Graph::{
@@ -240,6 +240,8 @@ struct DynamicSearcherInner<T: VectorElement> {
     parent: Arc<dyn SpannParentOps>,
     baseline_db: Arc<dyn KeyValueIO>,
     db_slot: RwLock<Arc<dyn KeyValueIO>>,
+    // Keep a mutation on one binding, including nested append -> split calls.
+    binding: RwLock<()>,
     version_map: Arc<dyn IVersionMap>,
     tikv_vm: Option<Arc<TikvVersionMap>>,
     local_version_map: Option<Arc<LocalVersionMap>>,
@@ -247,7 +249,7 @@ struct DynamicSearcherInner<T: VectorElement> {
     worker: RwLock<Option<Arc<WorkerNode>>>,
     remote_lease_table: Arc<RemoteLeaseTable>,
     head_sync_log: RwLock<Option<Arc<HeadSyncLog>>>,
-    batch_append_wal: RwLock<Option<Arc<BatchAppendWAL>>>,
+    topology_shards: AtomicI32,
     structural_journal: RwLock<Option<Arc<StructuralJournal>>>,
     structural_stop: Arc<AtomicBool>,
     structural_scan: Arc<AtomicBool>,
@@ -528,6 +530,7 @@ impl<T: VectorElement> ExtraDynamicSearcher<T> {
             parent,
             baseline_db: Arc::clone(&resolved_db),
             db_slot: RwLock::new(resolved_db),
+            binding: RwLock::new(()),
             version_map,
             tikv_vm,
             local_version_map,
@@ -538,7 +541,7 @@ impl<T: VectorElement> ExtraDynamicSearcher<T> {
                 remote_ttl,
             )),
             head_sync_log: RwLock::new(None),
-            batch_append_wal: RwLock::new(None),
+            topology_shards: AtomicI32::new(1),
             structural_journal: RwLock::new(None),
             structural_stop: Arc::new(AtomicBool::new(false)),
             structural_scan: Arc::new(AtomicBool::new(true)),
@@ -615,6 +618,27 @@ impl<T: VectorElement> ExtraDynamicSearcher<T> {
         self.inner.head_sync_log.read().clone()
     }
 
+    pub(crate) fn prepare_head_cut(&self, log: &HeadSyncLog, slots: i32) -> SptagResult<()> {
+        let count = log.partition_count(slots)?;
+        let shards = log.shard_extent(count)?;
+        let (cut, entries) = log.read_base_cut(shards).ok_or(ErrorCode::DiskIOFail)?;
+        if let Some(current) = self.head_sync_log() {
+            return current.catch_up();
+        }
+        if cut.values().any(|&v| v > 0) {
+            let opts = self.inner.parent.get_options_snapshot();
+            let installed = if opts.persistent_buffer_path.is_empty() || opts.persistent_buffer_path == ":memory:" {
+                entries.iter().all(|ve| self.inner.apply_head_sync_entry(&ve.entry))
+            } else {
+                self.inner.parent.install_head_snapshot(&entries, &cut, 0, false)
+            };
+            if !installed {
+                return Err(ErrorCode::DiskIOFail);
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_worker(&self, router: Option<Arc<WorkerNode>>) -> SptagResult<()> {
         self.inner.set_worker(router)
     }
@@ -633,6 +657,37 @@ impl<T: VectorElement> ExtraDynamicSearcher<T> {
 
     pub fn version_map(&self) -> &Arc<dyn IVersionMap> {
         &self.inner.version_map
+    }
+
+    pub(crate) fn try_contain_samples(
+        &self,
+        ids: &[SizeType],
+        policy: VersionReadPolicy,
+    ) -> SptagResult<Vec<u8>> {
+        let mut contains = vec![0u8; ids.len()];
+        let limit = if let Some(vm) = &self.inner.tikv_vm {
+            let count = vm.count();
+            if ids.iter().any(|&id| id >= count) {
+                vm.durable_count()?
+            } else {
+                count
+            }
+        } else {
+            SizeType::MAX
+        };
+        let mut valid_ids = Vec::with_capacity(ids.len());
+        let mut valid_indices = Vec::with_capacity(ids.len());
+        for (i, &id) in ids.iter().enumerate() {
+            if id >= 0 && id < limit {
+                valid_ids.push(id);
+                valid_indices.push(i);
+            }
+        }
+        let versions = self.inner.checked_versions(&valid_ids, policy)?;
+        for (idx, ver) in valid_indices.into_iter().zip(versions) {
+            contains[idx] = u8::from(ver != VERSION_DELETED);
+        }
+        Ok(contains)
     }
 
     pub fn posting_size_limit(&self) -> usize {
@@ -662,6 +717,14 @@ impl<T: VectorElement> ExtraDynamicSearcher<T> {
 
     pub fn merge_async(&self, head_id: SizeType) {
         self.inner.merge_async(head_id);
+    }
+
+    pub fn maintenance_result(&self) -> SptagResult<()> {
+        if self.inner.async_status.load(Ordering::Acquire) == 0 {
+            Ok(())
+        } else {
+            Err(ErrorCode::DiskIOFail)
+        }
     }
 }
 
@@ -697,7 +760,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                     Err(ErrorCode::KeyConflict)
                 }
             }
-            Err(ErrorCode::Undefined) => cur_db.put(db_k, next_bytes, timeout),
+            Err(ErrorCode::Undefined) if self.worker.read().is_none() => cur_db.put(db_k, next_bytes, timeout),
             Err(e) => Err(e),
         }
     }
@@ -838,7 +901,6 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 w.set_batch_append_wal(None);
             }
         }
-        *self.batch_append_wal.write() = None;
         *self.structural_journal.write() = None;
         {
             let prev_db = std::mem::replace(
@@ -942,10 +1004,13 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                     self.return_bg_ws(ws);
                     return false;
                 }
+                let Ok(ver) = self.checked_version(entry.head_vid) else {
+                    self.return_bg_ws(ws);
+                    return false;
+                };
                 self.head_vectors
                     .insert(entry.head_vid, entry.head_vector.clone());
                 let dim = self.parent.feature_dim();
-                let ver = self.version_map.get_version(entry.head_vid);
                 self.parent
                     .add_head_index(
                         &entry.head_vector,
@@ -985,61 +1050,29 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         let hs_log = self.head_sync_log.read().clone();
         let vec_data_size = self.vec_data_size();
 
-        let mut owned: Vec<HeadSyncEntry> = Vec::new();
-        let mut delegated: BTreeMap<i32, Vec<HeadSyncEntry>> = BTreeMap::new();
-
+        let mut batches: BTreeMap<i32, Vec<HeadSyncEntry>> = BTreeMap::new();
         for entry in entries.iter_mut() {
-            if entry.op == HeadSyncOp::Add && entry.head_vector.len() != vec_data_size {
+            if entry.head_vid < 0 || (entry.op == HeadSyncOp::Add && entry.head_vector.len() != vec_data_size) {
                 return false;
             }
-            if hs_log.is_some() {
-                HeadSyncLog::ensure_event_id(entry);
-                if entry.event_id.len() > 256 {
-                    return false;
-                }
-            }
-            if let Some(owner_node) = self.is_remote_owned_head(entry.head_vid) {
-                let mut copy = entry.clone();
-                copy.shard = -1;
-                delegated.entry(owner_node).or_default().push(copy);
-            } else {
-                owned.push(entry.clone());
-            }
+            HeadSyncLog::ensure_event_id(entry);
+            entry.shard = self.topology_shard(entry.head_vid);
+            batches.entry(entry.shard).or_default().push(entry.clone());
         }
 
-        if !owned.is_empty() {
-            let local_shard = w.worker_node_index();
+        for (shard, mut batch) in batches {
             if let Some(ref log) = hs_log {
-                if log.append(local_shard, &mut owned) == 0 {
+                if log.append(shard, &mut batch) == 0 || log.catch_up_shard(shard).is_err() {
                     return false;
                 }
-                log.reconcile_shard(local_shard);
             }
-            w.broadcast_head_sync(&owned);
+            w.broadcast_head_sync(&batch);
         }
-
-        for (&target_node, batch) in &delegated {
-            w.send_head_sync_to(target_node, batch.clone());
-        }
-
-        if let Some(ref log) = hs_log {
-            let opts = self.parent.options_ref();
-            let deadline =
-                Instant::now() + Duration::from_secs(opts.remote_append_timeout_sec.max(1) as u64);
-            for (&target_node, batch) in &delegated {
-                let shard = target_node - w.num_dispatch_nodes();
-                for entry in batch {
-                    while !log.published(shard, entry.clone()) {
-                        if Instant::now() >= deadline {
-                            return false;
-                        }
-                        thread::sleep(Duration::from_millis(25));
-                    }
-                }
-            }
-        }
-
         true
+    }
+
+    fn topology_shard(&self, head: SizeType) -> i32 {
+        (head % self.topology_shards.load(Ordering::Acquire) as SizeType) as i32
     }
 
     fn handle_head_sync_packet(&self, entry: &HeadSyncEntry) {
@@ -1125,7 +1158,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             let rc = if self.is_remote_owned_head(id).is_some() {
                 self.remote_structural_mutation(id, expected, &[], token_fn(id))
             } else {
-                self.delete_posting_ignore_missing(id)
+                self.put_expected_posting(id, Some(expected), &[], self.io_timeout())
             };
             if rc.is_ok() {
                 return true;
@@ -1136,9 +1169,6 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
 
     fn structural_topology(&self, r: &StructuralRecord, id: SizeType, center: &[u8]) -> bool {
         let Some(ref journal) = *self.structural_journal.read() else {
-            return false;
-        };
-        let Some(w) = self.worker.read().clone() else {
             return false;
         };
         let entry = HeadSyncEntry {
@@ -1159,11 +1189,14 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 if center.is_empty() { "D" } else { "A" }
             ),
         };
-        if let Some(ref hs_log) = *self.head_sync_log.read() {
-            let owner_shard = w.get_owner(id).node_index - w.num_dispatch_nodes();
+        let log = self.head_sync_log.read().clone();
+        if let Some(hs_log) = log.filter(|_| !self.parent.has_disk_layer(self.layer + 1)) {
+            let owner_shard = self.topology_shard(id);
             if hs_log.published(owner_shard, entry.clone()) {
-                return true;
+                return hs_log.catch_up_shard(owner_shard).is_ok();
             }
+            let mut entries = [entry];
+            return self.publish_head_sync(&mut entries);
         }
         if self.parent.contain_sample_in_layer(id, self.layer + 1) != (!center.is_empty())
             && !self.apply_head_sync_entry(&entry)
@@ -1317,28 +1350,26 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
 
     pub(crate) fn set_worker(self: &Arc<Self>, router: Option<Arc<WorkerNode>>) -> SptagResult<()> {
         self.stop_structural_recovery();
-        if let Some(old_hs) = self.head_sync_log.write().take() {
+        let binding = self.binding.write();
+        let old_log = self.head_sync_log.write().take();
+        if let Some(old_hs) = old_log {
             old_hs.stop();
         }
-        if let Some(prev_w) = self.worker.write().take() {
+        let old_worker = self.worker.write().take();
+        if let Some(prev_w) = old_worker {
             let owner_tag = (Arc::as_ptr(self)) as usize;
             prev_w.clear_callbacks_if_owner(self.layer, owner_tag);
             if self.layer == 0 {
                 prev_w.set_batch_append_wal(None);
             }
         }
-        *self.batch_append_wal.write() = None;
         *self.structural_journal.write() = None;
-        {
-            let prev_db = std::mem::replace(
-                &mut *self.db_slot.write(),
-                Arc::clone(&self.baseline_db),
-            );
-            if !Arc::ptr_eq(&prev_db, &self.baseline_db) {
-                prev_db.shut_down();
-            }
+        // Keep the revoked handle installed until the replacement is ready.
+        // Falling through to the cold backend would bypass all posting fences.
+        let prev_db = self.db();
+        if !Arc::ptr_eq(&prev_db, &self.baseline_db) {
+            prev_db.shut_down();
         }
-
         let Some(w) = router else {
             return Ok(());
         };
@@ -1359,7 +1390,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             if !legacy_split.is_empty() {
                 return Err(ErrorCode::KeyConflict);
             }
-            let leased_db = w.bind_postings(Arc::clone(&self.baseline_db), self.db_key(0))?;
+            let leased_db = w.bind_layer(Arc::clone(&self.baseline_db), self.db_key(0), self.layer)?;
             *self.db_slot.write() = leased_db;
         }
 
@@ -1376,8 +1407,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 w.worker_node_index(),
                 w.grant_epoch(),
             ));
-            w.set_batch_append_wal(Some(Arc::clone(&bwal)));
-            *self.batch_append_wal.write() = Some(bwal);
+            w.set_batch_append_wal(Some(bwal));
         }
 
         if w.is_enabled() && opts.storage == Storage::TIKVIO {
@@ -1401,9 +1431,14 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         // 1. Append callback (regular + fenced child promotion + structural Replace/Delete)
         {
             let me = Arc::clone(self);
+            let bound = self.db();
             w.set_append_callback(
                 self.layer,
                 Arc::new(move |head_id, head_vec, append_num, append_posting, fencing_token| {
+                    let _binding = me.binding.read_recursive();
+                    if !Arc::ptr_eq(&bound, &me.db()) || !bound.available() {
+                        return Err(ErrorCode::KeyConflict);
+                    }
                     let append_granted = || -> SptagResult<()> {
                         if append_num < 0 {
                             let expected = head_vec.as_deref().unwrap_or(&[]);
@@ -1425,7 +1460,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                                 return Err(ErrorCode::Fail);
                             }
                             if remove {
-                                return me.delete_posting_ignore_missing(head_id);
+                                return me.put_expected_posting(head_id, Some(expected), &[], me.io_timeout());
                             }
                             if append_num != RemoteAppendRequest::REPLACE_POSTING
                                 || append_posting.is_empty()
@@ -1440,6 +1475,17 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                             );
                         }
 
+                        if fencing_token != 0 && me.structural_journal.read().is_some() {
+                            // Prepare child bytes only. The journal decision owns publication.
+                            let _wg = me.rw_locks.write(head_id);
+                            let prev = me.structural_read(head_id).ok_or(ErrorCode::DiskIOFail)?;
+                            if prev.as_deref().is_some_and(|v| v.ends_with(append_posting)) {
+                                return Ok(());
+                            }
+                            let mut next = prev.clone().unwrap_or_default();
+                            next.extend_from_slice(append_posting);
+                            return me.put_expected_posting(head_id, prev.as_deref(), &next, me.io_timeout());
+                        }
                         let mut ws = me.rent_bg_ws();
                         let was_missing =
                             !me.parent.contain_sample_in_layer(head_id, me.layer + 1);
@@ -1469,7 +1515,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                             }
                             me.head_vectors.insert(head_id, hv.clone());
                             let dim = me.parent.feature_dim();
-                            let ver = me.version_map.get_version(head_id);
+                            let ver = me.checked_version(head_id)?;
                             if let Err(e) = me
                                 .parent
                                 .add_head_index(hv, head_id, ver, dim, me.layer + 1, &mut ws)
@@ -1510,9 +1556,17 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         // 2. Batched peer append callback
         {
             let me = Arc::clone(self);
+            let bound = self.db();
+            let epoch = w.grant_epoch();
             w.set_batch_append_callback(
                 self.layer,
                 Arc::new(move |items| {
+                    let _binding = me.binding.read_recursive();
+                    if !Arc::ptr_eq(&bound, &me.db()) || !bound.available()
+                        || items.iter().any(|item| item.grant_epoch != epoch)
+                    {
+                        return (0, items.len() as u32);
+                    }
                     let vec_info_size = me.vec_info_size();
                     let mut head_appends: HashMap<SizeType, Vec<u8>> = HashMap::new();
                     let mut valid_count = 0u32;
@@ -1561,22 +1615,21 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         }
 
         if let Some(ref hs_log) = *self.head_sync_log.read() {
-            let num_shards = w.num_worker_nodes().max(1);
-            let shards: Vec<i32> = (0..num_shards).collect();
-
+            // A head's events must stay on one ordered log when the owner moves.
+            let num_shards = hs_log.partition_count(w.num_worker_nodes().max(1))?;
+            self.topology_shards.store(num_shards, Ordering::Release);
             let parent_cut = self.parent.loaded_head_cut();
+            let mut shards: BTreeSet<i32> = (0..hs_log.shard_extent(num_shards)?).collect();
+            shards.extend(parent_cut.keys().copied());
+            let shards: Vec<_> = shards.into_iter().collect();
             let has_local_gen_dir = opts.storage == Storage::TIKVIO
                 && !opts.persistent_buffer_path.is_empty()
                 && opts.persistent_buffer_path != ":memory:";
             let mut loaded_cut = BTreeMap::new();
             for &s in &shards {
-                let v = if !parent_cut.is_empty() {
-                    parent_cut.get(&s).copied().unwrap_or(0)
-                } else if has_local_gen_dir {
-                    0
-                } else {
-                    hs_log.load_cursor(s)
-                };
+                // A remote acknowledgement represents a previous process, not the
+                // BKT on this disk. Only a paired local cut permits skipping entries.
+                let v = parent_cut.get(&s).copied().unwrap_or(0);
                 loaded_cut.insert(s, v);
             }
 
@@ -1592,7 +1645,10 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                         parent.install_head_snapshot(entries, cut, ver, false)
                     }))
                 } else {
-                    None
+                    let me = Arc::clone(self);
+                    Some(Arc::new(move |entries, _, _| {
+                        entries.iter().all(|ve| me.apply_head_sync_entry(&ve.entry))
+                    }))
                 };
 
             let persist_opt: Option<crate::Core::SPANN::Distributed::HeadSyncPersistFn> =
@@ -1613,22 +1669,27 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 persist_opt,
                 opts.storage == Storage::TIKVIO,
             )?;
+            hs_log.catch_up()?;
         }
 
         // 4. RemoteLock & FenceValidator callbacks
         {
             let me = Arc::clone(self);
+            let bound = self.db();
             w.set_remote_lock_callback(
                 self.layer,
                 Arc::new(move |head_id, is_lock, token| {
-                    if me.is_remote_owned_head(head_id).is_some() {
+                    let Some(_binding) = me.binding.try_read_recursive() else {
+                        return 0;
+                    };
+                    if !Arc::ptr_eq(&bound, &me.db()) || me.is_remote_owned_head(head_id).is_some() || !bound.available() {
                         return 0;
                     }
                     let bkt = FineGrainedRWLock::bucket_index(head_id);
                     if is_lock {
-                        if me.rw_locks.get(head_id).is_locked() {
+                        let Some(_stripe) = me.rw_locks.try_write(head_id) else {
                             return 0;
-                        }
+                        };
                         me.remote_lease_table.try_acquire(bkt)
                     } else {
                         u64::from(me.remote_lease_table.release(bkt, token))
@@ -1661,10 +1722,8 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         }
 
         // 6. Replay pending receiver BatchAppendWAL (including scale-in orphaned shards)
-        if self.layer == 0 {
-            w.recover_pending_batch_append_wal();
-            self.recover_evacuated_peer_batch_wal(&w);
-        }
+        drop(binding);
+        self.recover_receiver_wal(&w);
 
         // 7. Start head-sharded StructuralJournal background scanner
         if self.structural_journal.read().is_some() {
@@ -1676,12 +1735,13 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             let handle = thread::Builder::new()
                 .name(format!("sptag-sj-{}", w.worker_node_index()))
                 .spawn(move || {
+                    let mut next_scan = Instant::now() + Duration::from_secs(5);
                     while !stop.load(Ordering::Acquire) {
-                        let has_ring = me
-                            .worker
-                            .read()
-                            .as_ref()
-                            .is_some_and(|wk| wk.hash_ring().node_count() > 0);
+                        let has_ring = w.hash_ring().node_count() > 0 && w.has_healthy_grant();
+                        if has_ring && Instant::now() >= next_scan {
+                            me.recover_receiver_wal(&w);
+                            next_scan = Instant::now() + Duration::from_secs(5);
+                        }
                         if has_ring && scan.swap(false, Ordering::AcqRel) && !me.recover_structural()
                         {
                             scan.store(true, Ordering::Release);
@@ -1696,13 +1756,22 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         Ok(())
     }
 
-    fn recover_evacuated_peer_batch_wal(self: &Arc<Self>, w: &WorkerNode) {
-        let Some(wal) = self.batch_append_wal.read().clone() else {
-            return;
+    fn recover_receiver_wal(self: &Arc<Self>, w: &WorkerNode) {
+        if self.layer == 0 {
+            if let Err(e) = w.recover_pending_batch_append_wal() {
+                tracing::warn!(?e, "receiver WAL replay deferred");
+            }
+        }
+        if let Err(e) = self.recover_evacuated_peer_batch_wal(w) {
+            tracing::warn!(?e, "evacuated receiver WAL replay deferred");
+        }
+    }
+
+    fn recover_evacuated_peer_batch_wal(self: &Arc<Self>, w: &WorkerNode) -> SptagResult<()> {
+        let Some(wal) = w.batch_append_wal() else {
+            return Err(ErrorCode::KeyConflict);
         };
-        let Ok(all_entries) = wal.scan_cluster_epoch() else {
-            return;
-        };
+        let all_entries = wal.scan_cluster_epoch()?;
         let ring = w.hash_ring();
         let my_worker_idx = w.worker_node_index();
         let my_epoch = w.grant_epoch();
@@ -1718,16 +1787,18 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 }
             }
 
-            let Some(first_req) =
-                crate::Core::SPANN::Distributed::BatchRemoteAppendRequest::decode(&cur_blob)
-            else {
-                continue;
-            };
+            let first_req = crate::Core::SPANN::Distributed::BatchRemoteAppendRequest::decode(&cur_blob)
+                .ok_or(ErrorCode::DiskIOFail)?;
             let mut local_appends: HashMap<SizeType, Vec<u8>> = HashMap::new();
             let mut handled_heads: HashSet<SizeType> = HashSet::new();
             for item in &first_req.items {
-                if item.layer as usize != self.layer || item.append_num <= 0 {
+                if item.layer as usize != self.layer {
                     continue;
+                }
+                if item.append_num <= 0 || item.fencing_token != 0 || item.head_id < 0
+                    || (item.append_num as usize).checked_mul(self.vec_info_size()) != Some(item.append_posting.len())
+                {
+                    return Err(ErrorCode::DiskIOFail);
                 }
                 if self.is_remote_owned_head(item.head_id).is_none() {
                     local_appends
@@ -1742,20 +1813,16 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             }
 
             let mut ws = self.rent_bg_ws();
-            let ok = self
-                .batch_append_ex(&mut ws, &local_appends, "PeerBatch", false, None)
-                .is_ok();
+            let result = self.batch_append_ex(&mut ws, &local_appends, "PeerBatch", false, None);
             self.return_bg_ws(ws);
-            if !ok {
+            if let Err(e) = result {
+                tracing::warn!(?e, batch_id, "evacuated batch retained for retry");
                 continue;
             }
 
-            for _ in 0..8 {
-                let Some(decoded) =
-                    crate::Core::SPANN::Distributed::BatchRemoteAppendRequest::decode(&cur_blob)
-                else {
-                    break;
-                };
+            for attempt in 0..8 {
+                let decoded = crate::Core::SPANN::Distributed::BatchRemoteAppendRequest::decode(&cur_blob)
+                    .ok_or(ErrorCode::DiskIOFail)?;
                 let remaining: Vec<RemoteAppendRequest> = decoded
                     .items
                     .into_iter()
@@ -1767,7 +1834,9 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                     .collect();
 
                 if remaining.is_empty() {
-                    let _ = wal.delete_for_epoch_node(entry_epoch, recv_worker_idx, batch_id);
+                    if !wal.delete_for_epoch_node(entry_epoch, recv_worker_idx, batch_id) {
+                        return Err(ErrorCode::DiskIOFail);
+                    }
                     break;
                 }
                 let updated = crate::Core::SPANN::Distributed::BatchRemoteAppendRequest {
@@ -1782,16 +1851,70 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                     &updated,
                 ) {
                     Ok(cas) if cas.swapped || cas.actual_not_exist => break,
+                    Ok(_) if attempt == 7 => return Err(ErrorCode::KeyConflict),
                     Ok(cas) => {
                         cur_blob = cas.actual_value;
                     }
-                    Err(_) => break,
+                    Err(e) => return Err(e),
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn checked_version(&self, vid: SizeType) -> SptagResult<u8> {
+        match &self.tikv_vm {
+            Some(vm) if vid >= vm.count() && vid >= vm.durable_count()? => {
+                Err(ErrorCode::KeyOverFlow)
+            }
+            Some(vm) => vm.try_get_version(vid),
+            None => Ok(self.version_map.get_version(vid)),
         }
     }
 
     #[inline]
+    fn is_live_entry(&self, vid: SizeType, ver: u8) -> SptagResult<bool> {
+        let current = self.checked_version(vid)?;
+        Ok(current != VERSION_DELETED && current == ver)
+    }
+
+    fn checked_versions(&self, vids: &[SizeType], policy: VersionReadPolicy) -> SptagResult<Vec<u8>> {
+        if let Some(vm) = &self.tikv_vm {
+            if vids.iter().any(|&vid| vid < 0 || vid >= vm.count()) {
+                let count = vm.durable_count()?;
+                if vids.iter().any(|&vid| vid < 0 || vid >= count) {
+                    return Err(ErrorCode::KeyOverFlow);
+                }
+            }
+            vm.try_batch_get_versions(vids)
+        } else {
+            Ok(self.version_map.batch_get_versions(vids, policy))
+        }
+    }
+
+    /// An out-of-range record is corruption, not garbage. Validate the whole
+    /// snapshot against durable metadata before compacting or publishing it.
+    fn validate_maintenance_posting(&self, head: SizeType, posting: &[u8]) -> SptagResult<()> {
+        let Some(vm) = &self.tikv_vm else {
+            return Ok(());
+        };
+        let stride = self.vec_info_size();
+        let limit = vm.durable_count()?.min(self.parent.options_ref().max_id);
+        if posting.len() % stride != 0 || head < 0 || head >= limit {
+            return Err(ErrorCode::DiskIOFail);
+        }
+        for entry in posting.chunks_exact(stride) {
+            let (vid, ver, _) = parse_entry(entry, self.vec_data_size());
+            if vid < 0 || vid >= limit
+                || (ver > VERSION_MASK && ver != VERSION_DELETED && ver != VERSION_UNINIT)
+            {
+                return Err(ErrorCode::DiskIOFail);
+            }
+        }
+        Ok(())
+    }
+
     fn should_check_version_map_in_search(&self, check_version_map: bool) -> bool {
         let opts = self.parent.options_ref();
         if !(opts.storage == Storage::TIKVIO
@@ -1800,7 +1923,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         {
             return true;
         }
-        check_version_map
+        self.layer == 0 || check_version_map
     }
 
     /// Resolves stored vector bytes for head `head_vid` in `self.layer + 1`
@@ -2119,6 +2242,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             if !abort.should_abort() {
                 let mut ws = me.rent_bg_ws();
                 if let Err(err) = me.merge_postings(&mut ws, head_id) {
+                    me.merge_list.remove(&head_id);
                     me.async_status.store(err as u8, Ordering::Relaxed);
                 }
                 me.return_bg_ws(ws);
@@ -2281,6 +2405,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         skip_remote_bucket_wait: bool,
         require_local_live_head: bool,
     ) -> SptagResult<()> {
+        let _binding = self.binding.read_recursive();
         let vec_info_size = self.vec_info_size();
         let vec_data_size = self.vec_data_size();
         if append_posting.is_empty() || append_num == 0 {
@@ -2320,12 +2445,12 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             }
 
             if !self.parent.contain_sample_in_layer(head_id, self.layer + 1) {
-                if require_local_live_head {
-                    return Err(ErrorCode::Fail);
+                if require_local_live_head || self.worker.read().is_some() {
+                    return Err(ErrorCode::KeyConflict);
                 }
                 for entry in append_posting.chunks_exact(vec_info_size) {
                     let (vid, ver, _) = parse_entry(entry, vec_data_size);
-                    if vid >= 0 && self.version_map.get_version(vid) == ver {
+                    if vid >= 0 && self.is_live_entry(vid, ver)? {
                         self.stats.head_miss.fetch_add(1, Ordering::Relaxed);
                         self.reassign_async(entry.to_vec(), head_id, true);
                     }
@@ -2335,6 +2460,12 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
 
             let lock_wait_start = Instant::now();
             let write_guard = self.rw_locks.write(head_id);
+            if !skip_remote_bucket_wait
+                && self.remote_lease_table.is_locked(FineGrainedRWLock::slot_of(head_id))
+            {
+                drop(write_guard);
+                continue;
+            }
             let lock_wait_us = lock_wait_start.elapsed().as_micros() as u64;
             IndexStats::hist_add(&self.stats.append_lock_wait_us, lock_wait_us);
             self.stats
@@ -2411,6 +2542,9 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                         .fetch_add(1, Ordering::Relaxed);
                     overflow_retries += 1;
                     if overflow_retries > 8 {
+                        if self.is_distributed_vm {
+                            return Err(ErrorCode::PostingOverFlow);
+                        }
                         drop(write_guard);
                         for entry in append_posting.chunks_exact(vec_info_size) {
                             self.reassign_async(entry.to_vec(), head_id, true);
@@ -2515,6 +2649,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         if head_appends.is_empty() {
             return Ok(());
         }
+        let _binding = self.binding.read_recursive();
         let vec_info_size = self.vec_info_size();
         let vec_data_size = self.vec_data_size();
         let posting_limit = self.posting_limit();
@@ -2553,15 +2688,22 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 self.routed_remote_heads.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            let bkt = FineGrainedRWLock::bucket_index(hid);
-            while self.remote_lease_table.is_locked(bkt) {
-                thread::sleep(Duration::from_millis(2));
-            }
             local_ids.push(hid);
         }
 
         // Acquire write locks in canonical ascending deduplicated stripe order (deadlock-free & collision-safe).
-        let guards = self.rw_locks.write_many_ordered(&local_ids);
+        let deadline = Instant::now() + timeout;
+        let guards = loop {
+            let guards = self.rw_locks.write_many_ordered(&local_ids);
+            if !local_ids.iter().any(|&hid| self.remote_lease_table.is_locked(FineGrainedRWLock::slot_of(hid))) {
+                break guards;
+            }
+            drop(guards);
+            if Instant::now() >= deadline {
+                return Err(ErrorCode::KeyConflict);
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
 
         let mut keys: Vec<SizeType> = Vec::with_capacity(local_ids.len());
         let mut values: Vec<Vec<u8>> = Vec::with_capacity(local_ids.len());
@@ -2573,13 +2715,16 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 continue;
             };
             if !self.parent.contain_sample_in_layer(hid, self.layer + 1) {
+                if caller == "Reassign" {
+                    return Err(ErrorCode::VectorNotFound);
+                }
                 if sync_head_miss {
                     missing_sync_heads.push(hid);
                     continue;
                 }
                 for entry in payload.chunks_exact(vec_info_size) {
                     let (vid, ver, _) = parse_entry(entry, vec_data_size);
-                    if vid >= 0 && self.version_map.get_version(vid) == ver {
+                    if vid >= 0 && self.is_live_entry(vid, ver)? {
                         self.stats.head_miss.fetch_add(1, Ordering::Relaxed);
                         missed_entries.push((hid, entry.to_vec()));
                     }
@@ -2590,6 +2735,32 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             values.push(payload.clone());
         }
 
+        if !keys.is_empty() && self.worker.read().is_some() {
+            // Replayed batches can contain a prefix committed before the first
+            // failure. Deduplicate under the same stripes as the append.
+            let existing = self.db().multi_get(&self.db_keys(&keys), timeout)?;
+            if existing.len() != keys.len() || vec_info_size == 0 {
+                return Err(ErrorCode::DiskIOFail);
+            }
+            let mut pending = Vec::new();
+            for ((head, bytes), current) in keys.drain(..).zip(values.drain(..)).zip(existing) {
+                let current = current.unwrap_or_default();
+                if current.len() % vec_info_size != 0 || bytes.len() % vec_info_size != 0 {
+                    return Err(ErrorCode::DiskIOFail);
+                }
+                let mut seen: HashSet<_> = current.chunks_exact(vec_info_size).collect();
+                let mut delta = Vec::new();
+                for entry in bytes.chunks_exact(vec_info_size) {
+                    if seen.insert(entry) {
+                        delta.extend_from_slice(entry);
+                    }
+                }
+                if !delta.is_empty() {
+                    pending.push((head, delta));
+                }
+            }
+            (keys, values) = pending.into_iter().unzip();
+        }
         if !keys.is_empty() {
             let db_ks = self.db_keys(&keys);
             let merge_outcome = self.db().multi_merge(&db_ks, &values, timeout);
@@ -2620,7 +2791,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                         self.stats.append_task_num.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                Err(ErrorCode::PostingOverFlow) => {
+                Err(ErrorCode::PostingOverFlow) if caller != "Reassign" => {
                     for (hid, payload) in keys.into_iter().zip(values.into_iter()) {
                         let append_num = payload.len() / vec_info_size;
                         self.append(ws, hid, append_num, &payload, 0, disable_split)?;
@@ -2642,14 +2813,11 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             };
             for record in posting.chunks_exact(vec_info_size) {
                 let (vid, ver, vec_slice) = parse_entry(record, vec_data_size);
-                let cur_ver = self.version_map.get_version(vid);
+                let cur_ver = self.checked_version(vid)?;
+                if cur_ver == VERSION_DELETED {
+                    return Err(ErrorCode::Fail);
+                }
                 if cur_ver != ver {
-                    if !self.db().available() {
-                        return Err(ErrorCode::DiskIOFail);
-                    }
-                    if cur_ver == VERSION_DELETED {
-                        return Err(ErrorCode::Fail);
-                    }
                     // `vid` was already reassigned to a newer live version (`I5`); stale copy can be skipped.
                     continue;
                 }
@@ -2709,6 +2877,51 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         Ok(())
     }
 
+    /// Distributed reassign is additive. Never invalidate a reachable source
+    /// while a replacement may still fail, and don't recursively split or
+    /// reassign on a full/retired target just to add a redundant copy.
+    fn replicate_entries(
+        self: &Arc<Self>,
+        ws: &mut ExtraWorkSpace,
+        appends: HashMap<SizeType, Vec<u8>>,
+    ) -> SptagResult<()> {
+        let stride = self.vec_info_size();
+        let mut additions = HashMap::new();
+        for (head, records) in appends {
+            let Some(existing) = self.db().get(self.db_key(head), self.io_timeout())? else {
+                continue;
+            };
+            self.validate_maintenance_posting(head, &existing)?;
+            let room = self.posting_limit().saturating_sub(existing.len() / stride);
+            if room == 0 {
+                continue;
+            }
+            let mut present: HashSet<_> = existing
+                .chunks_exact(stride)
+                .map(|e| &e[..META_BYTES])
+                .collect();
+            let mut payload = Vec::new();
+            for entry in records.chunks_exact(stride) {
+                if present.insert(&entry[..META_BYTES]) {
+                    payload.extend_from_slice(entry);
+                    if payload.len() / stride == room {
+                        break;
+                    }
+                }
+            }
+            if !payload.is_empty() {
+                additions.insert(head, payload);
+            }
+        }
+        let pending = InsertDelivery::new();
+        self.batch_append_ex(ws, &additions, "Reassign", true, Some(&pending))?;
+        if pending.pending() != 0 {
+            let worker = self.worker.read().clone().ok_or(ErrorCode::Fail)?;
+            pending.flush(worker.as_ref())?;
+        }
+        Ok(())
+    }
+
     fn reassign(
         self: &Arc<Self>,
         ws: &mut ExtraWorkSpace,
@@ -2720,7 +2933,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         if vid < 0 {
             return Ok(());
         }
-        if self.version_map.deleted(vid) || self.version_map.get_version(vid) != old_ver {
+        if !self.is_live_entry(vid, old_ver)? {
             return Ok(());
         }
 
@@ -2729,7 +2942,11 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         let vec_bytes = vector_info[META_BYTES..META_BYTES + vec_data_size].to_vec();
         let (is_need_reassign, selections) = self.rng_selection(ws, &vec_bytes, head_prev)?;
 
-        if is_need_reassign && self.version_map.get_version(vid) == old_ver {
+        if is_need_reassign && !selections.is_empty() && self.is_live_entry(vid, old_ver)? {
+            if self.is_distributed_vm {
+                let appends = selections.iter().map(|s| (s.vid, vector_info.clone())).collect();
+                return self.replicate_entries(ws, appends);
+            }
             let Some(new_ver) = self.version_map.inc_version(vid, old_ver) else {
                 return Ok(());
             };
@@ -2758,20 +2975,24 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         if vid < 0 {
             return Ok(());
         }
-        if self.version_map.deleted(vid) || self.version_map.get_version(vid) != old_ver {
+        if !self.is_live_entry(vid, old_ver)? {
             return Ok(());
         }
 
         self.stats.reassign_num.fetch_add(1, Ordering::Relaxed);
         let (need_reassign, selections) = self.rng_selection(ws, vec_slice, head_prev)?;
-        if need_reassign && self.version_map.get_version(vid) == old_ver {
-            let Some(new_ver) = self.version_map.inc_version(vid, old_ver) else {
+        if need_reassign && !selections.is_empty() && self.is_live_entry(vid, old_ver)? {
+            let new_ver = if self.is_distributed_vm {
+                old_ver
+            } else if let Some(ver) = self.version_map.inc_version(vid, old_ver) {
+                ver
+            } else {
                 return Ok(());
             };
             let mut updated_entry = entry.to_vec();
             updated_entry[VID_BYTES] = new_ver;
             for sel in &selections {
-                if self.version_map.get_version(vid) != new_ver {
+                if !self.is_distributed_vm && self.version_map.get_version(vid) != new_ver {
                     break;
                 }
                 batch_reassign
@@ -2842,10 +3063,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 if vid < 0 {
                     continue;
                 }
-                if !scanned_top_k.contains(&vid)
-                    && !self.version_map.deleted(vid)
-                    && self.version_map.get_version(vid) == ver
-                {
+                if !scanned_top_k.contains(&vid) && self.is_live_entry(vid, ver)? {
                     self.stats.reassign_scan_num.fetch_add(1, Ordering::Relaxed);
                     let current_head_dist = self.eval_head_to_data_dist(
                         q_opt,
@@ -2912,12 +3130,13 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 let nh0_adc = new_heads_adc[0].as_deref();
                 let nh1_adc = new_heads_adc[1].as_deref();
                 let db_ks = self.db_keys(&head_prev_top_k);
-                let nearby_postings = self.baseline_db.multi_get(&db_ks, self.io_timeout())?;
+                let nearby_postings = self.db().multi_get(&db_ks, self.io_timeout())?;
                 for (idx, opt_posting) in nearby_postings.into_iter().enumerate() {
                     let Some(posting) = opt_posting else {
                         continue;
                     };
                     let cur_head_id = head_prev_top_k[idx];
+                    self.validate_maintenance_posting(cur_head_id, &posting)?;
                     let cur_head_vec = &head_prev_top_k_vec[idx];
                     let cur_head_adc =
                         q_opt.and_then(|q| q.prepare_stored_code_query(cur_head_vec));
@@ -2927,10 +3146,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                         if vid < 0 {
                             continue;
                         }
-                        if !scanned_top_k.contains(&vid)
-                            && !self.version_map.deleted(vid)
-                            && self.version_map.get_version(vid) == ver
-                        {
+                        if !scanned_top_k.contains(&vid) && self.is_live_entry(vid, ver)? {
                             self.stats.reassign_scan_num.fetch_add(1, Ordering::Relaxed);
                             let d1 = self.eval_head_to_data_dist(
                                 q_opt,
@@ -2982,7 +3198,9 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         }
 
         if !batch_reassign.is_empty() {
-            if opts.storage == Storage::TIKVIO {
+            if self.is_distributed_vm {
+                self.replicate_entries(ws, batch_reassign)?;
+            } else if opts.storage == Storage::TIKVIO {
                 self.batch_append(ws, &batch_reassign, false)?;
             } else {
                 for (target_head, payload) in batch_reassign {
@@ -3141,6 +3359,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         caller_guard: Option<RwLockWriteGuard<'a, ()>>,
         force_on_overflow: bool,
     ) -> SptagResult<()> {
+        let _binding = self.binding.read_recursive();
         let vec_data_size = self.vec_data_size();
         let vec_info_size = self.vec_info_size();
         let posting_limit = self.posting_limit();
@@ -3206,6 +3425,9 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             let _head_guard = if require_lock {
                 let wait_start = Instant::now();
                 let g = self.rw_locks.write(head_id);
+                if self.remote_lease_table.is_locked(FineGrainedRWLock::slot_of(head_id)) {
+                    return Err(ErrorCode::KeyConflict);
+                }
                 let wait_us = wait_start.elapsed().as_micros() as u64;
                 IndexStats::hist_add(&self.stats.split_lock_wait_us, wait_us);
                 self.stats
@@ -3228,8 +3450,10 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                     let Some(posting_bytes) = self.db().get(self.db_key(head_id), timeout)? else {
                         return Ok(());
                     };
+                    self.validate_maintenance_posting(head_id, &posting_bytes)?;
                     let post_vec_num = posting_bytes.len() / vec_info_size;
                     let mut live = Vec::with_capacity(post_vec_num);
+                    let mut seen = HashSet::new();
                     let mut h_entry: Option<Vec<u8>> = None;
                     let mut live_head = false;
                     let mut corrupted = false;
@@ -3240,11 +3464,11 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                             corrupted = true;
                             break;
                         }
-                        if vid == head_id {
+                        if vid == head_id && !live_head {
                             h_entry = Some(chunk.to_vec());
                         }
-                        if self.version_map.deleted(vid)
-                            || self.version_map.get_version(vid) != ver
+                        if !self.is_live_entry(vid, ver)?
+                            || (self.is_distributed_vm && !seen.insert(vid))
                         {
                             continue;
                         }
@@ -3268,14 +3492,18 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             if found_head_entry.is_none() {
                 if let Some(hvec) = self.get_head_stored_vector(head_id) {
                     let mut buf = vec![0u8; vec_info_size];
-                    serialize_entry(&mut buf, head_id, self.version_map.get_version(head_id), &hvec);
+                    serialize_entry(&mut buf, head_id, self.checked_version(head_id)?, &hvec);
                     found_head_entry = Some(buf);
                 }
             }
             let Some(mut resolved_head_entry) = found_head_entry else {
                 return Err(ErrorCode::Fail);
             };
-            resolved_head_entry[VID_BYTES] = self.version_map.get_version(head_id);
+            // A stale centroid can still route searches, but must not masquerade
+            // as a live payload by adopting a newer version.
+            if !self.is_distributed_vm {
+                resolved_head_entry[VID_BYTES] = self.version_map.get_version(head_id);
+            }
             head_entry = resolved_head_entry;
 
             // Garbage collection fast path: live count shrunk below limit without splitting!
@@ -3299,6 +3527,22 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 self.run_two_means_on_live(&live_entries);
 
             if num_clusters <= 1 {
+                if self.is_distributed_vm {
+                    let mut compacted = Vec::with_capacity(posting_bytes.len());
+                    for entry in &live_entries {
+                        compacted.extend_from_slice(entry);
+                    }
+                    if !has_live_head {
+                        compacted.extend_from_slice(&head_entry);
+                    }
+                    if compacted != posting_bytes {
+                        self.put_expected_posting(head_id, Some(&posting_bytes), &compacted, timeout)?;
+                    }
+                    if force_on_overflow && compacted.len() >= posting_bytes.len() {
+                        return Err(ErrorCode::PostingOverFlow);
+                    }
+                    return Ok(());
+                }
                 let cut = if one_cluster_cut_max {
                     posting_limit.min(live_entries.len())
                 } else {
@@ -3458,8 +3702,8 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 for &slot in &local_other_slots {
                     let mut acquired = None;
                     for attempt in 0..8 {
-                        if !self.remote_lease_table.is_locked(slot) {
-                            if let Some(g) = self.rw_locks.try_write_slot(slot) {
+                        if let Some(g) = self.rw_locks.try_write_slot(slot) {
+                            if !self.remote_lease_table.is_locked(slot) {
                                 acquired = Some(g);
                                 break;
                             }
@@ -3595,6 +3839,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                                 }
                             }
                             existing = cur_opt.unwrap_or_default();
+                            self.validate_maintenance_posting(cid, &existing)?;
                         }
                         let target_bytes = if is_rem.is_some() && !absent {
                             let mut comb = existing.clone();
@@ -3613,7 +3858,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                     }
                     if journal.header.job_id == 0
                         || journal.children.len() != 2
-                        || !sj.create(&journal)
+                        || !sj.create_next(&mut journal)
                     {
                         self.structural_scan.store(true, Ordering::Release);
                         return Err(ErrorCode::DiskIOFail);
@@ -3632,20 +3877,10 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                         the_same_head = true;
                         new_heads_id[k] = head_id;
                         new_heads_vec[k] = Some(head_vec_slice.to_vec());
-                        if let Err(e) = self.put_expected_posting(
-                            head_id,
-                            Some(&posting_bytes),
-                            &plist,
-                            timeout,
-                        ) {
-                            if struct_journal_opt.is_some()
-                                && !self.finish_structural(&journal, |v| {
-                                    child_token_for(v, &remote_guards)
-                                })
-                            {
-                                self.structural_scan.store(true, Ordering::Release);
-                            }
-                            return Err(e);
+                        // Until the sibling is published the source is the only
+                        // readable path. Shrink it in committed journal replay.
+                        if struct_journal_opt.is_none() {
+                            self.put_expected_posting(head_id, Some(&posting_bytes), &plist, timeout)?;
                         }
                         self.head_vectors.insert(head_id, head_vec_slice.to_vec());
                         self.stats.the_same_head_num.fetch_add(1, Ordering::Relaxed);
@@ -3701,6 +3936,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                                 .db()
                                 .get(self.db_key(new_head_vid), timeout)?
                                 .unwrap_or_default();
+                            self.validate_maintenance_posting(new_head_vid, &current_posting)?;
                             let mut vid_set: HashSet<SizeType> = HashSet::new();
                             let mut merged = Vec::new();
                             let mut current_len = 0usize;
@@ -3727,9 +3963,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                             }
                             for entry in current_posting.chunks_exact(vec_info_size) {
                                 let (vid, ver, _) = parse_entry(entry, vec_data_size);
-                                if self.version_map.deleted(vid)
-                                    || self.version_map.get_version(vid) != ver
-                                {
+                                if !self.is_live_entry(vid, ver)? {
                                     continue;
                                 }
                                 if vid_set.insert(vid) {
@@ -3925,7 +4159,9 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                             if !posting_contains_head(&built_plists[k], new_head_vid, vec_info_size)
                             {
                                 let mut medoid_copy = live_entries[medoids[k]].clone();
-                                medoid_copy[VID_BYTES] = self.version_map.get_version(new_head_vid);
+                                if !self.is_distributed_vm {
+                                    medoid_copy[VID_BYTES] = self.version_map.get_version(new_head_vid);
+                                }
                                 let mut prefixed =
                                     Vec::with_capacity(vec_info_size + built_plists[k].len());
                                 prefixed.extend_from_slice(&medoid_copy);
@@ -3993,12 +4229,12 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 // Capture any live entries appended to `head_id` while `head_id` was unlocked during `add_head_index`.
                 let mut delta_entries: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
                 if let Some(latest_bytes) = self.db().get(self.db_key(head_id), timeout)? {
+                    self.validate_maintenance_posting(head_id, &latest_bytes)?;
                     for chunk in latest_bytes.chunks_exact(vec_info_size) {
                         let (vid, ver, vec_slice) = parse_entry(chunk, vec_data_size);
                         if vid < 0
                             || snapshot_vids.contains(&vid)
-                            || self.version_map.deleted(vid)
-                            || self.version_map.get_version(vid) != ver
+                            || !self.is_live_entry(vid, ver)?
                         {
                             continue;
                         }
@@ -4036,7 +4272,9 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                             && !posting_contains_head(&built_plists[k], head_id, vec_info_size)
                         {
                             let mut h_copy = head_entry.clone();
-                            h_copy[VID_BYTES] = self.version_map.get_version(head_id);
+                            if !self.is_distributed_vm {
+                                h_copy[VID_BYTES] = self.version_map.get_version(head_id);
+                            }
                             let mut prefixed =
                                 Vec::with_capacity(vec_info_size + built_plists[k].len());
                             prefixed.extend_from_slice(&h_copy);
@@ -4085,6 +4323,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                             .db()
                             .get(self.db_key(new_head_vid), timeout)?
                             .unwrap_or_default();
+                        self.validate_maintenance_posting(new_head_vid, &cur_new)?;
                         if !delta_entries[k].is_empty() || cur_new.len() != built_plists[k].len() {
                             let mut vid_set: HashSet<SizeType> = HashSet::new();
                             let mut merged = Vec::with_capacity(
@@ -4095,8 +4334,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                             for entry in cur_new.chunks_exact(vec_info_size) {
                                 let (vid, ver, _) = parse_entry(entry, vec_data_size);
                                 if vid >= 0
-                                    && !self.version_map.deleted(vid)
-                                    && self.version_map.get_version(vid) == ver
+                                    && self.is_live_entry(vid, ver)?
                                     && vid_set.insert(vid)
                                 {
                                     if vid == new_head_vid {
@@ -4116,7 +4354,9 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                             }
                             if !has_new_head {
                                 let mut medoid_copy = live_entries[medoids[k]].clone();
-                                medoid_copy[VID_BYTES] = self.version_map.get_version(new_head_vid);
+                                if !self.is_distributed_vm {
+                                    medoid_copy[VID_BYTES] = self.version_map.get_version(new_head_vid);
+                                }
                                 let mut prefixed = Vec::with_capacity(vec_info_size + merged.len());
                                 prefixed.extend_from_slice(&medoid_copy);
                                 prefixed.extend_from_slice(&merged);
@@ -4152,6 +4392,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                             .db()
                             .get(self.db_key(new_head_vid), timeout)?
                             .unwrap_or_default();
+                        self.validate_maintenance_posting(new_head_vid, &current_posting)?;
                         let mut vid_set: HashSet<SizeType> = HashSet::new();
                         let mut merged = Vec::new();
                         let mut current_len = 0usize;
@@ -4180,9 +4421,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
 
                         for entry in current_posting.chunks_exact(vec_info_size) {
                             let (vid, ver, _) = parse_entry(entry, vec_data_size);
-                            if self.version_map.deleted(vid)
-                                || self.version_map.get_version(vid) != ver
-                            {
+                            if !self.is_live_entry(vid, ver)? {
                                 continue;
                             }
                             if vid_set.insert(vid) {
@@ -4256,6 +4495,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         ws: &mut ExtraWorkSpace,
         head_id: SizeType,
     ) -> SptagResult<()> {
+        let _binding = self.binding.read_recursive();
         let vec_data_size = self.vec_data_size();
         let vec_info_size = self.vec_info_size();
         let posting_limit = self.posting_limit();
@@ -4274,6 +4514,11 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             thread::sleep(Duration::from_millis(2));
         }
         let mut head_guard = self.rw_locks.write_slot(slot_h);
+        if self.remote_lease_table.is_locked(slot_h) {
+            drop(head_guard);
+            self.enqueue_merge_job(head_id);
+            return Ok(());
+        }
 
         if !self.parent.contain_sample_in_layer(head_id, self.layer + 1) {
             self.merge_list.remove(&head_id);
@@ -4287,6 +4532,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             let Some(current_posting) = me.db().get(me.db_key(head_id), timeout)? else {
                 return Ok(None);
             };
+            me.validate_maintenance_posting(head_id, &current_posting)?;
             let mut vset: HashSet<SizeType> = HashSet::new();
             let mut mposting = Vec::with_capacity(current_posting.len());
             let mut clen = 0usize;
@@ -4294,10 +4540,10 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
 
             for entry in current_posting.chunks_exact(vec_info_size) {
                 let (vid, ver, _) = parse_entry(entry, vec_data_size);
-                if vid == head_id {
+                if vid == head_id && !vset.contains(&vid) {
                     hentry_opt = Some(entry.to_vec());
                 }
-                if me.version_map.deleted(vid) || me.version_map.get_version(vid) != ver {
+                if !me.is_live_entry(vid, ver)? {
                     continue;
                 }
                 if vset.insert(vid) {
@@ -4309,14 +4555,16 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             if hentry_opt.is_none() {
                 if let Some(hvec) = me.get_head_stored_vector(head_id) {
                     let mut buf = vec![0u8; vec_info_size];
-                    serialize_entry(&mut buf, head_id, me.version_map.get_version(head_id), &hvec);
+                    serialize_entry(&mut buf, head_id, me.checked_version(head_id)?, &hvec);
                     hentry_opt = Some(buf);
                 }
             }
             let Some(mut hentry) = hentry_opt else {
                 return Err(ErrorCode::Fail);
             };
-            hentry[VID_BYTES] = me.version_map.get_version(head_id);
+            if !me.is_distributed_vm {
+                hentry[VID_BYTES] = me.version_map.get_version(head_id);
+            }
             Ok(Some((current_posting, vset, mposting, clen, hentry)))
         };
 
@@ -4354,6 +4602,11 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             thread::sleep(Duration::from_millis(2));
         }
         head_guard = self.rw_locks.write_slot(slot_h);
+        if self.remote_lease_table.is_locked(slot_h) {
+            drop(head_guard);
+            self.enqueue_merge_job(head_id);
+            return Ok(());
+        }
         if !self.parent.contain_sample_in_layer(head_id, self.layer + 1)
             || !self.merge_list.contains_key(&head_id)
         {
@@ -4481,9 +4734,10 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             if !self.parent.contain_sample_in_layer(cand_vid, self.layer + 1) {
                 continue;
             }
-            let Some(next_posting) = self.baseline_db.get(self.db_key(cand_vid), timeout)? else {
+            let Some(next_posting) = self.db().get(self.db_key(cand_vid), timeout)? else {
                 continue;
             };
+            self.validate_maintenance_posting(cand_vid, &next_posting)?;
 
             merged_posting.truncate(base_merged_bytes);
             let mut next_vid_set: HashSet<SizeType> = HashSet::new();
@@ -4494,10 +4748,10 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
 
             for entry in next_posting.chunks_exact(vec_info_size) {
                 let (vid, ver, _) = parse_entry(entry, vec_data_size);
-                if vid == cand_vid {
+                if vid == cand_vid && !next_vid_set.contains(&vid) {
                     cand_head_entry_opt = Some(entry.to_vec());
                 }
-                if self.version_map.deleted(vid) || self.version_map.get_version(vid) != ver {
+                if !self.is_live_entry(vid, ver)? {
                     continue;
                 }
                 next_live_entries.push(entry.to_vec());
@@ -4514,7 +4768,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                     serialize_entry(
                         &mut buf,
                         cand_vid,
-                        self.version_map.get_version(cand_vid),
+                        self.checked_version(cand_vid)?,
                         &cvec,
                     );
                     cand_head_entry_opt = Some(buf);
@@ -4523,7 +4777,9 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             let Some(mut cand_head_entry) = cand_head_entry_opt else {
                 continue;
             };
-            cand_head_entry[VID_BYTES] = self.version_map.get_version(cand_vid);
+            if !self.is_distributed_vm {
+                cand_head_entry[VID_BYTES] = self.version_map.get_version(cand_vid);
+            }
 
             if current_len + dedup_len >= posting_limit {
                 merged_posting.truncate(base_merged_bytes);
@@ -4552,7 +4808,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                             bytes: merged_posting.clone(),
                             before: Vec::new(),
                         });
-                        if journal.header.job_id == 0 || !sj.create(&journal) {
+                        if journal.header.job_id == 0 || !sj.create_next(&mut journal) {
                             self.structural_scan.store(true, Ordering::Release);
                             return Err(ErrorCode::DiskIOFail);
                         }
@@ -4630,7 +4886,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                             bytes: merged_posting.clone(),
                             before: Vec::new(),
                         });
-                        if journal.header.job_id == 0 || !sj.create(&journal) {
+                        if journal.header.job_id == 0 || !sj.create_next(&mut journal) {
                             self.structural_scan.store(true, Ordering::Release);
                             return Err(ErrorCode::DiskIOFail);
                         }
@@ -4704,7 +4960,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                     &surviving_head_entry[META_BYTES..META_BYTES + vec_data_size];
                 for entry in deleted_live_entries {
                     let (vid, ver, vec_slice) = parse_entry(&entry, vec_data_size);
-                    if self.version_map.deleted(vid) || self.version_map.get_version(vid) != ver {
+                    if !self.is_live_entry(vid, ver)? {
                         continue;
                     }
                     let origin_dist = self
@@ -4789,8 +5045,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                 .version_map
                 .load_from_file(&vm_path, opts.dataset_rows_in_block, opts.dataset_capacity)
                 .is_err()
-                && !self.inner.is_distributed_vm
-                && vm_path.exists()
+                && (self.inner.is_distributed_vm || vm_path.exists())
             {
                 return false;
             }
@@ -4894,11 +5149,19 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                             if assignment.len() == vec_info_size {
                                 let vec_bytes =
                                     assignment[META_BYTES..META_BYTES + vec_data_size].to_vec();
-                                if let Ok(vs) = BasicVectorSet::from_bytes(vec_bytes, vt, vdim, 1) {
-                                    let _ = self.add_index(&mut ws, &vs, vid, false);
-                                    self.inner
-                                        .max_replayed_vid
-                                        .fetch_max(vid as i32, Ordering::AcqRel);
+                                let replay = BasicVectorSet::from_bytes(vec_bytes, vt, vdim, 1)
+                                    .and_then(|vs| self.add_index(&mut ws, &vs, vid, false));
+                                if replay.is_err() {
+                                    *self.inner.wal.write() = Some(wal);
+                                    return false;
+                                }
+                                self.inner.max_replayed_vid.fetch_max(vid as i32, Ordering::AcqRel);
+                            } else if let Some(vm) = &self.inner.tikv_vm {
+                                if assignment.len() != VID_BYTES
+                                    || !matches!(vm.try_delete_with(vid, || Ok(())), Ok(()) | Err(ErrorCode::VectorNotFound))
+                                {
+                                    *self.inner.wal.write() = Some(wal);
+                                    return false;
                                 }
                             } else {
                                 self.inner.version_map.delete(vid);
@@ -5002,7 +5265,10 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         let mut vm_us: f64 = 0.0;
         let mut vm_check_count: i32 = 0;
 
-        let mut tikv_overflow_candidates: Vec<(SizeType, f32)> = Vec::new();
+        let mut tikv_candidates: Vec<(SizeType, Option<u8>, f32)> = Vec::new();
+        // The local VM has deletion-only search semantics. Only a distributed
+        // VM requires keeping multiple payload versions until the batch read.
+        let defer_dedup = is_tikv && check_vm && self.inner.tikv_vm.is_some();
 
         // Split borrow `ws` so `page_buffers`, `posting_lengths`, `posting_ids`, `deduper`, and `iterator_layer_states`
         // coexist with zero per-query heap allocations!
@@ -5023,7 +5289,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
 
         let read_us = self
             .inner
-            .baseline_db
+            .db()
             .multi_get_streaming(
                 &db_ks,
                 page_buffers,
@@ -5108,7 +5374,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                                 }
                             }
 
-                            if dedup_ref.check_and_set(vid) {
+                            if !defer_dedup && dedup_ref.check_and_set(vid) {
                                 list_elements -= 1;
                                 continue;
                             }
@@ -5124,8 +5390,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                                 unsafe { raw_dist_fn(eval_target_ptr, vec_bytes.as_ptr(), feat_dim) }
                             };
                             if is_tikv && check_vm {
-                                let _ = results_add_point(results, result_num, vid, dist);
-                                tikv_overflow_candidates.push((vid, dist));
+                                tikv_candidates.push((vid, Some(entry_ver), dist));
                             } else {
                                 results_add_point(results, result_num, vid, dist);
                             }
@@ -5158,7 +5423,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                                 real_num -= 1;
                             }
                         }
-                        if dedup_ref.check_and_set(vid) {
+                        if !defer_dedup && dedup_ref.check_and_set(vid) {
                             list_elements -= 1;
                             continue;
                         }
@@ -5173,8 +5438,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                             unsafe { raw_dist_fn(eval_target_ptr, vec_bytes.as_ptr(), feat_dim) }
                         };
                         if is_tikv && check_vm {
-                            let _ = results_add_point(results, result_num, vid, dist);
-                            tikv_overflow_candidates.push((vid, dist));
+                            tikv_candidates.push((vid, Some(entry_ver), dist));
                         } else {
                             results_add_point(results, result_num, vid, dist);
                         }
@@ -5198,78 +5462,45 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             )
             .map_err(|_| ErrorCode::DiskIOFail)?;
 
-        // TiKV post-heap batch version validation
+        // Validate before deduplication: a closer, stale copy must not suppress
+        // a current payload in another posting. Pre-existing heap entries have
+        // no posting version, so only their liveness can be checked here.
         if is_tikv && check_vm {
-            let fetch_count = query_results.result_num.min(query_results.results.len());
-            let mut candidate_vids = Vec::with_capacity(fetch_count);
-            for res in &query_results.results[..fetch_count] {
+            let fetch_count = result_num.min(results.len());
+            for res in &results[..fetch_count] {
                 if res.vid >= 0 {
-                    candidate_vids.push(res.vid);
+                    tikv_candidates.push((res.vid, None, res.dist));
                 }
             }
-
-            if !candidate_vids.is_empty() {
+            tikv_candidates.sort_unstable_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+            let dedup = active_deduper_opt.unwrap_or(deduper);
+            let mut accepted = HashSet::with_capacity(fetch_count);
+            let mut live = Vec::with_capacity(fetch_count);
+            for batch in tikv_candidates.chunks(fetch_count.max(16)) {
+                if live.len() == fetch_count {
+                    break;
+                }
+                let candidate_vids: Vec<_> = batch.iter().map(|c| c.0).collect();
                 let vm_start = Instant::now();
-                let contains = self.contain_samples(&candidate_vids, ws.version_read_policy);
+                let versions = self.inner.checked_versions(&candidate_vids, version_read_policy)?;
                 vm_us += vm_start.elapsed().as_secs_f64() * 1_000_000.0;
                 vm_check_count += candidate_vids.len() as i32;
-
-                let mut had_deleted = false;
-                let mut survived_pairs: Vec<(SizeType, f32)> = Vec::with_capacity(fetch_count);
-                let mut vid_idx = 0usize;
-                for res in &mut query_results.results[..fetch_count] {
-                    if res.vid >= 0 {
-                        let keep = contains.get(vid_idx).copied().unwrap_or(0) != 0;
-                        vid_idx += 1;
-                        if keep {
-                            survived_pairs.push((res.vid, res.dist));
-                        } else {
-                            res.vid = -1;
-                            res.dist = MAX_DIST;
-                            had_deleted = true;
-                        }
+                for (&(vid, entry_ver, dist), current) in batch.iter().zip(versions) {
+                    if current == VERSION_DELETED
+                        || (defer_dedup && entry_ver.is_some_and(|v| v != current || dedup.check_and_set(vid)))
+                        || !accepted.insert(vid)
+                    {
+                        continue;
+                    }
+                    live.push((vid, dist));
+                    if live.len() == fetch_count {
+                        break;
                     }
                 }
-
-                if had_deleted {
-                    if tikv_overflow_candidates.len() > candidate_vids.len() {
-                        let checked_set: HashSet<SizeType> = candidate_vids.into_iter().collect();
-                        let mut remaining: Vec<(SizeType, f32)> = tikv_overflow_candidates
-                            .into_iter()
-                            .filter(|&(v, _)| !checked_set.contains(&v))
-                            .collect();
-                        remaining.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-
-                        let mut cursor = 0usize;
-                        let batch_sz = fetch_count.max(16);
-                        while survived_pairs.len() < fetch_count && cursor < remaining.len() {
-                            let end = (cursor + batch_sz).min(remaining.len());
-                            let next_ids: Vec<SizeType> =
-                                remaining[cursor..end].iter().map(|&(v, _)| v).collect();
-                            let vm_b_start = Instant::now();
-                            let next_ok = self.contain_samples(&next_ids, ws.version_read_policy);
-                            vm_us += vm_b_start.elapsed().as_secs_f64() * 1_000_000.0;
-                            vm_check_count += next_ids.len() as i32;
-                            for (&(v, d), &ok) in
-                                remaining[cursor..end].iter().zip(next_ok.iter())
-                            {
-                                if ok != 0 {
-                                    survived_pairs.push((v, d));
-                                    if survived_pairs.len() >= fetch_count {
-                                        break;
-                                    }
-                                }
-                            }
-                            cursor = end;
-                        }
-                    }
-
-                    // Filtering changes heap keys; rebuild max-heap so callers (`SearchDiskIndex`, `AddPoint`) retain max-heap order.
-                    query_results.reset();
-                    for (v, d) in survived_pairs {
-                        query_add_point(query_results, v, d);
-                    }
-                }
+            }
+            query_results.reset();
+            for (vid, dist) in live {
+                query_add_point(query_results, vid, dist);
             }
         }
 
@@ -5322,7 +5553,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         let db_ks = self.inner.db_keys(&ws.posting_ids);
         let postings = self
             .inner
-            .baseline_db
+            .db()
             .multi_get(&db_ks, self.inner.io_timeout())
             .map_err(|_| ErrorCode::DiskIOFail)?;
 
@@ -5350,46 +5581,47 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             }
         };
 
-        let result_start = out_results.len();
-        let mut candidate_vids = Vec::new();
+        let mut versions = if is_tikv && check_vm {
+            let vids: Vec<_> = postings
+                .iter()
+                .flatten()
+                .flat_map(|posting| posting.chunks_exact(vec_info_size))
+                .map(|chunk| parse_entry(chunk, vec_data_size).0)
+                .collect();
+            self.inner
+                .checked_versions(&vids, ws.version_read_policy)?
+                .into_iter()
+        } else {
+            Vec::new().into_iter()
+        };
 
         for posting_opt in postings {
             let Some(posting_bytes) = posting_opt else {
                 continue;
             };
             for chunk in posting_bytes.chunks_exact(vec_info_size) {
-                let (vid, _, vec_bytes) = parse_entry(chunk, vec_data_size);
+                let (vid, entry_ver, vec_bytes) = parse_entry(chunk, vec_data_size);
                 if vid < 0 || vid >= max_id {
                     return Err(ErrorCode::KeyOverFlow);
                 }
-                if !is_tikv && self.inner.version_map.deleted_with_policy(vid, ws.version_read_policy) {
-                    continue;
-                }
-                if ws.check_and_set(vid) {
+                if is_tikv && check_vm {
+                    let current = versions.next().ok_or(ErrorCode::DiskIOFail)?;
+                    if self.inner.tikv_vm.is_none() {
+                        if ws.check_and_set(vid) || current == VERSION_DELETED {
+                            continue;
+                        }
+                    } else if current == VERSION_DELETED || current != entry_ver || ws.check_and_set(vid) {
+                        continue;
+                    }
+                } else if (!is_tikv && self.inner.version_map.deleted_with_policy(vid, ws.version_read_policy))
+                    || ws.check_and_set(vid)
+                {
                     continue;
                 }
 
                 let dist = eval_dist(eval_target, vec_bytes);
                 out_results.push(BasicResult::new(vid, dist));
-                if is_tikv && check_vm {
-                    candidate_vids.push(vid);
-                }
             }
-        }
-
-        if is_tikv && check_vm && !candidate_vids.is_empty() {
-            let contains = self.contain_samples(&candidate_vids, ws.version_read_policy);
-            let mut write_idx = result_start;
-            for read_idx in result_start..out_results.len() {
-                let ver_idx = read_idx - result_start;
-                if contains.get(ver_idx).copied().unwrap_or(0) != 0 {
-                    if write_idx != read_idx {
-                        out_results[write_idx] = out_results[read_idx].clone();
-                    }
-                    write_idx += 1;
-                }
-            }
-            out_results.truncate(write_idx);
         }
 
         Ok(())
@@ -5414,7 +5646,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         let db_ks = self.inner.db_keys(&ws.posting_ids);
         let mut last_err = ErrorCode::Undefined;
         for _ in 0..2 {
-            match self.inner.baseline_db.multi_get(&db_ks, self.inner.io_timeout()) {
+            match self.inner.db().multi_get(&db_ks, self.inner.io_timeout()) {
                 Ok(postings) => {
                     if ws.page_buffers.len() < postings.len() {
                         ws.page_buffers.resize_with(postings.len(), Vec::new);
@@ -5468,8 +5700,9 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         while !found_result && ws.pi < ws.posting_ids.len() {
             if let Some(head) = head_results.results.get(ws.ri) {
                 if head.vid != -1 && ws.ri <= ws.pi {
+                    let live = self.inner.checked_version(head.vid)? != VERSION_DELETED;
                     ws.ri += 1;
-                    if !self.inner.version_map.deleted(head.vid) && !ws.check_and_set(head.vid) {
+                    if live && !ws.check_and_set(head.vid) {
                         let passes = match &ws.filter_func {
                             Some(f) => {
                                 let m = self
@@ -5496,8 +5729,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                 .map_or(0, |b| b.len() / vec_info_size);
             while ws.offset < vec_num {
                 let idx = ws.offset;
-                ws.offset += 1;
-                let (vid, _, dist) = {
+                let (vid, ver, dist) = {
                     let buf = &ws.page_buffers[ws.pi];
                     let chunk = &buf[idx * vec_info_size..(idx + 1) * vec_info_size];
                     let (vid, ver, vec_bytes) = parse_entry(chunk, vec_data_size);
@@ -5507,7 +5739,9 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                     let d = eval_dist(eval_target, vec_bytes);
                     (vid, ver, d)
                 };
-                if self.inner.version_map.deleted(vid) {
+                let current = self.inner.checked_version(vid)?;
+                ws.offset += 1;
+                if current == VERSION_DELETED || (self.inner.is_distributed_vm && current != ver) {
                     continue;
                 }
                 if ws.check_and_set(vid) {
@@ -5540,8 +5774,9 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             if head.vid == -1 {
                 break;
             }
+            let live = self.inner.checked_version(head.vid)? != VERSION_DELETED;
             ws.ri += 1;
-            if !self.inner.version_map.deleted(head.vid) && !ws.check_and_set(head.vid) {
+            if live && !ws.check_and_set(head.vid) {
                 let passes = match &ws.filter_func {
                     Some(f) => {
                         let m = self
@@ -6378,14 +6613,17 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             if opts.storage == Storage::FILEIO {
                 let _ = self.inner.db().checkpoint(&opts.index_directory);
             }
-        } else if self.inner.is_distributed_vm {
-            let _ = self.inner.version_map.save_to_file(Path::new(""));
+        } else if self.inner.is_distributed_vm
+            && self.inner.version_map.save_to_file(Path::new("")).is_err()
+        {
+            return false;
         }
 
         true
     }
 
     fn refine_index(&self) -> SptagResult<()> {
+        let _binding = self.inner.binding.read_recursive();
         let vec_info_size = self.inner.vec_info_size();
         let vec_data_size = self.inner.vec_data_size();
         let merge_thresh = self.inner.merge_threshold.load(Ordering::Acquire).max(0) as usize;
@@ -6409,41 +6647,51 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                 }
                 let lock_arc = self.inner.rw_locks.get(gid);
                 let _wg = lock_arc.write();
+                if self.inner.remote_lease_table.is_locked(FineGrainedRWLock::slot_of(gid)) {
+                    return Err(ErrorCode::KeyConflict);
+                }
                 let Some(posting) = self.inner.db().get(self.inner.db_key(gid), timeout)? else {
                     continue;
                 };
+                self.inner.validate_maintenance_posting(gid, &posting)?;
 
                 let mut compacted = Vec::with_capacity(posting.len());
                 let mut vec_count = 0usize;
                 let mut head_vec_opt: Option<Vec<u8>> = None;
+                let mut head_ver = def_ver;
                 let mut has_head = false;
 
                 for chunk in posting.chunks_exact(vec_info_size) {
                     let (vid, ver, vec_slice) = parse_entry(chunk, vec_data_size);
                     if vid == gid {
                         head_vec_opt = Some(vec_slice.to_vec());
+                        if self.inner.is_distributed_vm {
+                            head_ver = ver;
+                        }
                     }
-                    if self.inner.version_map.deleted(vid)
-                        || self.inner.version_map.get_version(vid) != ver
-                    {
+                    if !self.inner.is_live_entry(vid, ver)? {
                         continue;
                     }
                     if vid == gid {
                         has_head = true;
                     }
-                    let mut entry = chunk.to_vec();
-                    entry[VID_BYTES] = def_ver;
-                    compacted.extend_from_slice(&entry);
+                    compacted.extend_from_slice(chunk);
+                    if !self.inner.is_distributed_vm {
+                        compacted[vec_count * vec_info_size + VID_BYTES] = def_ver;
+                    }
                     vec_count += 1;
                 }
 
                 if head_vec_opt.is_none() {
                     head_vec_opt = self.inner.get_head_stored_vector(gid);
+                    if self.inner.is_distributed_vm {
+                        head_ver = self.inner.checked_version(gid)?;
+                    }
                 }
                 if !has_head {
                     if let Some(ref hvec) = head_vec_opt {
                         let mut h_entry = vec![0u8; vec_info_size];
-                        serialize_entry(&mut h_entry, gid, def_ver, hvec);
+                        serialize_entry(&mut h_entry, gid, head_ver, hvec);
                         compacted.extend_from_slice(&h_entry);
                         vec_count += 1;
                     }
@@ -6460,10 +6708,13 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                 )?;
             }
 
-            let contained = self.inner.version_map.get_contained_ids()?;
-            for id in contained {
-                if !self.inner.version_map.deleted(id) {
-                    self.inner.version_map.set_version(id, def_ver);
+            // A distributed refinement cannot renumber other owners' postings.
+            if !self.inner.is_distributed_vm {
+                let contained = self.inner.version_map.get_contained_ids()?;
+                for id in contained {
+                    if !self.inner.version_map.deleted(id) {
+                        self.inner.version_map.set_version(id, def_ver);
+                    }
                 }
             }
 
@@ -6586,24 +6837,23 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         let vec_info_size = self.inner.vec_info_size();
         let def_ver = self.inner.version_map.default_version();
 
-        // Advance `TikvVersionMap` layer-0 count monotonically via CAS (`vc:0` + `vm:0`).
-        if self.inner.is_distributed_vm && self.inner.layer == 0 {
+        // Publish the bound before any posting containing a new VID can be observed.
+        if let Some(tvm) = &self.inner.tikv_vm {
             let max_assigned = if let Some(slice) = ids {
+                if slice.len() != count as usize || slice.iter().any(|&id| id < 0) {
+                    return Err(ErrorCode::KeyOverFlow);
+                }
                 slice.iter().copied().max().unwrap_or(begin)
             } else {
-                begin + (count - 1) * vid_stride
+                (count - 1)
+                    .checked_mul(vid_stride)
+                    .and_then(|offset| begin.checked_add(offset))
+                    .ok_or(ErrorCode::KeyOverFlow)?
             };
-            let needed_end = max_assigned + 1;
-            if let Some(ref tvm) = self.inner.tikv_vm {
-                tvm.advance_count_to(needed_end)?;
-            } else {
-                let cur_cnt = self.inner.version_map.count();
-                if needed_end > cur_cnt {
-                    self.inner
-                        .version_map
-                        .add_batch(needed_end - cur_cnt, false)?;
-                }
+            if max_assigned < 0 || max_assigned >= opts.max_id {
+                return Err(ErrorCode::KeyOverFlow);
             }
+            tvm.advance_count_to(max_assigned + 1)?;
         }
 
         let wal_opt = if opts.enable_wal {
@@ -6621,7 +6871,17 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             } else {
                 begin + v * vid_stride
             };
-            let ver = if ids.is_some() {
+            let ver = if let Some(vm) = &self.inner.tikv_vm {
+                let cur_v = vm.try_get_version(vid)?;
+                if cur_v != VERSION_DELETED {
+                    cur_v
+                } else if ids.is_some() {
+                    return Err(ErrorCode::VectorNotFound);
+                } else {
+                    vm.try_set_version(vid, def_ver)?;
+                    def_ver
+                }
+            } else if ids.is_some() {
                 let cur_v = self.inner.version_map.get_version(vid);
                 if cur_v == VERSION_DELETED {
                     return Err(ErrorCode::Fail);
@@ -6657,7 +6917,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             let (_, selections) =
                 self.inner
                     .rng_selection_with_raw(ws, stored_vec, assign_raw_opt, -1)?;
-            if selections.is_empty() && !opts.allow_zero_replica {
+            if selections.is_empty() && (worker_opt.is_some() || !opts.allow_zero_replica) {
                 return Err(ErrorCode::Fail);
             }
 
@@ -6702,12 +6962,22 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
 
     fn delete_index(&self, id: SizeType) -> SptagResult<()> {
         let opts = self.inner.parent.options_ref();
-        if opts.enable_wal {
-            if let Some(wal) = self.inner.wal.read().clone() {
-                wal.put_assignment(&id.to_le_bytes())?;
-                wal.db().force_compaction();
+        let log_delete = || {
+            if opts.enable_wal {
+                if let Some(wal) = self.inner.wal.read().clone() {
+                    wal.put_assignment(&id.to_le_bytes())?;
+                    wal.db().force_compaction();
+                }
             }
+            Ok(())
+        };
+        if let Some(vm) = &self.inner.tikv_vm {
+            if id >= opts.max_id {
+                return Err(ErrorCode::VectorNotFound);
+            }
+            return vm.try_delete_with(id, log_delete);
         }
+        log_delete()?;
         if self.inner.version_map.delete(id) {
             Ok(())
         } else {
@@ -6717,6 +6987,12 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
 
     fn reset_index(&self, id: SizeType) -> SptagResult<()> {
         let def_ver = self.inner.version_map.default_version();
+        if let Some(vm) = &self.inner.tikv_vm {
+            if id < 0 || id >= vm.durable_count()? {
+                return Err(ErrorCode::VectorNotFound);
+            }
+            return vm.try_set_version(id, def_ver);
+        }
         self.inner.version_map.set_version(id, def_ver);
         Ok(())
     }
@@ -6733,30 +7009,15 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         if idx < 0 {
             return false;
         }
+        if self.inner.is_distributed_vm {
+            return self.inner.checked_version(idx).is_ok_and(|v| v != VERSION_DELETED);
+        }
         !self.inner.version_map.deleted_with_policy(idx, policy)
     }
 
     fn contain_samples(&self, ids: &[SizeType], policy: VersionReadPolicy) -> Vec<u8> {
-        let mut contains = vec![0u8; ids.len()];
-        if ids.is_empty() {
-            return contains;
-        }
-        let mut valid_ids = Vec::with_capacity(ids.len());
-        let mut valid_indices = Vec::with_capacity(ids.len());
-        for (i, &id) in ids.iter().enumerate() {
-            if id >= 0 {
-                valid_ids.push(id);
-                valid_indices.push(i);
-            }
-        }
-        if valid_ids.is_empty() {
-            return contains;
-        }
-        let versions = self.inner.version_map.batch_get_versions(&valid_ids, policy);
-        for (idx_pos, ver) in valid_indices.into_iter().zip(versions.into_iter()) {
-            contains[idx_pos] = u8::from(ver != VERSION_DELETED);
-        }
-        contains
+        self.try_contain_samples(ids, policy)
+            .unwrap_or_else(|_| vec![0; ids.len()])
     }
 
     fn get_num_deleted(&self) -> SizeType {
@@ -6810,7 +7071,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         }
         let Some(posting) = self
             .inner
-            .baseline_db
+            .db()
             .get(self.inner.db_key(posting_id), self.inner.io_timeout())?
         else {
             return Err(ErrorCode::KeyNotFound);
@@ -6838,7 +7099,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             self.inner.db().put(db_k, posting, timeout)?;
             Ok(())
         } else {
-            let data = self.inner.baseline_db.get(db_k, timeout)?.unwrap_or_default();
+            let data = self.inner.db().get(db_k, timeout)?.unwrap_or_default();
             *posting = data;
             Ok(())
         }

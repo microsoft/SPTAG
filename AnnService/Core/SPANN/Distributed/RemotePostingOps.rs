@@ -57,6 +57,7 @@ pub struct RemotePostingOps {
     net: RwLock<Option<Weak<dyn PeerNetwork>>>,
     layers: RwLock<Vec<LayerCallbacks>>,
     batch_wal: RwLock<Option<Arc<BatchAppendWAL>>>,
+    wal_admission: RwLock<()>,
     grant_epoch: AtomicU32,
 
     rpc_chunk_size: AtomicI32,
@@ -87,12 +88,13 @@ impl RemotePostingOps {
             net: RwLock::new(None),
             layers: RwLock::new(Vec::new()),
             batch_wal: RwLock::new(None),
+            wal_admission: RwLock::new(()),
             grant_epoch: AtomicU32::new(0),
             rpc_chunk_size: AtomicI32::new(4096),
             rpc_retry: AtomicI32::new(3),
             rpc_timeout_sec: AtomicI32::new(30),
             next_resource_id: AtomicU32::new(1),
-            next_wal_batch_id: AtomicU64::new(1),
+            next_wal_batch_id: AtomicU64::new(rand::random::<u64>().max(1)),
             wal_pending_items: AtomicUsize::new(0),
             wal_pending_cap: AtomicUsize::new(262_144),
             pending_responses: Mutex::new(HashMap::new()),
@@ -457,6 +459,7 @@ impl RemotePostingOps {
             head_id,
             layer,
             token,
+            grant_epoch: self.grant_epoch(),
         };
         let body = req.encode();
         let conn_id = net.get_peer_connection(target_node);
@@ -606,28 +609,36 @@ impl RemotePostingOps {
 
     // ---- Crash Recovery ----
 
-    pub fn recover_pending_batches(self: &Arc<Self>) {
+    pub fn recover_pending_batches(self: &Arc<Self>) -> SptagResult<()> {
         let Some(wal) = self.batch_append_wal() else {
-            return;
+            return Ok(());
         };
-        let Ok(entries) = wal.scan() else {
-            return;
-        };
-        for (batch_id, blob) in entries {
-            let Some(batch_req) = BatchRemoteAppendRequest::decode(&blob) else {
-                continue;
+        // Do not replay a live receiver between its WAL put and ACK. Release
+        // before callbacks, which may route to other receivers synchronously.
+        let entries = {
+            let Some(_idle) = self.wal_admission.try_write() else {
+                return Err(ErrorCode::KeyConflict);
             };
-            if !self.at_grant(&batch_req) {
-                continue;
+            wal.scan()?
+        };
+        let mut pending = false;
+        for (batch_id, blob) in entries {
+            let batch_req = BatchRemoteAppendRequest::decode(&blob).ok_or(ErrorCode::DiskIOFail)?;
+            if wal.epoch() != self.grant_epoch() || !self.at_grant(&batch_req) {
+                return Err(ErrorCode::KeyConflict);
             }
             let total = batch_req.items.len();
-            self.wal_pending_items.fetch_add(total, Ordering::Relaxed);
-            let (_, fail) = self.apply_batch_items(&batch_req);
-            if fail == 0 {
-                let _ = wal.delete(batch_id);
+            if total == 0 {
+                return Err(ErrorCode::DiskIOFail);
             }
+            self.wal_pending_items.fetch_add(total, Ordering::Relaxed);
+            let (succ, fail) = self.apply_batch_items(&batch_req);
             self.wal_pending_items.fetch_sub(total, Ordering::Relaxed);
+            if fail != 0 || succ as usize != total || !wal.delete(batch_id) {
+                pending = true;
+            }
         }
+        if pending { Err(ErrorCode::DiskIOFail) } else { Ok(()) }
     }
 
     // ---- Inbound Packet Handlers ----
@@ -663,6 +674,11 @@ impl RemotePostingOps {
         let layer = req.layer as usize;
         let (append_cb, fence_cb) = {
             let g = self.layers.read();
+            if req.grant_epoch != self.grant_epoch() {
+                drop(g);
+                send_reply(RemoteAppendStatus::Failed);
+                return;
+            }
             match g.get(layer) {
                 Some(slot) => (slot.append.clone(), slot.fence_validator.clone()),
                 None => (None, None),
@@ -712,35 +728,48 @@ impl RemotePostingOps {
         }
 
         let ops = Arc::clone(self);
-        let raw_body = packet.body;
-        thread::spawn(move || {
-            let total = batch_req.items.len();
-            let mut wal_batch_id = 0u64;
-            if let Some(wal) = ops.batch_append_wal() {
-                let cur_pending = ops.wal_pending_items.load(Ordering::Relaxed);
-                let cap = ops.wal_pending_cap.load(Ordering::Relaxed);
-                if cur_pending + total <= cap {
-                    let bid = ops.next_wal_batch_id.fetch_add(1, Ordering::Relaxed);
-                    if wal.put(bid, &raw_body) {
-                        wal_batch_id = bid;
-                        ops.wal_pending_items.fetch_add(total, Ordering::Relaxed);
-                    }
-                }
-            }
-
-            let (succ, fail) = ops.apply_batch_items(&batch_req);
-
-            if wal_batch_id != 0 {
-                if fail == 0 {
-                    if let Some(wal) = ops.batch_append_wal() {
-                        let _ = wal.delete(wal_batch_id);
-                    }
-                }
-                ops.wal_pending_items.fetch_sub(total, Ordering::Relaxed);
-            }
-
+        let total = batch_req.items.len();
+        let cap = self.wal_pending_cap.load(Ordering::Relaxed);
+        if total == 0 || self.wal_pending_items.fetch_update(
+            Ordering::AcqRel, Ordering::Acquire,
+            |n| n.checked_add(total).filter(|&next| next <= cap),
+        ).is_err() {
+            self.send_batch_append_response(conn_id, req_conn_hdr, res_id, 0, total.max(1) as u32);
+            return;
+        }
+        if let Err(e) = thread::Builder::new().spawn(move || {
+            let (succ, fail) = ops.apply_logged_batch(&batch_req, &packet.body);
+            ops.wal_pending_items.fetch_sub(total, Ordering::AcqRel);
             ops.send_batch_append_response(conn_id, req_conn_hdr, res_id, succ, fail);
-        });
+        }) {
+            tracing::error!(?e, "receiver admission failed");
+            self.wal_pending_items.fetch_sub(total, Ordering::AcqRel);
+            self.send_batch_append_response(conn_id, req_conn_hdr, res_id, 0, total as u32);
+        }
+    }
+
+    fn apply_logged_batch(&self, batch: &BatchRemoteAppendRequest, raw: &[u8]) -> (u32, u32) {
+        let _active = self.wal_admission.read();
+        let rejected = (0, batch.items.len().max(1) as u32);
+        let Some(wal) = self.batch_append_wal() else {
+            return if self.grant_epoch() == 0 && self.at_grant(batch) {
+                self.apply_batch_items(batch)
+            } else {
+                rejected
+            };
+        };
+        let bid = self.next_wal_batch_id.fetch_add(1, Ordering::Relaxed);
+        if wal.epoch() != self.grant_epoch() || !self.at_grant(batch)
+            || !wal.put(bid, raw) || !self.at_grant(batch)
+        {
+            return rejected;
+        }
+        let (succ, fail) = self.apply_batch_items(batch);
+        if fail == 0 && succ as usize == batch.items.len() && !wal.delete(bid) {
+            tracing::warn!(bid, "receiver WAL cleanup unconfirmed");
+            return rejected;
+        }
+        (succ, fail)
     }
 
     fn apply_batch_items(&self, batch_req: &BatchRemoteAppendRequest) -> (u32, u32) {
@@ -916,15 +945,16 @@ impl RemotePostingOps {
             send_reply(RemoteLockStatus::Denied, 0);
             return;
         };
-        if req.layer < 0 {
+        if req.layer < 0 || req.grant_epoch != self.grant_epoch() {
             send_reply(RemoteLockStatus::Denied, 0);
             return;
         }
-        let cb = self
-            .layers
-            .read()
-            .get(req.layer as usize)
-            .and_then(|s| s.remote_lock.clone());
+        let cb = {
+            let layers = self.layers.read();
+            layers.get(req.layer as usize)
+                .filter(|_| req.grant_epoch == self.grant_epoch())
+                .and_then(|s| s.remote_lock.clone())
+        };
         let Some(f) = cb else {
             send_reply(RemoteLockStatus::Denied, 0);
             return;
@@ -981,5 +1011,63 @@ impl RemotePostingOps {
 impl Drop for RemotePostingOps {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Core::SPANN::Distributed::{FaultAction, FaultController, FaultRule, FaultStorage};
+    use crate::Core::SPANN::MemoryKV;
+
+    #[test]
+    fn wal_failure_prevents_apply_and_partial_apply_retains_the_batch() {
+        let ctrl = FaultController::new();
+        let db = FaultStorage::new(Arc::new(MemoryKV::new()), ctrl.clone());
+        let wal = Arc::new(BatchAppendWAL::new(db, 0, 1));
+        let ops = RemotePostingOps::new();
+        ops.set_grant_epoch(1);
+        ops.set_batch_append_wal(Some(wal.clone()));
+        let applied = Arc::new(AtomicUsize::new(0));
+        let counter = applied.clone();
+        ops.set_batch_append_callback(
+            0,
+            Arc::new(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                (1, 1)
+            }),
+        );
+        let batch = BatchRemoteAppendRequest {
+            items: [7, 8]
+                .map(|head_id| RemoteAppendRequest {
+                    head_id,
+                    head_vec: vec![],
+                    append_num: 1,
+                    append_posting: vec![4],
+                    layer: 0,
+                    fencing_token: 0,
+                    grant_epoch: 1,
+                })
+                .to_vec(),
+        };
+        let raw = batch.encode();
+        ctrl.arm(FaultRule::one_shot(
+            "storage.cas.before",
+            -1,
+            1,
+            FaultAction::Fail,
+        ));
+        assert_eq!(ops.apply_logged_batch(&batch, &raw), (0, 2));
+        assert_eq!(applied.load(Ordering::SeqCst), 0);
+        assert!(ctrl.events().iter().any(|e| e.injected));
+        assert_eq!(ops.apply_logged_batch(&batch, &raw), (1, 1));
+        assert_eq!(wal.scan().unwrap()[0].1, raw);
+        ops.set_batch_append_callback(0, Arc::new(|_| (1, 0)));
+        assert!(ops.recover_pending_batches().is_err());
+        assert_eq!(wal.scan().unwrap()[0].1, raw);
+        ops.set_batch_append_callback(0, Arc::new(|_| (2, 0)));
+        ops.recover_pending_batches().unwrap();
+        assert!(wal.scan().unwrap().is_empty());
+        ops.shutdown();
     }
 }

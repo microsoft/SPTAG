@@ -626,17 +626,19 @@ pub struct RemoteLockRequest {
     pub head_id: SizeType,
     pub layer: i32,
     pub token: u64,
+    pub grant_epoch: u32,
 }
 
 impl RemoteLockRequest {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(21);
+        let mut out = Vec::with_capacity(25);
         let _ = out.write_u16::<LittleEndian>(1);
-        let _ = out.write_u16::<LittleEndian>(2);
+        let _ = out.write_u16::<LittleEndian>(3);
         out.push(self.op as u8);
         out.extend_from_slice(&self.head_id.to_le_bytes());
         let _ = out.write_i32::<LittleEndian>(self.layer);
         let _ = out.write_u64::<LittleEndian>(self.token);
+        let _ = out.write_u32::<LittleEndian>(self.grant_epoch);
         out
     }
 
@@ -665,12 +667,11 @@ impl RemoteLockRequest {
         } else {
             0
         };
-        Some(Self {
-            op,
-            head_id,
-            layer,
-            token,
-        })
+        let grant_epoch = if mirror >= 3 { cur.read_u32::<LittleEndian>().ok()? } else { 0 };
+        if mirror > 3 || cur.position() as usize != bytes.len() {
+            return None;
+        }
+        Some(Self { op, head_id, layer, token, grant_epoch })
     }
 }
 

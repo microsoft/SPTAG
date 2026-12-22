@@ -776,6 +776,7 @@ struct WorkerInner {
     config_vnodes: i32,
     node_stores: Vec<String>,
     bound_epoch: AtomicU32,
+    rebinding: AtomicBool,
     dispatcher_view_received: AtomicBool,
     authority: RwLock<Option<Arc<MembershipLease>>>,
     leased_io: RwLock<Option<Arc<LeaseGuardedPostingIO>>>,
@@ -900,6 +901,7 @@ impl WorkerNode {
                 config_vnodes: vnode_count.max(1),
                 node_stores: store_addrs,
                 bound_epoch: AtomicU32::new(0),
+                rebinding: AtomicBool::new(false),
                 dispatcher_view_received: AtomicBool::new(false),
                 authority: RwLock::new(None),
                 leased_io: RwLock::new(None),
@@ -1083,6 +1085,15 @@ impl WorkerNode {
         backing: Arc<dyn KeyValueIO>,
         base_key: SizeType,
     ) -> SptagResult<Arc<dyn KeyValueIO>> {
+        self.bind_layer(backing, base_key, 0)
+    }
+
+    pub(crate) fn bind_layer(
+        &self,
+        backing: Arc<dyn KeyValueIO>,
+        base_key: SizeType,
+        layer: usize,
+    ) -> SptagResult<Arc<dyn KeyValueIO>> {
         let _guard = self.inner.bind_mutex.lock();
         let authority = match self.inner.authority.read().clone() {
             Some(a) => a,
@@ -1117,18 +1128,17 @@ impl WorkerNode {
                         break;
                     }
                     if !r.active {
-                        match authority.wait_and_activate_epoch(r.epoch, deadline) {
-                            Ok(()) | Err(ErrorCode::KeyConflict) => continue,
-                            Err(_) => break,
-                        }
+                        return Err(ErrorCode::KeyConflict);
                     }
                     self.inner.core.update_peer_address_table(&r.slots);
-                    let io = Arc::new(LeaseGuardedPostingIO::new(
+                    let io = Arc::new(LeaseGuardedPostingIO::for_layer(
                         Arc::clone(&backing),
                         Arc::clone(&authority),
                         &r,
                         idx,
                         base_key,
+                        layer,
+                        if layer == 0 { None } else { Some(self.inner.leased_io.read().clone().ok_or(ErrorCode::KeyConflict)?) },
                     )?);
                     self.inner.bound_epoch.store(r.epoch, Ordering::Release);
                     self.inner
@@ -1136,7 +1146,9 @@ impl WorkerNode {
                         .set_hash_ring(MembershipLease::build_ring(&r));
                     self.inner.remote_ops.set_grant_epoch(r.epoch);
                     *self.inner.authority.write() = Some(Arc::clone(&authority));
-                    *self.inner.leased_io.write() = Some(Arc::clone(&io));
+                    if layer == 0 {
+                        *self.inner.leased_io.write() = Some(Arc::clone(&io));
+                    }
                     return Ok(io);
                 }
                 Err(_) => break,
@@ -1161,12 +1173,12 @@ impl WorkerNode {
     /// Returns `true` when this worker holds an active, non-revoked slot lease (or is running
     /// in static non-leased mode without a bound `LeaseGuardedPostingIO`).
     pub fn has_healthy_grant(&self) -> bool {
-        if !self.is_enabled() {
+        if !self.is_enabled() || self.inner.rebinding.load(Ordering::Acquire) {
             return false;
         }
         match self.inner.leased_io.read().as_ref() {
             Some(io) => io.has_write_grant(),
-            None => true,
+            None => self.authority().is_none(),
         }
     }
 
@@ -1200,7 +1212,7 @@ impl WorkerNode {
         }
 
         let _guard = self.inner.bind_mutex.lock();
-        if self.grant_epoch() >= r.epoch {
+        if self.grant_epoch() >= r.epoch || self.inner.rebinding.swap(true, Ordering::AcqRel) {
             return false;
         }
         if let Some(old_io) = self.inner.leased_io.write().take() {
@@ -1212,6 +1224,16 @@ impl WorkerNode {
             .dispatcher_view_received
             .store(false, Ordering::Release);
         true
+    }
+
+    pub fn finish_rebind(&self, success: bool) {
+        if !success {
+            if let Some(io) = self.inner.leased_io.write().take() {
+                io.shut_down();
+            }
+            self.inner.bound_epoch.store(0, Ordering::Release);
+        }
+        self.inner.rebinding.store(false, Ordering::Release);
     }
 
     #[inline]
@@ -1373,8 +1395,12 @@ impl WorkerNode {
         self.inner.remote_ops.set_batch_append_wal(wal);
     }
 
-    pub fn recover_pending_batch_append_wal(&self) {
-        self.inner.remote_ops.recover_pending_batches();
+    pub(crate) fn batch_append_wal(&self) -> Option<Arc<BatchAppendWAL>> {
+        self.inner.remote_ops.batch_append_wal()
+    }
+
+    pub fn recover_pending_batch_append_wal(&self) -> SptagResult<()> {
+        self.inner.remote_ops.recover_pending_batches()
     }
 
     pub fn set_rpc_timeout_sec(&self, sec: i32) {

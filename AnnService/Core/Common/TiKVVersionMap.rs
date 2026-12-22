@@ -9,11 +9,10 @@ use crate::Core::{
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-const METADATA_FLUSH_INTERVAL: i64 = 65_536;
 const WRITE_STRIPES: usize = 1024;
 const BATCH_CHUNK_SIZE: usize = 4096;
 const MAX_CAS_CONFLICTS: usize = 256;
@@ -22,7 +21,8 @@ const MAX_TIMEOUT: Duration = Duration::from_secs(60);
 /// TiKV-backed distributed `IVersionMap` storing per-VID version bytes and a layer count key.
 ///
 /// Key schema (before `TikvIo`'s `{key_prefix}_` namespace prefix):
-/// - `vc:{layer}` -> `SizeType` little-endian vector count
+/// - `vi:{layer}` -> initial count, `vc:{layer}` -> published count
+/// - `vm:{layer}` -> highest reserved VID (may be ahead of `vc - 1`)
 /// - `v:{layer}:{vid:010}` -> `u8` version byte for one VID
 pub struct TikvVersionMap {
     db: Arc<dyn KeyValueIO>,
@@ -32,8 +32,6 @@ pub struct TikvVersionMap {
     initial_count: AtomicI64,
     deleted: AtomicI64,
     default_version: AtomicU8,
-    metadata_dirty: AtomicBool,
-    last_persisted_count: AtomicI64,
     metadata_lock: Mutex<()>,
     write_stripes: Box<[Mutex<()>]>,
 }
@@ -53,8 +51,6 @@ impl TikvVersionMap {
             deleted: AtomicI64::new(0),
             // Commit bbb454c: default alive slot version is VERSION_UNINIT (0xff).
             default_version: AtomicU8::new(VERSION_UNINIT),
-            metadata_dirty: AtomicBool::new(false),
-            last_persisted_count: AtomicI64::new(0),
             metadata_lock: Mutex::new(()),
             write_stripes: stripes.into_boxed_slice(),
         }
@@ -128,56 +124,101 @@ impl TikvVersionMap {
 
     fn put_byte(&self, key: &str, val: u8) -> SptagResult<()> {
         self.db.put_str(key, std::slice::from_ref(&val), MAX_TIMEOUT)
+            .map_err(|_| ErrorCode::DiskIOFail)
     }
 
     fn put_size_type(&self, key: &str, val: SizeType) -> SptagResult<()> {
         self.db.put_str(key, &val.to_le_bytes(), MAX_TIMEOUT)
     }
 
-    /// Reads one version byte; missing/empty maps to `layer_default_version()`,
-    /// and TiKV read failure fails closed (`Err`) while returning `VERSION_DELETED`.
-    fn read_byte(&self, key: &str) -> Result<u8, ()> {
-        match self.db.get_str(key, MAX_TIMEOUT) {
-            Ok(Some(data)) => {
-                let v = data
-                    .first()
-                    .copied()
-                    .unwrap_or_else(|| self.layer_default_version());
-                Ok(v)
-            }
-            Ok(None) => Ok(self.layer_default_version()),
-            Err(_) => Err(()),
+    fn decode_version(&self, data: Option<&[u8]>) -> SptagResult<u8> {
+        match data {
+            None => Ok(self.layer_default_version()),
+            Some(&[v]) if v <= VERSION_MASK || v == VERSION_DELETED || v == VERSION_UNINIT => Ok(v),
+            _ => Err(ErrorCode::DiskIOFail),
         }
     }
 
-    #[inline]
-    fn read_version_byte(&self, vid: SizeType) -> u8 {
-        self.read_byte(&self.version_key(vid))
-            .unwrap_or(VERSION_DELETED)
-    }
-
-    /// Reads `(effective_byte, not_exist, raw_existing_value)` for atomic CAS in `inc_version`.
-    fn read_version_entry(&self, vid: SizeType) -> Result<(u8, bool, Vec<u8>), ()> {
-        match self.db.get_str(&self.version_key(vid), MAX_TIMEOUT) {
-            Ok(Some(data)) => {
-                let eff = data
-                    .first()
-                    .copied()
-                    .unwrap_or_else(|| self.layer_default_version());
-                Ok((eff, false, data))
-            }
-            Ok(None) => Ok((self.layer_default_version(), true, Vec::new())),
-            Err(_) => Err(()),
+    /// Only an absent key has the layer default. Never use the infallible trait
+    /// accessors to decide which records to discard or overwrite.
+    pub(crate) fn try_get_version(&self, vid: SizeType) -> SptagResult<u8> {
+        if vid < 0 {
+            return Err(ErrorCode::KeyOverFlow);
         }
+        let data = self.db.get_str(&self.version_key(vid), MAX_TIMEOUT)
+            .map_err(|_| ErrorCode::DiskIOFail)?;
+        self.decode_version(data.as_deref())
     }
 
-    fn advance_monotonic_size_key(&self, key: &str, desired: SizeType) -> SptagResult<SizeType> {
+    pub(crate) fn try_batch_get_versions(&self, vids: &[SizeType]) -> SptagResult<Vec<u8>> {
+        let mut versions = vec![VERSION_DELETED; vids.len()];
+        for (chunk, dst) in vids
+            .chunks(BATCH_CHUNK_SIZE)
+            .zip(versions.chunks_mut(BATCH_CHUNK_SIZE))
+        {
+            let keys: Vec<_> = chunk
+                .iter()
+                .filter(|&&v| v >= 0)
+                .map(|&v| self.version_key(v))
+                .collect();
+            if keys.is_empty() {
+                continue;
+            }
+            let values = self.db.multi_get_str(&keys, MAX_TIMEOUT)
+                .map_err(|_| ErrorCode::DiskIOFail)?;
+            if values.len() != keys.len() {
+                return Err(ErrorCode::DiskIOFail);
+            }
+            let valid = chunk.iter().zip(dst).filter(|(vid, _)| **vid >= 0);
+            for ((_, ver), value) in valid.zip(values) {
+                *ver = self.decode_version(value.as_deref())?;
+            }
+        }
+        Ok(versions)
+    }
+
+    fn read_size(&self, key: &str) -> SptagResult<SizeType> {
+        let raw = self.db.get_str(key, MAX_TIMEOUT)
+            .map_err(|_| ErrorCode::DiskIOFail)?.ok_or(ErrorCode::DiskIOFail)?;
+        Ok(SizeType::from_le_bytes(
+            raw.try_into().map_err(|_| ErrorCode::DiskIOFail)?,
+        ))
+    }
+
+    /// `vm` may include uncommitted reservations; `vc` is the published end.
+    /// Neither a stale local count nor an absent version key establishes that a VID exists.
+    fn durable_watermarks(&self) -> SptagResult<(SizeType, SizeType)> {
+        let count = self.read_size(&self.count_key())?;
+        let max_vid = self.read_size(&self.max_vid_key())?;
+        if count < 0 || max_vid < count - 1 || max_vid == SizeType::MAX {
+            return Err(ErrorCode::DiskIOFail);
+        }
+        Ok((count, max_vid))
+    }
+
+    pub(crate) fn durable_count(&self) -> SptagResult<SizeType> {
+        let (count, max_vid) = self.durable_watermarks()?;
+        self.max_vid.fetch_max(max_vid as i64, Ordering::Release);
+        self.count.fetch_max(count as i64, Ordering::Release);
+        Ok(count)
+    }
+
+    fn advance_monotonic_size_key(
+        &self,
+        key: &str,
+        desired: SizeType,
+        min_value: SizeType,
+        initialize: bool,
+    ) -> SptagResult<SizeType> {
         for _ in 0..32 {
             match self.db.get_str(key, MAX_TIMEOUT)? {
                 Some(raw) if raw.len() == std::mem::size_of::<SizeType>() => {
                     let mut b = [0u8; std::mem::size_of::<SizeType>()];
                     b.copy_from_slice(&raw);
                     let cur = SizeType::from_le_bytes(b);
+                    if cur < min_value || (min_value == -1 && cur == SizeType::MAX) {
+                        return Err(ErrorCode::DiskIOFail);
+                    }
                     if cur >= desired {
                         return Ok(cur);
                     }
@@ -189,7 +230,7 @@ impl TikvVersionMap {
                         return Ok(desired);
                     }
                 }
-                None => {
+                None if initialize => {
                     let next_bytes = desired.to_le_bytes();
                     let cas = self
                         .db
@@ -198,15 +239,7 @@ impl TikvVersionMap {
                         return Ok(desired);
                     }
                 }
-                Some(raw) => {
-                    let next_bytes = desired.to_le_bytes();
-                    let cas =
-                        self.db
-                            .compare_and_swap(key, &next_bytes, false, &raw, MAX_TIMEOUT)?;
-                    if cas.swapped {
-                        return Ok(desired);
-                    }
-                }
+                _ => return Err(ErrorCode::DiskIOFail),
             }
         }
         Err(ErrorCode::KeyConflict)
@@ -215,95 +248,60 @@ impl TikvVersionMap {
     /// Monotonically advances both local and TiKV `vc:{layer}` / `vm:{layer}` watermarks to at
     /// least `min_count` via atomic CAS, so concurrent distributed workers never roll `vc:0` backward.
     pub fn advance_count_to(&self, min_count: SizeType) -> SptagResult<()> {
-        if min_count <= 0 {
-            return Ok(());
-        }
-        let target = min_count as i64;
-        let mut cur = self.count.load(Ordering::Acquire);
-        while cur < target {
-            match self.count.compare_exchange_weak(
-                cur,
-                target,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
-        self.save_metadata()
+        let _guard = self.metadata_lock.lock();
+        self.persist_count(self.count().max(min_count), false)
     }
 
     fn save_metadata(&self) -> SptagResult<()> {
         let _guard = self.metadata_lock.lock();
-        let current = self.count.load(Ordering::Acquire).max(0) as SizeType;
-        let persisted_vc = self.advance_monotonic_size_key(&self.count_key(), current)?;
-        if (persisted_vc as i64) > self.count.load(Ordering::Acquire) {
-            self.count.store(persisted_vc as i64, Ordering::Release);
-        }
-        // Advance `vm:{layer}` monotonically via CAS so concurrent distributed VID reservations
-        // on `vm:0` are never rolled backward by a lagging local count flush.
-        let desired_max =
-            (persisted_vc as i64 - 1).max(self.max_vid.load(Ordering::Acquire));
-        if desired_max >= 0 {
-            if let Ok(persisted_vm) =
-                self.advance_monotonic_size_key(&self.max_vid_key(), desired_max as SizeType)
-            {
-                self.max_vid.store(persisted_vm as i64, Ordering::Release);
-            }
-        } else if desired_max == -1 {
-            let vm_key = self.max_vid_key();
-            if let Ok(None) = self.db.get_str(&vm_key, MAX_TIMEOUT) {
-                let neg1 = (-1 as SizeType).to_le_bytes();
-                let _ = self
-                    .db
-                    .compare_and_swap(&vm_key, &neg1, true, &[], MAX_TIMEOUT);
+        self.persist_count(self.count(), false)
+    }
+
+    // Called under metadata_lock. Reserve before publishing, and only then update the local view.
+    fn persist_count(&self, count: SizeType, initialize: bool) -> SptagResult<()> {
+        let mut max_vid =
+            self.advance_monotonic_size_key(&self.max_vid_key(), count - 1, -1, initialize)?;
+        let published = self.advance_monotonic_size_key(&self.count_key(), count, 0, initialize)?;
+        if published - 1 > max_vid {
+            // A concurrent publisher may have advanced both keys between our reads.
+            max_vid = self.read_size(&self.max_vid_key())?;
+            if published - 1 > max_vid || max_vid == SizeType::MAX {
+                return Err(ErrorCode::DiskIOFail);
             }
         }
-        self.last_persisted_count
-            .store(persisted_vc as i64, Ordering::Release);
-        self.metadata_dirty.store(false, Ordering::Release);
+        self.max_vid.fetch_max(max_vid as i64, Ordering::Release);
+        self.count.fetch_max(published as i64, Ordering::Release);
         Ok(())
     }
 
-    fn maybe_flush_metadata(&self) {
-        let current = self.count.load(Ordering::Acquire);
-        let last = self.last_persisted_count.load(Ordering::Acquire);
-        if current - last >= METADATA_FLUSH_INTERVAL {
-            let _ = self.save_metadata();
+    pub(crate) fn try_set_version(&self, vid: SizeType, version: u8) -> SptagResult<()> {
+        if vid >= self.count() {
+            self.advance_count_to(vid.checked_add(1).ok_or(ErrorCode::KeyOverFlow)?)?;
         }
-    }
-
-    fn ensure_count_at_least(&self, min_count: SizeType) {
-        let target = min_count as i64;
-        let mut cur = self.count.load(Ordering::Acquire);
-        let mut updated = false;
-        while cur < target {
-            match self.count.compare_exchange_weak(
-                cur,
-                target,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    updated = true;
-                    break;
-                }
-                Err(actual) => cur = actual,
-            }
-        }
-        if updated {
-            self.metadata_dirty.store(true, Ordering::Release);
-            self.maybe_flush_metadata();
-        }
-    }
-
-    fn write_version_byte(&self, vid: SizeType, new_val: u8) -> Option<u8> {
         let _lock = self.version_mutex(vid).lock();
-        let key = self.version_key(vid);
-        let old_val = self.read_byte(&key).ok()?;
-        self.put_byte(&key, new_val).ok()?;
-        Some(old_val)
+        let old_val = self.try_get_version(vid)?;
+        self.put_byte(&self.version_key(vid), version)?;
+        self.update_delete_count(old_val, version);
+        Ok(())
+    }
+
+    pub(crate) fn try_delete_with(
+        &self,
+        vid: SizeType,
+        before_write: impl FnOnce() -> SptagResult<()>,
+    ) -> SptagResult<()> {
+        if vid < 0 || vid >= self.durable_count()? {
+            return Err(ErrorCode::VectorNotFound);
+        }
+        let _lock = self.version_mutex(vid).lock();
+        let old_val = self.try_get_version(vid)?;
+        if old_val == VERSION_DELETED {
+            return Err(ErrorCode::VectorNotFound);
+        }
+        before_write()?;
+        self.put_byte(&self.version_key(vid), VERSION_DELETED)?;
+        self.update_delete_count(old_val, VERSION_DELETED);
+        Ok(())
     }
 
     #[inline]
@@ -330,6 +328,9 @@ impl TikvVersionMap {
 
             match self.db.multi_put_str(&keys, &values, MAX_TIMEOUT) {
                 Ok(ok_flags) => {
+                    if ok_flags.len() != keys.len() {
+                        return Err(ErrorCode::DiskIOFail);
+                    }
                     for (i, &ok) in ok_flags.iter().enumerate() {
                         if ok {
                             total_written += 1;
@@ -361,72 +362,33 @@ impl TikvVersionMap {
 
     pub fn load_metadata_from_tikv(&self) -> SptagResult<()> {
         let _guard = self.metadata_lock.lock();
-        let loaded_count_res = self.db.get_str(&self.count_key(), MAX_TIMEOUT)?;
-        let Some(raw_count) = loaded_count_res else {
-            self.count.store(0, Ordering::Release);
-            self.max_vid.store(-1, Ordering::Release);
-            self.initial_count.store(0, Ordering::Release);
-            self.deleted.store(0, Ordering::Release);
-            self.last_persisted_count.store(0, Ordering::Release);
-            self.metadata_dirty.store(false, Ordering::Release);
-            return Ok(());
-        };
-        if raw_count.len() < std::mem::size_of::<SizeType>() {
-            return Err(ErrorCode::Fail);
+        let (count, max_vid) = self.durable_watermarks()?;
+        let initial = self.read_size(&self.initial_count_key())?;
+        if initial < 0 || initial > count {
+            return Err(ErrorCode::DiskIOFail);
         }
-        let mut buf = [0u8; std::mem::size_of::<SizeType>()];
-        buf.copy_from_slice(&raw_count[..std::mem::size_of::<SizeType>()]);
-        let loaded_count = SizeType::from_le_bytes(buf);
-        let cnt = loaded_count.max(0) as i64;
-
-        // Read `vm:{layer}` strictly (fail closed on IO error so we never overwrite a durable
-        // distributed reservation watermark with `count - 1`).
-        let loaded_max = match self.db.get_str(&self.max_vid_key(), MAX_TIMEOUT)? {
-            Some(raw_vm) => {
-                if raw_vm.len() < std::mem::size_of::<SizeType>() {
-                    return Err(ErrorCode::Fail);
-                }
-                let mut vb = [0u8; std::mem::size_of::<SizeType>()];
-                vb.copy_from_slice(&raw_vm[..std::mem::size_of::<SizeType>()]);
-                SizeType::from_le_bytes(vb) as i64
-            }
-            None => cnt - 1,
-        };
-        let loaded_init = match self.db.get_str(&self.initial_count_key(), MAX_TIMEOUT)? {
-            Some(raw_vi) if raw_vi.len() >= std::mem::size_of::<SizeType>() => {
-                let mut ib = [0u8; std::mem::size_of::<SizeType>()];
-                ib.copy_from_slice(&raw_vi[..std::mem::size_of::<SizeType>()]);
-                SizeType::from_le_bytes(ib).max(0) as i64
-            }
-            _ => cnt,
-        };
-
-        let effective_cnt = cnt.max(loaded_max + 1);
-        self.count.store(effective_cnt, Ordering::Release);
-        self.max_vid.store(loaded_max, Ordering::Release);
-        self.initial_count.store(loaded_init, Ordering::Release);
-        let init_deleted = if self.layer != 0 { effective_cnt } else { 0 };
+        self.count.store(count as i64, Ordering::Release);
+        self.max_vid.store(max_vid as i64, Ordering::Release);
+        self.initial_count.store(initial as i64, Ordering::Release);
+        let init_deleted = if self.layer != 0 { count as i64 } else { 0 };
         self.deleted.store(init_deleted, Ordering::Release);
-        self.last_persisted_count
-            .store(effective_cnt, Ordering::Release);
-        self.metadata_dirty.store(false, Ordering::Release);
         Ok(())
     }
 }
 
 impl IVersionMap for TikvVersionMap {
     fn delete_all(&self) {
-        let cnt = self.count.load(Ordering::Acquire).max(0);
-        self.deleted.store(cnt, Ordering::Release);
-        let _ = self.save_metadata();
-
-        let mut start: i64 = 0;
-        while start < cnt {
-            let end = (start + BATCH_CHUNK_SIZE as i64).min(cnt);
-            let vids: Vec<SizeType> = (start..end).map(|v| v as SizeType).collect();
-            let _ = self.batch_put_uniform_byte(&vids, VERSION_DELETED);
-            start = end;
+        let Ok(cnt) = self.durable_count() else {
+            return;
+        };
+        for start in (0..cnt).step_by(BATCH_CHUNK_SIZE) {
+            let end = start.saturating_add(BATCH_CHUNK_SIZE as SizeType).min(cnt);
+            let vids: Vec<_> = (start..end).collect();
+            if self.batch_put_uniform_byte(&vids, VERSION_DELETED).is_err() {
+                return;
+            }
         }
+        self.deleted.store(cnt as i64, Ordering::Release);
     }
 
     fn count(&self) -> SizeType {
@@ -447,7 +409,7 @@ impl IVersionMap for TikvVersionMap {
         if key < 0 {
             return true;
         }
-        self.read_version_byte(key) == VERSION_DELETED
+        self.get_version(key) == VERSION_DELETED
     }
 
     fn deleted_with_policy(&self, key: SizeType, _policy: VersionReadPolicy) -> bool {
@@ -455,65 +417,27 @@ impl IVersionMap for TikvVersionMap {
     }
 
     fn delete(&self, key: SizeType) -> bool {
-        if key < 0 {
-            return false;
-        }
-        let Some(old_val) = self.write_version_byte(key, VERSION_DELETED) else {
-            return false;
-        };
-        if old_val == VERSION_DELETED {
-            return false;
-        }
-        self.update_delete_count(old_val, VERSION_DELETED);
-        true
+        self.try_delete_with(key, || Ok(())).is_ok()
     }
 
     fn get_contained_ids(&self) -> SptagResult<Vec<SizeType>> {
-        let cnt = self.count.load(Ordering::Acquire);
-        if cnt <= 0 {
-            return Ok(Vec::new());
-        }
-
+        let cnt = self.durable_count()?;
         let mut contained = Vec::new();
-        let mut result = Ok(());
-        let layer_default = self.layer_default_version();
-
-        let mut batch_start: i64 = 0;
-        while batch_start < cnt {
-            let batch_end = (batch_start + BATCH_CHUNK_SIZE as i64).min(cnt);
-            let keys: Vec<String> = (batch_start..batch_end)
-                .map(|v| self.version_key(v as SizeType))
-                .collect();
-
-            match self.db.multi_get_str(&keys, MAX_TIMEOUT) {
-                Ok(values) => {
-                    for (idx, vid) in (batch_start..batch_end).enumerate() {
-                        let ver = values
-                            .get(idx)
-                            .and_then(|v| v.as_ref())
-                            .and_then(|b| b.first().copied())
-                            .unwrap_or(layer_default);
-                        if ver != VERSION_DELETED {
-                            contained.push(vid as SizeType);
-                        }
-                    }
-                }
-                Err(_) => {
-                    // Fail-closed for this batch range matching TiKVVersionMap.h.
-                    result = Err(ErrorCode::Fail);
+        for start in (0..cnt).step_by(BATCH_CHUNK_SIZE) {
+            let end = start.saturating_add(BATCH_CHUNK_SIZE as SizeType).min(cnt);
+            let vids: Vec<_> = (start..end).collect();
+            let versions = self.try_batch_get_versions(&vids)?;
+            for (vid, ver) in vids.into_iter().zip(versions) {
+                if ver != VERSION_DELETED {
+                    contained.push(vid);
                 }
             }
-            batch_start = batch_end;
         }
-
-        result.map(|()| contained)
+        Ok(contained)
     }
 
     fn get_version(&self, key: SizeType) -> u8 {
-        if key < 0 {
-            return VERSION_DELETED;
-        }
-        self.read_version_byte(key)
+        self.try_get_version(key).unwrap_or(VERSION_DELETED)
     }
 
     fn get_version_with_policy(&self, key: SizeType, _policy: VersionReadPolicy) -> u8 {
@@ -529,14 +453,7 @@ impl IVersionMap for TikvVersionMap {
     }
 
     fn set_version(&self, key: SizeType, version: u8) {
-        if key < 0 {
-            return;
-        }
-        let Some(old_val) = self.write_version_byte(key, version) else {
-            return;
-        };
-        self.ensure_count_at_least(key + 1);
-        self.update_delete_count(old_val, version);
+        let _ = self.try_set_version(key, version);
     }
 
     fn inc_version(&self, key: SizeType, expected_old: u8) -> Option<u8> {
@@ -544,9 +461,11 @@ impl IVersionMap for TikvVersionMap {
             return None;
         }
 
-        let (mut current, mut current_not_exist, mut expected_raw) =
-            self.read_version_entry(key).ok()?;
         let vkey = self.version_key(key);
+        let raw = self.db.get_str(&vkey, MAX_TIMEOUT).ok()?;
+        let mut current = self.decode_version(raw.as_deref()).ok()?;
+        let mut current_not_exist = raw.is_none();
+        let mut expected_raw = raw.unwrap_or_default();
 
         for _attempt in 0..MAX_CAS_CONFLICTS {
             if current == VERSION_DELETED {
@@ -584,11 +503,9 @@ impl IVersionMap for TikvVersionMap {
 
             // Re-evaluate returned actual_value on CAS conflict.
             current_not_exist = cas_res.actual_not_exist;
-            current = if cas_res.actual_not_exist || cas_res.actual_value.is_empty() {
-                self.layer_default_version()
-            } else {
-                cas_res.actual_value[0]
-            };
+            current = self
+                .decode_version((!current_not_exist).then_some(cas_res.actual_value.as_slice()))
+                .ok()?;
             expected_raw = if cas_res.actual_not_exist {
                 Vec::new()
             } else {
@@ -604,13 +521,12 @@ impl IVersionMap for TikvVersionMap {
             return Ok(());
         }
 
-        let (old_count, new_count) = {
-            let _guard = self.metadata_lock.lock();
-            let old_c = self.count.load(Ordering::Acquire).max(0);
-            let new_c = old_c + (num as i64);
-            self.count.store(new_c, Ordering::Release);
-            (old_c, new_c)
-        };
+        let _guard = self.metadata_lock.lock();
+        let old_count = self.count.load(Ordering::Acquire);
+        let new_count = old_count
+            .checked_add(num as i64)
+            .filter(|&n| n <= SizeType::MAX as i64)
+            .ok_or(ErrorCode::KeyOverFlow)?;
 
         let layer_default = self.layer_default_version();
         if deleted {
@@ -623,7 +539,6 @@ impl IVersionMap for TikvVersionMap {
                     start = end;
                 }
             }
-            self.deleted.fetch_add(num as i64, Ordering::Relaxed);
         } else if layer_default == VERSION_DELETED {
             let mut start = old_count;
             while start < new_count {
@@ -634,7 +549,10 @@ impl IVersionMap for TikvVersionMap {
             }
         }
 
-        self.save_metadata()?;
+        self.persist_count(new_count as SizeType, false)?;
+        if deleted {
+            self.deleted.fetch_add(num as i64, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -646,11 +564,10 @@ impl IVersionMap for TikvVersionMap {
         global_ids: Option<&[SizeType]>,
     ) -> SptagResult<()> {
         let sz = vector_size.max(0);
-        self.count.store(sz as i64, Ordering::Release);
-        self.max_vid.store((sz as i64) - 1, Ordering::Release);
+        let _guard = self.metadata_lock.lock();
+        self.put_size_type(&self.initial_count_key(), sz)?;
+        self.persist_count(sz, true)?;
         self.initial_count.store(sz as i64, Ordering::Release);
-        let _ = self.put_size_type(&self.initial_count_key(), sz);
-        let _ = self.put_size_type(&self.max_vid_key(), sz - 1);
 
         if self.layer > 0 {
             if let Some(ids) = global_ids {
@@ -665,7 +582,6 @@ impl IVersionMap for TikvVersionMap {
                     unique_alive.sort_unstable();
 
                     self.deleted.store(sz as i64, Ordering::Release);
-                    self.save_metadata()?;
 
                     let written = self.batch_put_uniform_byte(&unique_alive, 0x00)?;
                     self.deleted
@@ -677,7 +593,6 @@ impl IVersionMap for TikvVersionMap {
 
         let init_del = if self.layer != 0 { sz as i64 } else { 0 };
         self.deleted.store(init_del, Ordering::Release);
-        self.save_metadata()?;
         Ok(())
     }
 
@@ -708,37 +623,7 @@ impl IVersionMap for TikvVersionMap {
     }
 
     fn batch_get_versions(&self, vids: &[SizeType], _policy: VersionReadPolicy) -> Vec<u8> {
-        let mut versions = vec![VERSION_DELETED; vids.len()];
-        if vids.is_empty() {
-            return versions;
-        }
-
-        let mut valid_indices = Vec::with_capacity(vids.len());
-        let mut keys = Vec::with_capacity(vids.len());
-        for (i, &vid) in vids.iter().enumerate() {
-            if vid >= 0 {
-                valid_indices.push(i);
-                keys.push(self.version_key(vid));
-            }
-        }
-        if keys.is_empty() {
-            return versions;
-        }
-
-        // Fail-closed: if MultiGet fails, unresolved entries stay VERSION_DELETED (0xfe).
-        let Ok(values) = self.db.multi_get_str(&keys, MAX_TIMEOUT) else {
-            return versions;
-        };
-
-        let layer_default = self.layer_default_version();
-        for (k_idx, &orig_idx) in valid_indices.iter().enumerate() {
-            versions[orig_idx] = values
-                .get(k_idx)
-                .and_then(|v| v.as_ref())
-                .and_then(|b| b.first().copied())
-                .unwrap_or(layer_default);
-        }
-
-        versions
+        self.try_batch_get_versions(vids)
+            .unwrap_or_else(|_| vec![VERSION_DELETED; vids.len()])
     }
 }

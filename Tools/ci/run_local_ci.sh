@@ -33,7 +33,7 @@ Usage: ./Tools/ci/run_local_ci.sh [options]
 
 Options:
   --suite <name>         Suite to run: quick (default), all, docs, unit, dynamic-layer,
-                         distributed, distributed-containers,
+                         distributed, distributed-containers, distributed-tikv,
                          asan, tikv-mock, rabitq, record-sift10m, verify-sift10m, ab, sift
   --profile <name>       Benchmark profile name in Tools/ci/profiles/ (for --suite sift)
   --profile-file <path>  Custom benchmark profile JSON file (for --suite sift)
@@ -161,6 +161,7 @@ run_unit() {
     node Tools/quickstart.mjs target/release
   fi
   echo "=== [unit] Auto-discovering & running Rust unit tests ==="
+  cargo test --release --lib
   python3 Tools/ci/discover_tests.py --binary "$REPO_ROOT/target/release/SPTAGTest" \
     --mode unit --working-dir "$WORK_DIR/unit-cwd" --run
   echo "=== [unit] Running DedupCandidateTest visibility & max-heap suite ==="
@@ -199,10 +200,8 @@ run_rabitq() {
 }
 
 run_distributed() {
-  build_baseline
-  echo "=== [distributed] Running DistributedTest & DistributedFaultRecoveryTest ==="
-  cargo test --release --test DistributedTest -- --test-threads=1
-  cargo test --release --test DistributedFaultRecoveryTest -- --test-threads=1
+  RUSTFLAGS="${RUSTFLAGS:--D warnings}" cargo test --release --lib \
+    --test DistributedTest --test DistributedFaultRecoveryTest -- --test-threads=1
 }
 
 run_distributed_containers() {
@@ -358,6 +357,7 @@ case "$SUITE" in
   rabitq) run_rabitq ;;
   distributed) run_distributed ;;
   distributed-containers) run_distributed_containers ;;
+  distributed-tikv) bash Tools/ci/run_real_tikv_ci.sh ;;
   record-sift10m) run_record_sift10m ;;
   verify-sift10m) run_verify_sift10m ;;
   ab) run_ab ;;

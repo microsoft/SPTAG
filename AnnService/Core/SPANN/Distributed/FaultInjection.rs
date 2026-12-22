@@ -660,6 +660,20 @@ impl KeyValueIO for FaultStorage {
         })
     }
 
+    fn commit_posting(
+        &self,
+        control: &dyn KeyValueIO,
+        head: SizeType,
+        record: &str,
+        expected: Option<&[u8]>,
+        next: &[u8],
+        timeout: Duration,
+    ) -> SptagResult<CasResult> {
+        self.invoke("cas-posting", head as i64, || {
+            self.inner.commit_posting(control, head, record, expected, next, timeout)
+        })
+    }
+
     fn merge(&self, key: SizeType, value: &[u8], timeout: Duration) -> SptagResult<usize> {
         self.invoke("merge", key as i64, || self.inner.merge(key, value, timeout))
     }

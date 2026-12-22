@@ -1427,7 +1427,7 @@ fn test_tikv_distributed_version_map_bbb454c_0xff_cas_overflow_split_and_multich
         }
 
         // Insert 220 more vectors so postings exceed `hard_byte_limit`, forcing `MergeWithCAS`
-        // `ErrorCode::PostingOverFlow` -> synchronous/async `Split` + `CollectReAssign` (`0xff -> 0x00` CAS)!
+        // `ErrorCode::PostingOverFlow` -> synchronous/async `Split` + additive `CollectReAssign`.
         for chunk_start in (initial_n..total_n).step_by(25) {
             let chunk_end = (chunk_start + 25).min(total_n);
             let cnt = chunk_end - chunk_start;
@@ -1453,20 +1453,23 @@ fn test_tikv_distributed_version_map_bbb454c_0xff_cas_overflow_split_and_multich
         );
         assert!(
             cluster.state.cas_calls.load(Ordering::Relaxed) > 0,
-            "expected RawCAS calls from MergeWithCAS and TikvVersionMap::inc_version"
+            "expected RawCAS calls from MergeWithCAS"
         );
 
-        // Verify that any reassigned vector transitioned from `0xff` -> `0x00` (or `0x01..`) in TiKV!
-        let transitioned_count = (0..total_n as SizeType)
-            .filter(|&vid| {
-                let v = vm.get_version(vid);
-                v != VERSION_UNINIT && v != VERSION_DELETED
-            })
-            .count();
-        assert!(
-            transitioned_count > 0,
-            "expected reassigned vectors to transition from 0xff -> 0x00 via TiKV CAS"
-        );
+        // Reassign may add copies, but must keep a live path for every original payload.
+        let heads = dyn_s.parent().get_head_index_mapping(1).unwrap();
+        let mut reachable = HashSet::new();
+        for posting in dyn_s.db().multi_get(&heads, Duration::from_secs(5)).unwrap() {
+            let posting = posting.expect("live head has a posting");
+            for entry in posting.chunks_exact(vec_info_size) {
+                let n = std::mem::size_of::<SizeType>();
+                let id = SizeType::from_le_bytes(entry[..n].try_into().unwrap()) as usize;
+                assert_eq!(entry[n], VERSION_UNINIT);
+                assert_eq!(&entry[n+1..], bytemuck::cast_slice::<f32, u8>(&all_vecs[id*dim..(id+1)*dim]));
+                reachable.insert(id);
+            }
+        }
+        assert_eq!(reachable.len(), total_n);
 
         // Delete 25 vectors and verify `BatchGetVersions` post-heap filtering removes all of them!
         let mut deleted_set = HashSet::new();

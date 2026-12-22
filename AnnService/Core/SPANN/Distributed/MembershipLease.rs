@@ -5,9 +5,8 @@
 //! - Cluster roster lives in `membership/v1/roster` (`SPTAG-LEASE1`).
 //! - Active workers renew `membership/v1/lease/<epoch>/<slot>` (`SPTAG-SLOT1`)
 //!   using monotonic `std::time::Instant` bounds (`renew_start + lease_ttl`).
-//! - Posting reads (`get`, `multi_get`) pass straight through to the backing
-//!   `KeyValueIO` with zero extra RPCs, preserving full `RawBatchGet` and
-//!   `MultiChunkPosting` throughput.
+//! - Leased writes use versioned posting records over the immutable cold base.
+//!   The handover invalidates unresolved CAS operands before opening the next epoch.
 //! - Planned scale-out / scale-in (`Cooperative Handover`): departing or
 //!   reassigned workers drain in-flight writes and call `surrender_slot_lease`,
 //!   allowing `wait_and_activate_epoch` to activate the new ring with zero wait.
@@ -24,6 +23,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+#[path = "FencedPosting.rs"]
+mod fenced_posting;
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
 const MIN_RPC_BUDGET: Duration = Duration::from_millis(100);
@@ -233,7 +235,7 @@ impl MembershipLease {
         for _ in 0..32 {
             let (r, raw) = self.read()?;
             if r.epoch == expected_epoch + 1 && r.slots == next_slots && r.vnodes == vnodes {
-                return self.advance_handover(&r, &raw);
+                return Ok(());
             }
             if r.epoch != expected_epoch || !r.active {
                 return Err(ErrorCode::KeyConflict);
@@ -247,12 +249,7 @@ impl MembershipLease {
                 prev_slots: r.slots.clone(),
             };
             match self.publish_roster(&raw, &next, false) {
-                Ok(()) => {
-                    if let Ok((updated, updated_raw)) = self.read() {
-                        let _ = self.advance_handover(&updated, &updated_raw);
-                    }
-                    return Ok(());
-                }
+                Ok(()) => return Ok(()),
                 Err(ErrorCode::KeyConflict | ErrorCode::DiskIOFail) => continue,
                 Err(e) => return Err(e),
             }
@@ -286,9 +283,9 @@ impl MembershipLease {
                 if prev.endpoint != endpoint {
                     return Err(ErrorCode::KeyConflict);
                 }
-                if prev.surrendered && !r.active {
-                    // During an active epoch transition (`!r.active`), a surrendered lease
-                    // means this slot yielded for handover and MUST NOT re-acquire on `epoch`!
+                if prev.epoch != epoch || (prev.surrendered && *io_seq != 0)
+                    || (!prev.surrendered && prev.seq != *io_seq)
+                {
                     return Err(ErrorCode::KeyConflict);
                 }
                 if prev.seq > *io_seq {
@@ -302,16 +299,22 @@ impl MembershipLease {
         let next = SlotLease {
             epoch,
             slot,
-            seq: *io_seq + 1,
+            seq: io_seq.checked_add(1).ok_or(ErrorCode::KeyOverFlow)?,
             surrendered: false,
             endpoint: endpoint.to_string(),
         };
-        let encoded = Self::encode_lease(&next);
-        let cas = self
-            .db
-            .compare_and_swap(&key, &encoded, missing, &prev_raw, timeout)?;
-        if !cas.swapped {
-            return Err(ErrorCode::KeyConflict);
+        // Two new processes can propose the same endpoint and sequence. Only
+        // this attempt's nonce can prove ownership after an ambiguous reply.
+        let mut encoded = Self::encode_lease(&next);
+        encoded.extend_from_slice(format!(" {:032x}", rand::random::<u128>()).as_bytes());
+        match self.db.compare_and_swap(&key, &encoded, missing, &prev_raw, timeout) {
+            Ok(cas) if cas.swapped || cas.actual_value == encoded => {}
+            Ok(_) => return Err(ErrorCode::KeyConflict),
+            Err(e) => {
+                if self.db.get_str(&key, timeout)?.as_deref() != Some(&encoded) {
+                    return Err(e);
+                }
+            }
         }
         *io_seq = next.seq;
         Ok(renew_start_ns.saturating_add(self.cfg.lease_ttl.as_nanos() as u64))
@@ -323,28 +326,30 @@ impl MembershipLease {
         }
         let key = Self::lease_key(epoch, slot);
         for _ in 0..8 {
-            let (missing, prev_raw) = match self.db.get_str(&key, CONTROL_TIMEOUT)? {
-                None => (true, Vec::new()),
+            let (seq, prev_raw) = match self.db.get_str(&key, CONTROL_TIMEOUT)? {
+                None => (0, Vec::new()),
                 Some(bytes) => {
-                    if let Some(prev) = Self::decode_lease(&bytes, slot) {
-                        if prev.surrendered {
-                            return Ok(());
-                        }
+                    let prev = Self::decode_lease(&bytes, slot).ok_or(ErrorCode::DiskIOFail)?;
+                    if prev.epoch != epoch || prev.endpoint != endpoint {
+                        return Err(ErrorCode::KeyConflict);
                     }
-                    (false, bytes)
+                    if prev.surrendered {
+                        return Ok(());
+                    }
+                    (prev.seq, bytes)
                 }
             };
             let surrendered = SlotLease {
                 epoch,
                 slot,
-                seq: 0,
+                seq,
                 surrendered: true,
                 endpoint: endpoint.to_string(),
             };
             let cas = self.db.compare_and_swap(
                 &key,
                 &Self::encode_lease(&surrendered),
-                missing,
+                prev_raw.is_empty(),
                 &prev_raw,
                 CONTROL_TIMEOUT,
             )?;
@@ -364,6 +369,17 @@ impl MembershipLease {
     }
 
     pub fn wait_and_activate_epoch(&self, target_epoch: u32, deadline: Instant) -> SptagResult<()> {
+        self.activate(target_epoch, deadline, false)
+    }
+
+    /// Daemon handover requires a fresh per-attempt response from every target
+    /// after the old generation has been fenced. Embedded users provision their
+    /// workers out of band and own the readiness barrier.
+    pub fn wait_for_ready_epoch(&self, target_epoch: u32, deadline: Instant) -> SptagResult<()> {
+        self.activate(target_epoch, deadline, true)
+    }
+
+    fn activate(&self, target_epoch: u32, deadline: Instant, require_ready: bool) -> SptagResult<()> {
         struct Watched {
             slot: u32,
             last_seq: u64,
@@ -390,21 +406,17 @@ impl MembershipLease {
             }
 
             if !initialized_watch {
-                let ring_changed = r.prev_slots != r.slots;
                 for (i, prev_ep) in r.prev_slots.iter().enumerate() {
                     if prev_ep.is_empty() {
                         continue;
                     }
-                    let same_slot_ep = r.slots.get(i).map(|s| s == prev_ep).unwrap_or(false);
-                    if !same_slot_ep || ring_changed {
-                        watched.push(Watched {
-                            slot: (i + 1) as u32,
-                            last_seq: 0,
-                            initialized: false,
-                            safe: false,
-                            quiet_since: Instant::now(),
-                        });
-                    }
+                    watched.push(Watched {
+                        slot: (i + 1) as u32,
+                        last_seq: 0,
+                        initialized: false,
+                        safe: false,
+                        quiet_since: Instant::now(),
+                    });
                 }
                 initialized_watch = true;
             }
@@ -428,7 +440,7 @@ impl MembershipLease {
                         } else if now.duration_since(w.quiet_since) >= expiry_wait {
                             if let Some(ep) = r.prev_slots.get((w.slot - 1) as usize) {
                                 if !ep.is_empty() {
-                                    let _ = self.surrender_slot_lease(target_epoch - 1, w.slot, ep);
+                                    self.surrender_slot_lease(target_epoch - 1, w.slot, ep)?;
                                 }
                             }
                             w.safe = true;
@@ -443,11 +455,11 @@ impl MembershipLease {
                             w.quiet_since = now;
                             all_safe = false;
                         } else if now.duration_since(w.quiet_since) >= expiry_wait {
-                            let _ = self.surrender_slot_lease(
+                            self.surrender_slot_lease(
                                 target_epoch - 1,
                                 w.slot,
                                 &lease.endpoint,
-                            );
+                            )?;
                             w.safe = true;
                         } else {
                             all_safe = false;
@@ -458,6 +470,10 @@ impl MembershipLease {
             }
 
             if all_safe {
+                self.fence_pending(target_epoch - 1)?;
+                if require_ready {
+                    self.wait_for_targets(&r, deadline)?;
+                }
                 let mut active = r.clone();
                 active.active = true;
                 active.prev_slots.clear();
@@ -475,27 +491,39 @@ impl MembershipLease {
         Err(ErrorCode::Fail)
     }
 
-    fn advance_handover(&self, r: &Roster, raw: &[u8]) -> SptagResult<()> {
-        if r.active {
+    fn wait_for_targets(&self, r: &Roster, deadline: Instant) -> SptagResult<()> {
+        let challenge = rand::random::<u128>().to_le_bytes();
+        let root = format!("membership/v2/prepare/{}", r.epoch);
+        self.db.put_str(&root, &challenge, CONTROL_TIMEOUT)?;
+        let keys: Vec<_> = r.slots.iter().enumerate().filter(|(_, ep)| !ep.is_empty())
+            .map(|(i, _)| format!("{root}/{i}")).collect();
+        while Instant::now() < deadline {
+            let replies = self.db.multi_get_str(&keys, CONTROL_TIMEOUT)?;
+            if replies.len() == keys.len()
+                && replies.iter().all(|v| v.as_deref() == Some(&challenge[..]))
+            {
+                return Ok(());
+            }
+            if self.read()?.0.active {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        Err(ErrorCode::SocketFailedConnectToEndPoint)
+    }
+
+    pub fn confirm_ready(
+        &self, r: &Roster, slot: usize, endpoint: &str, verify: impl FnOnce() -> SptagResult<()>,
+    ) -> SptagResult<()> {
+        if r.active || endpoint.is_empty() || r.slots.get(slot).map(String::as_str) != Some(endpoint) {
+            return Err(ErrorCode::KeyConflict);
+        }
+        let root = format!("membership/v2/prepare/{}", r.epoch);
+        let Some(challenge) = self.db.get_str(&root, CONTROL_TIMEOUT)? else {
             return Ok(());
-        }
-        for (i, prev_ep) in r.prev_slots.iter().enumerate() {
-            if prev_ep.is_empty() {
-                continue;
-            }
-            match self.read_slot_lease(r.epoch - 1, (i + 1) as u32) {
-                Ok(l) if l.surrendered => {}
-                _ => return Ok(()),
-            }
-        }
-        let mut active = r.clone();
-        active.active = true;
-        active.prev_slots.clear();
-        active.revision = r.revision + 1;
-        match self.publish_roster(raw, &active, false) {
-            Ok(()) | Err(ErrorCode::KeyConflict | ErrorCode::DiskIOFail) => Ok(()),
-            Err(e) => Err(e),
-        }
+        };
+        verify()?;
+        self.db.put_str(&format!("{root}/{slot}"), &challenge, CONTROL_TIMEOUT)
     }
 
     fn encode_roster(r: &Roster) -> Vec<u8> {
@@ -570,6 +598,7 @@ impl MembershipLease {
 }
 
 struct LeaseGuardState {
+    parent: Option<Arc<LeaseGuardedPostingIO>>,
     backing: Arc<dyn KeyValueIO>,
     authority: Arc<MembershipLease>,
     ring: Arc<ConsistentHashRing>,
@@ -577,6 +606,7 @@ struct LeaseGuardState {
     slot: u32,
     endpoint: String,
     base_key: SizeType,
+    layer: usize,
     valid_until_ns: AtomicU64,
     inflight_writes: AtomicUsize,
     revoked: AtomicBool,
@@ -587,6 +617,9 @@ impl LeaseGuardState {
     fn has_write_grant(&self, requested: Duration) -> Option<Duration> {
         if self.revoked.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) {
             return None;
+        }
+        if let Some(parent) = &self.parent {
+            return parent.state.has_write_grant(requested);
         }
         let cfg = self.authority.config();
         let now_ns = self.authority.now_ns();
@@ -616,7 +649,7 @@ impl LeaseGuardState {
     }
 }
 
-/// Active per-worker lease holder and zero-read-overhead `KeyValueIO` wrapper.
+/// Active per-worker lease holder and fenced `KeyValueIO` wrapper.
 pub struct LeaseGuardedPostingIO {
     state: Arc<LeaseGuardState>,
     renew_thread: Mutex<Option<JoinHandle<()>>>,
@@ -630,7 +663,15 @@ impl LeaseGuardedPostingIO {
         slot: u32,
         base_key: SizeType,
     ) -> SptagResult<Self> {
-        if !roster.active {
+        Self::for_layer(backing, authority, roster, slot, base_key, 0, None)
+    }
+
+    pub(super) fn for_layer(
+        backing: Arc<dyn KeyValueIO>, authority: Arc<MembershipLease>, roster: &Roster,
+        slot: u32, base_key: SizeType, layer: usize,
+        parent: Option<Arc<LeaseGuardedPostingIO>>,
+    ) -> SptagResult<Self> {
+        if !roster.active || slot == 0 || authority.read()?.0 != *roster {
             return Err(ErrorCode::KeyConflict);
         }
         let slot_idx = (slot.saturating_sub(1)) as usize;
@@ -642,15 +683,17 @@ impl LeaseGuardedPostingIO {
             .ok_or(ErrorCode::KeyConflict)?;
 
         let mut seq = 0u64;
-        let valid_until_ns = authority.renew_slot_lease(
-            roster.epoch,
-            slot,
-            &endpoint,
-            &mut seq,
-            CONTROL_TIMEOUT,
-        )?;
+        let valid_until_ns = if let Some(ref primary) = parent {
+            if primary.epoch() != roster.epoch || primary.slot() != slot || !primary.has_write_grant() {
+                return Err(ErrorCode::KeyConflict);
+            }
+            0
+        } else {
+            authority.renew_slot_lease(roster.epoch, slot, &endpoint, &mut seq, CONTROL_TIMEOUT)?
+        };
 
         let state = Arc::new(LeaseGuardState {
+            parent,
             backing,
             authority,
             ring: MembershipLease::build_ring(roster),
@@ -658,12 +701,16 @@ impl LeaseGuardedPostingIO {
             slot,
             endpoint,
             base_key,
+            layer,
             valid_until_ns: AtomicU64::new(valid_until_ns),
             inflight_writes: AtomicUsize::new(0),
             revoked: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
         });
 
+        if state.parent.is_some() {
+            return Ok(Self { state, renew_thread: Mutex::new(None) });
+        }
         let bg_state = Arc::clone(&state);
         let handle = thread::Builder::new()
             .name(format!("sptag-lease-{slot}"))
@@ -730,11 +777,13 @@ impl LeaseGuardedPostingIO {
                     {
                         thread::sleep(Duration::from_millis(5));
                     }
-                    let _ = state.authority.surrender_slot_lease(
+                    if let Err(e) = state.authority.surrender_slot_lease(
                         state.epoch,
                         state.slot,
                         &state.endpoint,
-                    );
+                    ) {
+                        tracing::warn!(?e, "revoked lease surrender unconfirmed");
+                    }
                     return;
                 }
                 Err(_) => {
@@ -803,11 +852,13 @@ impl KeyValueIO for LeaseGuardedPostingIO {
         while self.state.inflight_writes.load(Ordering::Acquire) > 0 {
             thread::sleep(Duration::from_millis(5));
         }
-        let _ = self.state.authority.surrender_slot_lease(
-            self.state.epoch,
-            self.state.slot,
-            &self.state.endpoint,
-        );
+        if self.state.parent.is_none() && !self.state.revoked.load(Ordering::Acquire) {
+            if let Err(e) = self.state.authority.surrender_slot_lease(
+                self.state.epoch, self.state.slot, &self.state.endpoint,
+            ) {
+                tracing::warn!(?e, "lease surrender unconfirmed");
+            }
+        }
     }
 
     fn available(&self) -> bool {
@@ -818,18 +869,18 @@ impl KeyValueIO for LeaseGuardedPostingIO {
         self.state.backing.checkpoint(prefix)
     }
 
-    // ---- Direct zero-overhead RawKV reads ----
+    // ---- RawKV reads ----
 
     fn get_str(&self, key: &str, timeout: Duration) -> SptagResult<Option<Vec<u8>>> {
         self.state.backing.get_str(key, timeout)
     }
 
     fn get(&self, key: SizeType, timeout: Duration) -> SptagResult<Option<Vec<u8>>> {
-        self.state.backing.get(key, timeout)
+        Ok(self.read_postings(&[key], timeout)?.pop().flatten())
     }
 
     fn multi_get(&self, keys: &[SizeType], timeout: Duration) -> SptagResult<Vec<Option<Vec<u8>>>> {
-        self.state.backing.multi_get(keys, timeout)
+        self.read_postings(keys, timeout)
     }
 
     fn multi_get_str(&self, keys: &[String], timeout: Duration) -> SptagResult<Vec<Option<Vec<u8>>>> {
@@ -846,11 +897,12 @@ impl KeyValueIO for LeaseGuardedPostingIO {
     }
 
     fn start_to_scan(&self) -> SptagResult<Option<(SizeType, Vec<u8>)>> {
-        self.state.backing.start_to_scan()
+        // A raw cursor would silently expose retired or superseded cold rows.
+        Err(ErrorCode::Undefined)
     }
 
     fn next_to_scan(&self) -> SptagResult<Option<(SizeType, Vec<u8>)>> {
-        self.state.backing.next_to_scan()
+        Err(ErrorCode::Undefined)
     }
 
     // ---- Lease-guarded writes ----
@@ -894,78 +946,40 @@ impl KeyValueIO for LeaseGuardedPostingIO {
         previous_value: &[u8],
         timeout: Duration,
     ) -> SptagResult<CasResult> {
-        self.guarded_posting_write(&[key], timeout, |b| {
-            if self.state.has_write_grant(Duration::ZERO).is_none() {
-                return Err(ErrorCode::KeyConflict);
-            }
-            self.state.backing.compare_and_swap_posting(
-                key,
-                value,
-                previous_not_exist,
-                previous_value,
-                b,
-            )
-        })
+        self.mutate(key, Some((!previous_not_exist).then_some(previous_value)), value, false, timeout)
     }
 
     fn put(&self, key: SizeType, value: &[u8], timeout: Duration) -> SptagResult<()> {
-        self.guarded_posting_write(&[key], timeout, |b| {
-            if self.state.has_write_grant(Duration::ZERO).is_none() {
-                return Err(ErrorCode::KeyConflict);
-            }
-            self.state.backing.put(key, value, b)
-        })
+        self.mutate(key, None, value, false, timeout).map(|_| ())
     }
 
     fn multi_put(&self, keys: &[SizeType], values: &[Vec<u8>], timeout: Duration) -> SptagResult<()> {
-        self.guarded_posting_write(keys, timeout, |b| {
-            if self.state.has_write_grant(Duration::ZERO).is_none() {
-                return Err(ErrorCode::KeyConflict);
-            }
-            self.state.backing.multi_put(keys, values, b)
-        })
+        if keys.len() != values.len() || !self.state.owns_all_keys(keys) {
+            return Err(ErrorCode::KeyConflict);
+        }
+        keys.iter().zip(values).try_for_each(|(&k, v)| self.put(k, v, timeout))
     }
 
     fn merge(&self, key: SizeType, value: &[u8], timeout: Duration) -> SptagResult<usize> {
-        self.guarded_posting_write(&[key], timeout, |b| {
-            if self.state.has_write_grant(Duration::ZERO).is_none() {
-                return Err(ErrorCode::KeyConflict);
-            }
-            // Prefer atomic single-key CAS merge so a paused former owner waking up mid-RMW
-            // cannot overwrite a new owner's committed appends; fall back to `merge` only when
-            // `MultiChunkPosting` mode returns `ErrorCode::Undefined`.
-            match self.state.backing.merge_with_cas(key, value, b) {
-                Err(ErrorCode::Undefined) => {
-                    if self.state.has_write_grant(Duration::ZERO).is_none() {
-                        return Err(ErrorCode::KeyConflict);
-                    }
-                    self.state.backing.merge(key, value, b)
-                }
-                other => other,
-            }
-        })
+        self.mutate(key, None, value, true, timeout).map(|r| r.actual_value.len() + value.len())
     }
 
     fn merge_with_cas(&self, key: SizeType, value: &[u8], timeout: Duration) -> SptagResult<usize> {
-        self.guarded_posting_write(&[key], timeout, |b| {
-            if self.state.has_write_grant(Duration::ZERO).is_none() {
-                return Err(ErrorCode::KeyConflict);
-            }
-            self.state.backing.merge_with_cas(key, value, b)
-        })
+        self.merge(key, value, timeout)
     }
 
     fn multi_merge(&self, keys: &[SizeType], values: &[Vec<u8>], timeout: Duration) -> SptagResult<Vec<usize>> {
-        self.guarded_posting_write(keys, timeout, |b| {
-            self.state.backing.multi_merge(keys, values, b)
-        })
+        if keys.len() != values.len() || !self.state.owns_all_keys(keys) {
+            return Err(ErrorCode::KeyConflict);
+        }
+        keys.iter().zip(values).map(|(&k, v)| self.merge(k, v, timeout)).collect()
     }
 
     fn delete(&self, key: SizeType) -> SptagResult<()> {
-        self.guarded_posting_write(&[key], CONTROL_TIMEOUT, |_| self.state.backing.delete(key))
+        self.put(key, &[], CONTROL_TIMEOUT)
     }
 
-    fn delete_range(&self, start: SizeType, end: SizeType) -> SptagResult<()> {
-        self.guarded_meta_write(CONTROL_TIMEOUT, |_| self.state.backing.delete_range(start, end))
+    fn delete_range(&self, _start: SizeType, _end: SizeType) -> SptagResult<()> {
+        Err(ErrorCode::Undefined)
     }
 }

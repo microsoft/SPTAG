@@ -65,6 +65,7 @@ impl KeyValueIO for SpyKV {
         self.inner.multi_get(keys, timeout)
     }
     fn multi_get_str(&self, keys: &[String], timeout: Duration) -> SptagResult<Vec<Option<Vec<u8>>>> {
+        self.multi_get_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.multi_get_str(keys, timeout)
     }
     fn put_str(&self, key: &str, value: &[u8], timeout: Duration) -> SptagResult<()> {
@@ -255,6 +256,7 @@ fn test_distributed_protocol_wire_roundtrip_and_version_guards() {
         head_id: 55,
         layer: 1,
         token: 0x1_0000_0005,
+        grant_epoch: 73,
     };
     assert_eq!(RemoteLockRequest::decode(&lreq.encode()).unwrap(), lreq);
 
@@ -367,6 +369,88 @@ fn test_membership_lease_cooperative_handover_and_guard_band() {
     assert!(!wal_e1.put(1, b"duplicate"));
     assert!(wal_e3.scan().unwrap().is_empty());
     assert_eq!(wal_e1.scan().unwrap().len(), 1);
+}
+
+#[test]
+fn test_pending_write_is_fenced_even_if_the_payload_never_changed() {
+    use sptag::Core::SPANN::Distributed::{FaultAction, FaultController, FaultRule, FaultStorage, FaultWaitResult};
+    let storage = Arc::new(MemoryKV::new());
+    let ctrl = FaultController::new();
+    let cfg = MembershipLeaseConfig {
+        lease_ttl: Duration::from_millis(500),
+        guard_band: Duration::from_millis(60),
+        renew_interval: Duration::from_millis(100),
+        max_write_rpc_deadline: Duration::from_millis(200),
+    };
+    let auth = Arc::new(MembershipLease::with_config(storage.clone(), cfg));
+    let slots = [MembershipLease::format_endpoint("same-worker", "19000")];
+    auth.bootstrap(&slots, 64).unwrap();
+    let old = Arc::new(LeaseGuardedPostingIO::new(
+        FaultStorage::new(storage.clone(), ctrl.clone()), auth.clone(), &auth.read().unwrap().0, 1, 0,
+    ).unwrap());
+    let timeout = Duration::from_secs(4);
+    old.put(7, b"original", timeout).unwrap();
+    let barrier = Arc::new(ctrl.arm_scoped(FaultRule::one_shot(
+        "storage.cas-posting.before", 7, 1, FaultAction::Pause,
+    )));
+    let writer = old.clone();
+    let blocked = barrier.clone();
+    let task = thread::spawn(move || blocked.track(|| writer.multi_merge(&[7], &[b"-late".to_vec()], timeout)));
+    let hit = barrier.wait_for_paused_or_finished(timeout);
+    let activation = auth.authorize(1, &slots, 128)
+        .and_then(|_| auth.wait_and_activate_epoch(2, Instant::now() + timeout));
+    barrier.resume();
+    let result = task.join().unwrap();
+    assert_eq!(hit, FaultWaitResult::Paused);
+    activation.unwrap();
+    assert!(!old.has_write_grant());
+    assert_eq!(result, Err(ErrorCode::KeyConflict));
+    let new = LeaseGuardedPostingIO::new(storage, auth.clone(), &auth.read().unwrap().0, 1, 0).unwrap();
+    assert_eq!(new.get(7, timeout).unwrap().unwrap(), b"original");
+}
+
+#[test]
+fn lease_lost_reply_does_not_allow_another_instance_to_claim_the_slot() {
+    use sptag::Core::SPANN::Distributed::{FaultAction, FaultController, FaultRule, FaultStorage};
+    let ctrl = FaultController::new();
+    let db = FaultStorage::new(Arc::new(MemoryKV::new()), ctrl.clone());
+    let auth = MembershipLease::new(db);
+    let ep = MembershipLease::format_endpoint("owner", "19000");
+    auth.bootstrap(std::slice::from_ref(&ep), 64).unwrap();
+    let timeout = Duration::from_secs(1);
+    let mut seq = 0;
+    ctrl.arm(FaultRule::one_shot("storage.cas.after", -1, 1, FaultAction::Fail));
+    auth.renew_slot_lease(1, 1, &ep, &mut seq, timeout).unwrap();
+    assert!(ctrl.events().iter().any(|e| e.injected));
+    assert_eq!(seq, 1);
+    assert_eq!(auth.renew_slot_lease(1, 1, &ep, &mut 0, timeout), Err(ErrorCode::KeyConflict));
+    auth.renew_slot_lease(1, 1, &ep, &mut seq, timeout).unwrap();
+    assert_eq!(seq, 2);
+}
+
+#[test]
+fn test_target_must_confirm_the_current_cut_before_activation() {
+    let db = Arc::new(MemoryKV::new());
+    let auth = Arc::new(MembershipLease::new(db));
+    let old = MembershipLease::format_endpoint("a", "19000");
+    let next = MembershipLease::format_endpoint("b", "19000");
+    auth.bootstrap(std::slice::from_ref(&old), 64).unwrap();
+    auth.surrender_slot_lease(1, 1, &old).unwrap();
+    auth.authorize(1, std::slice::from_ref(&next), 64).unwrap();
+    assert!(auth.wait_for_ready_epoch(2, Instant::now() + Duration::from_millis(150)).is_err());
+    let staged = auth.read().unwrap().0;
+    assert!(!staged.active);
+    assert!(auth.confirm_ready(&staged, 0, &old, || Ok(())).is_err());
+    assert!(auth.confirm_ready(&staged, 0, &next, || Err(ErrorCode::DiskIOFail)).is_err());
+    let controller = auth.clone();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let th = thread::spawn(move || controller.wait_for_ready_epoch(2, deadline));
+    while !th.is_finished() && Instant::now() < deadline {
+        auth.confirm_ready(&staged, 0, &next, || Ok(())).unwrap();
+        thread::sleep(Duration::from_millis(10));
+    }
+    th.join().unwrap().unwrap();
+    assert!(auth.read().unwrap().0.active);
 }
 
 #[test]
@@ -484,13 +568,18 @@ fn test_structural_journal_head_sharded_rollback_and_completion() {
     let mut competing = s.clone();
     competing.header.job_id += 1;
     assert!(!j.create(&competing));
+    *interrupt.lock() = true;
+    assert!(!replay(4));
+    assert!(!j.decide(&mut s));
+    assert_eq!(s.header.stage, StructuralStage::Begin);
+    *interrupt.lock() = false;
     assert!(replay(4));
     assert!(j.read(4).is_none());
     assert_eq!(*heads.lock(), BTreeSet::from([4]));
     assert_eq!(postings.lock().get(&4).unwrap(), b"AB");
 
     // 2. Post-decision split survives a lost source-delete reply and finishes idempotently.
-    assert!(j.create(&s));
+    assert!(j.create_next(&mut s));
     assert!(j.decide(&mut s));
     postings.lock().insert(1, b"A".to_vec());
     postings.lock().insert(2, b"B".to_vec());
@@ -532,6 +621,28 @@ fn test_structural_journal_head_sharded_rollback_and_completion() {
     assert_eq!(*heads.lock(), BTreeSet::from([1]));
     assert_eq!(postings.lock().get(&1).unwrap(), b"AB+");
     assert!(!postings.lock().contains_key(&2));
+
+    // A split that keeps its source must publish the sibling before shrinking
+    // the source, even when an append arrives between the decision and replay.
+    let mut split = StructuralRecord {
+        header: SplitWalHeader { src_head_id: 1, job_id: 11, ..Default::default() },
+        merge: false,
+        retired: -1,
+        retired_bytes: b"AB+".to_vec(),
+        children: vec![
+            StructuralChild { id: 1, bytes: b"A+".to_vec(), center: vec![1], ..Default::default() },
+            StructuralChild { id: 3, fresh: true, bytes: b"B".to_vec(), center: vec![3], ..Default::default() },
+        ],
+    };
+    assert!(j.create(&split));
+    assert!(j.decide(&mut split));
+    assert!(!replay(1));
+    assert_eq!(postings.lock()[&1], b"AB+");
+    postings.lock().insert(3, b"B".to_vec());
+    postings.lock().get_mut(&1).unwrap().push(b'C');
+    assert!(replay(1));
+    assert_eq!(postings.lock()[&1], b"A+C");
+    assert_eq!(*heads.lock(), BTreeSet::from([1, 3]));
 }
 
 #[test]
@@ -546,7 +657,7 @@ fn test_headsync_log_idempotent_receipts_and_snapshot_gap_recovery() {
             head_vector: vec![1; 8],
             layer: 0,
             shard: 0,
-            event_id: "hs-evt-100".to_string(),
+            event_id: "wal/split/v2/0/4/17/100/A".to_string(),
         },
         HeadSyncEntry {
             op: HeadSyncOp::Add,
@@ -573,9 +684,11 @@ fn test_headsync_log_idempotent_receipts_and_snapshot_gap_recovery() {
     }];
     assert_eq!(writer.append(0, &mut del), 3);
 
-    // Simulate log compaction gap by deleting `hs/e/0/0000000000000001` and verify snapshot install!
-    db.delete_str("hs/e/0/0000000000000001", Duration::from_secs(1))
-        .unwrap();
+    // A delayed journal replay must not resurrect head 100 after compaction.
+    assert_eq!(writer.compact_log_before(0, 2).unwrap(), 1);
+    assert!(writer.published(0, batch[0].clone()));
+    assert_eq!(writer.append(0, &mut batch[..1]), 1);
+    assert_eq!(writer.get_latest_version(0), 3);
 
     let installed_heads = Arc::new(Mutex::new(BTreeSet::new()));
     let ih_clone = Arc::clone(&installed_heads);
@@ -1462,7 +1575,124 @@ fn test_deterministic_fault_controller_and_fault_storage() {
 }
 
 #[test]
-fn test_cas_fencing_blocks_paused_zombie_posting_headsync_and_version_rollback() {
+fn test_headsync_two_publishers_cannot_commit_each_others_events() {
+    use sptag::Core::SPANN::Distributed::{global_faults, FaultAction, FaultRule, FaultWaitResult};
+    let db = Arc::new(MemoryKV::new());
+    let a = HeadSyncLog::new(db.clone(), 0, 500);
+    let b = HeadSyncLog::new(db, 1, 500);
+    let event = |head_vid| HeadSyncEntry {
+        head_vid,
+        head_vector: vec![1; 8],
+        event_id: format!("event-{head_vid}"),
+        ..Default::default()
+    };
+    let rule = |action| global_faults().arm_scoped(FaultRule::one_shot(
+        "worker.headsync.before_version_cas", 0, 1, action,
+    ));
+    let pause = Arc::new(rule(FaultAction::Pause));
+    let fail = rule(FaultAction::Fail);
+    let task = pause.clone();
+    let writer = thread::spawn(move || task.track(|| a.append(0, &mut [event(10)])));
+    let hit = pause.wait_for_paused_or_finished(Duration::from_secs(3));
+    let failed = fail.track(|| b.append(0, &mut [event(11)]));
+    pause.resume();
+    assert_eq!(writer.join().unwrap(), 1);
+    assert_eq!(hit, FaultWaitResult::Paused);
+    assert!(fail.triggered());
+    assert_eq!(failed, 0);
+    assert_eq!(b.read_since(0, 0, 1, 1).0[0].entry.head_vid, 10);
+    assert!(b.published(0, event(10)));
+    assert!(!b.published(0, event(11)));
+    assert_eq!(b.append(0, &mut [event(11)]), 2);
+}
+
+#[test]
+fn test_version_io_failure_preserves_posting_and_cold_restart_replays_retirement() {
+    use sptag::Core::SPANN::Distributed::{FaultAction, FaultController, FaultRule, FaultStorage, WorkerNode};
+    use sptag::Core::SPANN::{ExtraDynamicSearcher, ExtraWorkSpace, IExtraSearcher, Options, SharedIndexState, SpannParentOps};
+    use sptag::Core::{create_mem_instance, DistCalcMethod, IndexAlgoType, QueryResult, Storage, VectorValueType};
+    let mut opts = Options::default();
+    opts.dim = 4;
+    opts.value_type = VectorValueType::Float;
+    opts.storage = Storage::TIKVIO;
+    opts.distributed_version_map = true;
+    opts.dist_calc_method = DistCalcMethod::L2;
+    opts.async_merge_in_search = false;
+    let parent = Arc::new(SharedIndexState::<f32>::new(opts.clone()));
+    let top = create_mem_instance(IndexAlgoType::BKT, VectorValueType::Float).unwrap();
+    let raw: Vec<u8> = (0..64).flat_map(|i| (i as f32).to_le_bytes()).collect();
+    top.build_index(&raw, 16, 4, false).unwrap();
+    parent.set_top_index(Some(top));
+    parent.replace_top_local_to_global_slots(&(0..16).collect::<Vec<_>>());
+    let db = Arc::new(MemoryKV::new());
+    let ctrl = FaultController::new();
+    let ds = ExtraDynamicSearcher::<f32>::new(
+        &mut opts, 0, parent.parent_handle(), Some(FaultStorage::new(db.clone(), ctrl.clone())),
+    ).unwrap();
+    ds.version_map().initialize(32, 1024, 10_000, None).unwrap();
+    let mut posting = Vec::new();
+    for id in [0 as SizeType, 17] {
+        posting.extend(id.to_le_bytes());
+        posting.push(ds.version_map().default_version());
+        posting.extend([0u8; 16]);
+    }
+    let timeout = Duration::from_secs(2);
+    db.put(0, &posting, timeout).unwrap();
+    let search = || {
+        let mut ws = parent.rent_extra_workspace();
+        ws.posting_ids.push(0);
+        let mut qr = QueryResult::new(&[0; 16], 2, false);
+        ds.search_index(&mut ws, &mut qr, None, None, None, true)?;
+        Ok::<_, ErrorCode>(qr.results.iter().map(|r| r.vid).collect::<Vec<_>>())
+    };
+    assert!(search().unwrap().contains(&17));
+    ctrl.arm(FaultRule::persistent("storage.multiget-string.before", -1, FaultAction::Fail));
+    assert_eq!(search(), Err(ErrorCode::DiskIOFail));
+    ctrl.clear();
+    ctrl.arm(FaultRule::one_shot("storage.get-string.before", -1, 3, FaultAction::Fail));
+    assert_eq!(ds.split(&mut ExtraWorkSpace::default(), 0, true), Err(ErrorCode::DiskIOFail));
+    assert!(ctrl.events().iter().any(|e| e.injected));
+    assert_eq!(db.get(0, timeout).unwrap(), Some(posting));
+    ctrl.clear();
+    ctrl.arm(FaultRule::one_shot("storage.put-string.before", -1, 1, FaultAction::Fail));
+    assert_eq!(ds.delete_index(17), Err(ErrorCode::DiskIOFail));
+    assert!(search().unwrap().contains(&17));
+    ds.version_map().set_version(17, 1);
+    assert!(!search().unwrap().contains(&17));
+    // A closer stale copy must not consume the VID before the live payload.
+    let mut versions = db.get(0, timeout).unwrap().unwrap();
+    versions.extend((17 as SizeType).to_le_bytes());
+    versions.push(1);
+    versions.extend([1.0_f32; 4].iter().flat_map(|v| v.to_le_bytes()));
+    db.put(0, &versions, timeout).unwrap();
+    let mut ws = parent.rent_extra_workspace();
+    ws.posting_ids.push(0);
+    let mut qr = QueryResult::new(&[0; 16], 2, false);
+    ds.search_index(&mut ws, &mut qr, None, None, None, true).unwrap();
+    assert_eq!(qr.results.iter().find(|r| r.vid == 17).unwrap().dist, 4.0);
+    let mut ws = parent.rent_extra_workspace();
+    ws.posting_ids.push(0);
+    let mut iterated = Vec::new();
+    ds.search_index_iterative_scan(&mut ws, &qr, &mut iterated, true).unwrap();
+    assert_eq!(iterated.iter().find(|r| r.vid == 17).unwrap().dist, 4.0);
+
+    let log = HeadSyncLog::new(db.clone(), 0, 500);
+    assert_eq!(log.append(0, &mut [HeadSyncEntry {
+        op: HeadSyncOp::Delete, head_vid: 0, event_id: "retire".into(), ..Default::default()
+    }]), 1);
+    assert!(log.store_cursor(0, 1));
+    let worker = WorkerNode::initialize(0, ("d".into(), "1000".into()),
+        vec![("a".into(), "1111".into())], vec!["mock".into()], 64).unwrap();
+    worker.set_authority(Arc::new(MembershipLease::new(db)));
+    assert!(parent.loaded_head_cut().is_empty());
+    ds.set_worker(Some(worker.clone())).unwrap();
+    assert!(!parent.contain_sample_in_layer(0, 1));
+    ds.set_worker(None).unwrap();
+    worker.shutdown();
+}
+
+#[test]
+fn test_monotonic_metadata_and_sequential_headsync() {
     use sptag::Core::Common::TikvVersionMap;
     use sptag::Core::IVersionMap;
 

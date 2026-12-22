@@ -12,6 +12,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const JOURNAL_TIMEOUT: Duration = Duration::from_secs(2);
+const CLEARED: &[u8; 4] = b"SJC1";
+
+fn cleared_job(bytes: &[u8]) -> Option<u64> {
+    let id = u64::from_le_bytes(bytes.strip_prefix(CLEARED)?.try_into().ok()?);
+    (id != 0).then_some(id)
+}
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +26,7 @@ pub enum StructuralStage {
     LocalDone = 1,
     RemoteDone = 2,
     BothDone = 3,
+    RollingBack = 4,
 }
 
 impl Default for StructuralStage {
@@ -70,6 +77,7 @@ impl SplitWalHeader {
             1 => StructuralStage::LocalDone,
             2 => StructuralStage::RemoteDone,
             3 => StructuralStage::BothDone,
+            4 => StructuralStage::RollingBack,
             _ => return None,
         };
         Some(Self {
@@ -133,7 +141,7 @@ impl StructuralRecord {
         if &magic != b"SJ01" {
             return None;
         }
-        if header.stage != StructuralStage::Begin && header.stage != StructuralStage::BothDone {
+        if !matches!(header.stage, StructuralStage::Begin | StructuralStage::BothDone | StructuralStage::RollingBack) {
             return None;
         }
         let kind = cur.read_u8().ok()?;
@@ -245,32 +253,101 @@ impl StructuralJournal {
         format!("{}{}", self.prefix, source_head_id)
     }
 
+    /// Job IDs must increase per source, so a delayed CAS cannot match a
+    /// byte-identical re-creation of a previously cleared record.
     pub fn create(&self, record: &StructuralRecord) -> bool {
-        self.swap(record, &[], true)
+        let Ok(old) = self.db.get_str(&self.key(record.header.src_head_id), JOURNAL_TIMEOUT) else {
+            return false;
+        };
+        self.create_from(record, old.as_deref())
+    }
+
+    /// A new owner may have a lower node-local operation counter. Advance it
+    /// past this source's durable floor before deriving any topology event IDs.
+    pub fn create_next(&self, record: &mut StructuralRecord) -> bool {
+        let Ok(old) = self.db.get_str(&self.key(record.header.src_head_id), JOURNAL_TIMEOUT) else {
+            return false;
+        };
+        if let Some(last) = old.as_deref().and_then(cleared_job) {
+            let Some(next) = last.checked_add(1) else {
+                return false;
+            };
+            record.header.job_id = record.header.job_id.max(next);
+        }
+        self.create_from(record, old.as_deref())
+    }
+
+    fn create_from(&self, record: &StructuralRecord, old: Option<&[u8]>) -> bool {
+        if record.header.job_id == 0 || record.header.stage != StructuralStage::Begin {
+            return false;
+        }
+        match old {
+            None => self.swap(record, &[], true),
+            Some(bytes) => match cleared_job(bytes) {
+                Some(last) if record.header.job_id > last => self.swap(record, bytes, false),
+                Some(_) => false,
+                None => bytes == record.encode(),
+            },
+        }
     }
 
     pub fn decide(&self, record: &mut StructuralRecord) -> bool {
-        let old = record.encode();
-        record.header.stage = StructuralStage::BothDone;
-        self.swap(record, &old, false)
+        if record.header.stage != StructuralStage::Begin {
+            return false;
+        }
+        let mut decided = record.clone();
+        decided.header.stage = StructuralStage::BothDone;
+        if !self.swap(&decided, &record.encode(), false) {
+            return false;
+        }
+        *record = decided;
+        true
     }
 
     pub fn update(&self, record: &StructuralRecord, previous: &[u8]) -> bool {
+        let Some(old) = SplitWalHeader::decode_from(&mut Cursor::new(previous)) else {
+            return false;
+        };
+        if old.job_id != record.header.job_id
+            || old.src_head_id != record.header.src_head_id
+            || old.stage != StructuralStage::Begin
+            || record.header.stage != StructuralStage::Begin
+        {
+            return false;
+        }
         self.swap(record, previous, false)
     }
 
     pub fn read(&self, source: SizeType) -> Option<Vec<u8>> {
-        self.db.get_str(&self.key(source), JOURNAL_TIMEOUT).ok().flatten()
+        self.db
+            .get_str(&self.key(source), JOURNAL_TIMEOUT)
+            .ok()
+            .flatten()
+            .filter(|bytes| cleared_job(bytes).is_none())
     }
 
     pub fn list(&self) -> Option<Vec<(String, Vec<u8>)>> {
-        self.db.scan_prefix(&self.prefix, 0, JOURNAL_TIMEOUT).ok()
+        let mut rows = self.db.scan_prefix(&self.prefix, 0, JOURNAL_TIMEOUT).ok()?;
+        rows.retain(|(_, bytes)| cleared_job(bytes).is_none());
+        Some(rows)
     }
 
     pub fn clear(&self, record: &StructuralRecord) -> bool {
-        self.db
-            .multi_delete_str(&[self.key(record.header.src_head_id)], JOURNAL_TIMEOUT)
-            .is_ok()
+        if record.header.job_id == 0 {
+            return false;
+        }
+        let mut tombstone = CLEARED.to_vec();
+        tombstone.extend_from_slice(&record.header.job_id.to_le_bytes());
+        let Ok(cas) = self.db.compare_and_swap(
+            &self.key(record.header.src_head_id),
+            &tombstone,
+            false,
+            &record.encode(),
+            JOURNAL_TIMEOUT,
+        ) else {
+            return false;
+        };
+        cas.swapped || (!cas.actual_not_exist && cas.actual_value == tombstone)
     }
 
     /// Completes or rolls back `record` while source, loser, and child locks are held.
@@ -293,11 +370,27 @@ impl StructuralJournal {
         RemoveFn: FnMut(SizeType, &[u8]) -> bool,
         PublishFn: FnMut(SizeType, &[u8]) -> bool,
     {
-        if r.header.stage == StructuralStage::Begin && !r.merge {
+        // A timed-out decide RPC can still arrive. Win the same CAS before undoing
+        // any child, so a late decision cannot commit an already rolled-back job.
+        let mut rollback;
+        let r = if r.header.stage == StructuralStage::Begin {
+            rollback = r.clone();
+            rollback.header.stage = StructuralStage::RollingBack;
+            if !self.swap(&rollback, &r.encode(), false) {
+                return false;
+            }
+            &rollback
+        } else {
+            if self.read(r.header.src_head_id) != Some(r.encode()) {
+                return false;
+            }
+            r
+        };
+        if r.header.stage == StructuralStage::RollingBack && !r.merge {
             let Some(Some(source)) = read_fn(r.header.src_head_id) else {
                 return false;
             };
-            if source != r.retired_bytes {
+            if !source.starts_with(&r.retired_bytes) {
                 let mut restored = false;
                 for c in &r.children {
                     if c.id == r.header.src_head_id && source == c.bytes {
@@ -335,7 +428,8 @@ impl StructuralJournal {
                     }
                 }
             }
-            for c in &r.children {
+            let retained_source = |c: &StructuralChild| !r.merge && c.id == r.header.src_head_id;
+            for c in r.children.iter().filter(|c| !retained_source(c)) {
                 let Some(Some(current)) = read_fn(c.id) else {
                     return false;
                 };
@@ -343,6 +437,20 @@ impl StructuralJournal {
                     return false;
                 }
                 if !r.merge && !publish_fn(c.id, &c.center) {
+                    return false;
+                }
+            }
+            for c in r.children.iter().filter(|c| retained_source(c)) {
+                let Some(Some(current)) = read_fn(c.id) else {
+                    return false;
+                };
+                if let Some(delta) = current.strip_prefix(&r.retired_bytes[..]) {
+                    let mut compacted = c.bytes.clone();
+                    compacted.extend_from_slice(delta);
+                    if !put_fn(c.id, &current, &compacted) {
+                        return false;
+                    }
+                } else if !current.starts_with(&c.bytes) {
                     return false;
                 }
             }
@@ -368,5 +476,50 @@ impl StructuralJournal {
             return false;
         };
         cas.swapped || (!cas.actual_not_exist && cas.actual_value == next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Core::SPANN::MemoryKV;
+
+    #[test]
+    fn stale_cleanup_cannot_clear_a_decision_or_a_new_incarnation() {
+        let db = Arc::new(MemoryKV::new());
+        let journal = StructuralJournal::new(db.clone(), 0);
+        let begin = StructuralRecord {
+            header: SplitWalHeader {
+                job_id: 17,
+                src_head_id: 3,
+                ..SplitWalHeader::default()
+            },
+            merge: true,
+            retired: 4,
+            retired_bytes: vec![2],
+            children: vec![StructuralChild {
+                id: 3,
+                bytes: vec![1, 2],
+                ..StructuralChild::default()
+            }],
+        };
+        assert!(journal.create(&begin));
+        let mut decided = begin.clone();
+        assert!(journal.decide(&mut decided));
+        assert!(!journal.clear(&begin));
+        assert!(journal.clear(&decided));
+        assert!(journal.clear(&decided));
+        assert!(journal.read(3).is_none());
+        assert!(journal.list().unwrap().is_empty());
+
+        let successor = StructuralJournal::new(db, 0);
+        assert!(!successor.create(&begin));
+        let mut next = begin.clone();
+        next.header.job_id = 1;
+        assert!(successor.create_next(&mut next));
+        assert!(next.header.job_id > begin.header.job_id);
+        assert!(!journal.clear(&begin));
+        assert!(!journal.clear(&decided));
+        assert_eq!(successor.read(3), Some(next.encode()));
     }
 }

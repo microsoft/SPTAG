@@ -1518,7 +1518,14 @@ impl<T: VectorElement> SpannIndex<T> {
             }
         }
 
-        let (begin, end) = {
+        let (begin, end) = if let Some(ids) = assigned_ids.as_ref().filter(|_| {
+            metadata.is_none() && !with_meta_index && self.state.metadata.load().is_none()
+        }) {
+            // Replaying a reservation must not consume another local VID range.
+            let end = ids.iter().max().and_then(|v| v.checked_add(1)).ok_or(ErrorCode::KeyOverFlow)?;
+            self.state.allocator.bump_vector_size_at_least(end);
+            (ids[0], end)
+        } else {
             let idx_meta = self.state.metadata.read().clone();
             let mut m2v_guard = self.state.meta_to_vec.write();
             self.state.allocator.allocate_batch(
