@@ -67,11 +67,12 @@ public:
     virtual float AccurateDistance(const void* pX, const void* pY) const = 0;
     virtual float ComputeDistance(const void* pX, const void* pY) const = 0;
     float ComputeDistanceBetweenStoredVectors(const void* pX, const void* pY) const {
-        if (!m_pQuantizer) return ComputeDistance(pX, pY);
+        auto quantizer = GetQuantizer();
+        if (!quantizer) return ComputeDistance(pX, pY);
         const auto* x = static_cast<const std::uint8_t*>(pX);
         const auto* y = static_cast<const std::uint8_t*>(pY);
-        if (GetDistCalcMethod() == DistCalcMethod::L2) return m_pQuantizer->L2DistanceSDC(x, y);
-        return m_pQuantizer->CosineDistanceSDC(x, y);
+        if (GetDistCalcMethod() == DistCalcMethod::L2) return quantizer->L2DistanceSDC(x, y);
+        return quantizer->CosineDistanceSDC(x, y);
     }
     virtual float GetDistance(const void* target, const SizeType idx) const = 0;
     virtual const void* GetSample(const SizeType idx) const = 0;
@@ -150,7 +151,8 @@ public:
     }
 
     virtual void SetQuantizerADC(bool enableADC) {
-        if (m_pQuantizer) m_pQuantizer->SetEnableADC(enableADC);
+        auto quantizer = GetQuantizer();
+        if (quantizer) quantizer->SetEnableADC(enableADC);
     }
 
     virtual void SetQuantizer(std::shared_ptr<SPTAG::COMMON::IQuantizer> quantizer) = 0;
@@ -161,19 +163,25 @@ public:
         return m_pQuantizer;
     }
 
+    virtual std::shared_ptr<const SPTAG::COMMON::IQuantizer> GetQuantizer() const {
+        return m_pQuantizer;
+    }
+
     virtual ErrorCode QuantizeVector(const void* p_data, SizeType p_num, ByteArray p_out) {
-        if (m_pQuantizer != nullptr && p_out.Length() >= m_pQuantizer->GetNumSubvectors() * (size_t)p_num) {
+        auto quantizer = GetQuantizer();
+        if (quantizer != nullptr && p_out.Length() >= quantizer->GetNumSubvectors() * (size_t)p_num) {
             for (int i = 0; i < p_num; i++) 
-                m_pQuantizer->QuantizeVector(((std::uint8_t*)p_data) + i * (size_t)(m_pQuantizer->ReconstructSize()), p_out.Data() + i * (size_t)(m_pQuantizer->GetNumSubvectors()), false);
+                quantizer->QuantizeVector(((std::uint8_t*)p_data) + i * (size_t)(quantizer->ReconstructSize()), p_out.Data() + i * (size_t)(quantizer->GetNumSubvectors()), false);
             return ErrorCode::Success;
         }
         return ErrorCode::Fail;
     }
 
     virtual ErrorCode ReconstructVector(const void* p_data, SizeType p_num, ByteArray p_out) {
-        if (m_pQuantizer != nullptr && p_out.Length() >= m_pQuantizer->ReconstructSize() * (size_t)p_num) {
+        auto quantizer = GetQuantizer();
+        if (quantizer != nullptr && p_out.Length() >= quantizer->ReconstructSize() * (size_t)p_num) {
             for (int i = 0; i < p_num; i++)
-                m_pQuantizer->ReconstructVector(((std::uint8_t*)p_data) + i * (size_t)(m_pQuantizer->GetNumSubvectors()), p_out.Data() + i * (size_t)(m_pQuantizer->ReconstructSize()));
+                quantizer->ReconstructVector(((std::uint8_t*)p_data) + i * (size_t)(quantizer->GetNumSubvectors()), p_out.Data() + i * (size_t)(quantizer->ReconstructSize()));
             return ErrorCode::Success;
         }
         return ErrorCode::Fail;
@@ -222,6 +230,22 @@ public:
     {
         return ErrorCode::Undefined;
     }
+    struct MutationScopeGuard
+    {
+        virtual ~MutationScopeGuard() = default;
+    };
+    virtual std::unique_ptr<MutationScopeGuard> AcquireMutationScope()
+    {
+        return nullptr;
+    }
+    virtual uint64_t TopologyGeneration() const
+    {
+        return 0;
+    }
+    virtual bool IsInKnnStage() const
+    {
+        return false;
+    }
 
     static ErrorCode LoadIndexFromFile(const std::string& p_file, std::shared_ptr<VectorIndex>& p_vectorIndex);
 
@@ -247,6 +271,14 @@ public:
 
     virtual ErrorCode LoadIndexDataFromMemory(const std::vector<ByteArray>& p_indexBlobs) = 0;
 
+    virtual ErrorCode PrepareSaveIndexToDir(const std::string& p_folderPath) { return ErrorCode::Success; }
+
+    virtual void RollbackSaveIndexToDir(const std::string& p_folderPath) {}
+
+    virtual ErrorCode FinalizeSaveIndexToDir(const std::string& p_folderPath) { return ErrorCode::Success; }
+
+    virtual ErrorCode FinalizeLoadIndex(bool p_fromDirectory, const std::string& p_loaderDir = std::string()) { return ErrorCode::Success; }
+
     virtual ErrorCode DeleteIndex(const SizeType& p_id) = 0;
 
     virtual ErrorCode ResetIndex(const SizeType& p_id) = 0;
@@ -262,6 +294,11 @@ public:
     void UpdateMetaMapping(const std::string& meta, SizeType i);
 
     void BuildMetaMapping(bool p_checkDeleted = true);
+
+protected:
+    SizeType ExchangeMetaMapping(const std::string& meta, SizeType i);
+
+public:
 
     virtual ErrorCode Check()
     {

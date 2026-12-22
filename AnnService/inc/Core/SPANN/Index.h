@@ -49,6 +49,8 @@ namespace SPTAG
         template<typename T>
 	    class SPANNResultIterator;
         template<typename T>
+        class SPANNKnnResultIterator;
+        template<typename T>
         class ExtraDynamicSearcher;
 
         template<typename T>
@@ -57,6 +59,7 @@ namespace SPTAG
         class Index : public VectorIndex
         {
             friend class SPANNResultIterator<T>;
+            friend class SPANNKnnResultIterator<T>;
             friend class ExtraDynamicSearcher<T>;
         private:
             struct LayerSaveGuard : SaveOperationGuard
@@ -128,6 +131,88 @@ namespace SPTAG
             std::atomic_uint64_t m_addIndexLockWaitMaxUs{0};
             std::atomic_uint64_t m_addIndexLockHoldMaxUs{0};
 
+            struct KnnPromotionLogEntry
+            {
+                std::uint8_t op = 0;
+                SizeType vid = -1;
+            };
+
+            struct LayerMutationScopeGuard : MutationScopeGuard
+            {
+                LayerReadLock lock;
+                LayerMutationScopeGuard(LayerMutex &mutex, bool enabled) : lock(mutex, enabled) {}
+            };
+
+            std::shared_ptr<COMMON::ResidentMemory::Account> m_residentAccount =
+                COMMON::ResidentMemory::CurrentAccount();
+            std::atomic_bool m_knnMode{false};
+            std::atomic_bool m_promotingFromKnn{false};
+            std::atomic_bool m_knnPromotionRequested{false};
+            std::atomic_uint64_t m_topologyGeneration{0};
+            std::atomic_uint64_t m_configGeneration{0};
+            mutable LayerMutex m_knnMutex;
+            COMMON::Dataset<T> m_knnVectors;
+            COMMON::Dataset<std::uint8_t> m_knnDeleted;
+            std::atomic<SizeType> m_knnCount{0};
+            std::atomic<SizeType> m_knnDeletedCount{0};
+            std::vector<KnnPromotionLogEntry> m_knnPromotionLog;
+            std::atomic_bool m_knnPromotionInvalidated{false};
+            std::atomic_bool m_knnStateCorrupted{false};
+            std::mutex m_knnWalMutex;
+            int m_knnWalFd = -1;
+            bool m_knnWalEnabled = false;
+            bool m_knnWalBroken = false;
+            bool m_knnWalIdentityValid = false;
+            std::uint64_t m_knnWalId0 = 0;
+            std::uint64_t m_knnWalId1 = 0;
+            std::uint64_t m_knnWalId2 = 0;
+            std::string m_knnWalPath;
+            std::string m_ownedTempStorageDir;
+            bool m_buildingFreshKnnCheckpoint = false;
+            struct ActiveSaveState
+            {
+                explicit ActiveSaveState(std::shared_ptr<COMMON::ResidentMemory::Account> account)
+                    : stagedIndexDirOwner(account),
+                      stagedMetaFileOwner(account),
+                      stagedMetaIdxFileOwner(account),
+                      stagedQuantFileOwner(account)
+                {
+                }
+                ~ActiveSaveState() noexcept;
+                std::string activeSaveDir;
+                bool saveRollbackActive = false;
+                bool saveLoaderReplaced = false;
+                bool saveRelocatingDir = false;
+                bool stagedKnnGenAllocated = false;
+                bool createdFreshGen0Wal = false;
+                std::uint64_t stagedKnnGen = 0;
+                int stagedWalFd = -1;
+                std::string stagedWalPath;
+                bool stagedWalIdentityValid = false;
+                std::uint64_t stagedWalId0 = 0;
+                std::uint64_t stagedWalId1 = 0;
+                std::uint64_t stagedWalId2 = 0;
+                bool destHadExistingLoader = false;
+                bool destPrevInKnnStage = false;
+                std::uint64_t destPrevKnnGen = 0;
+                std::string destPrevMetaFile;
+                std::string destPrevMetaIdxFile;
+                std::string destPrevQuantFile;
+
+                std::uint64_t stagedKnnCheckpointGen = 0;
+                COMMON::ResidentStringOwners<1> stagedIndexDirOwner;
+                std::string stagedIndexDir;
+                COMMON::ResidentStringOwners<1> stagedMetaFileOwner;
+                std::string stagedMetaFile;
+                COMMON::ResidentStringOwners<1> stagedMetaIdxFileOwner;
+                std::string stagedMetaIdxFile;
+                COMMON::ResidentStringOwners<1> stagedQuantFileOwner;
+                std::string stagedQuantFile;
+                bool swappedQuantFile = false;
+                bool stateSwappedIn = false;
+            };
+            std::unique_ptr<ActiveSaveState> m_activeSaveState;
+
             std::shared_ptr<Helper::Concurrent::ConcurrentQueue<int>> m_freeWorkSpaceIds;
             std::atomic<int> m_workspaceCount = 0;
 
@@ -147,7 +232,7 @@ namespace SPTAG
             {
                 if (m_pQuantizer && !m_pQuantizer->SupportsResidentMemory())
                     return ErrorCode::FailedParseValue;
-                if (!m_extraSearchers.empty() || !store || !store->Available() || m_options.m_layers < 1 ||
+                if (m_bReady || !m_extraSearchers.empty() || !store || !store->Available() || m_options.m_layers < 1 ||
                     m_options.m_maxID <= 0 ||
                     m_options.m_layers > MaxSize / m_options.m_maxID)
                 {
@@ -183,12 +268,32 @@ namespace SPTAG
                 return ErrorCode::Success;
             }
 
+            std::unique_ptr<MutationScopeGuard> AcquireMutationScope() override
+            {
+                if (!m_layerLockEnabled.load(std::memory_order_acquire))
+                    return nullptr;
+                return std::make_unique<LayerMutationScopeGuard>(m_checkPointLock, true);
+            }
+
+            std::uint64_t TopologyGeneration() const override
+            {
+                return m_topologyGeneration.load(std::memory_order_acquire);
+            }
+
+            bool IsInKnnStage() const override
+            {
+                return m_knnMode.load(std::memory_order_acquire);
+            }
+
             ErrorCode DrainUpdates() override
             {
-                if (m_extraSearchers.empty())
-                    return ErrorCode::EmptyIndex;
                 while (!AllFinished())
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                LayerReadLock topology(m_layerMutex, m_layerLockEnabled);
+                if (m_knnMode.load(std::memory_order_acquire))
+                    return m_bReady ? ErrorCode::Success : ErrorCode::EmptyIndex;
+                if (m_extraSearchers.empty())
+                    return ErrorCode::EmptyIndex;
                 if (m_options.m_postingStore && m_topIndex)
                 {
                     const auto status = m_topIndex->DrainUpdates();
@@ -200,6 +305,9 @@ namespace SPTAG
 
             ErrorCode GetUpdateStatus() const override
             {
+                LayerReadLock topology(m_layerMutex, m_layerLockEnabled);
+                if (m_knnMode.load(std::memory_order_acquire))
+                    return m_bReady ? ErrorCode::Success : ErrorCode::EmptyIndex;
                 if (m_extraSearchers.empty())
                     return ErrorCode::EmptyIndex;
                 if (m_options.m_postingStore && (!m_topIndex || m_topIndex->GetUpdateStatus() != ErrorCode::Success))
@@ -223,13 +331,23 @@ namespace SPTAG
 
             void SetQuantizerADC(bool p_enableADC) override
             {
-                LayerReadLock mutations(m_checkPointLock, m_layerLockEnabled);
-                LayerReadLock topology(m_layerMutex, m_layerLockEnabled);
+                const bool lockMutations = m_layerLockEnabled.load(std::memory_order_acquire) &&
+                                           !LayerReadLock::IsHeld(m_checkPointLock);
+                const bool lockTopology = m_layerLockEnabled.load(std::memory_order_acquire) &&
+                                          !LayerReadLock::IsHeld(m_layerMutex);
+                std::unique_lock<LayerMutex> mutations(m_checkPointLock, std::defer_lock);
+                std::unique_lock<LayerMutex> topology(m_layerMutex, std::defer_lock);
+                if (lockMutations)
+                    mutations.lock();
+                if (lockTopology)
+                    topology.lock();
                 m_options.m_enableADC = p_enableADC;
-                VectorIndex::SetQuantizerADC(p_enableADC);
+                if (m_pQuantizer)
+                    m_pQuantizer->SetEnableADC(p_enableADC);
                 if (m_topIndex) {
                     m_topIndex->SetQuantizerADC(p_enableADC);
                 }
+                m_configGeneration.fetch_add(1, std::memory_order_acq_rel);
             }
 
             void InitWorkSpace(ExtraWorkSpace* p_exWorkSpace, bool clear = false) const
@@ -289,8 +407,22 @@ namespace SPTAG
             {
                 return m_options.m_postingStore ? m_managedNextID.load() : GetNumSamples(0);
             }
-            inline SizeType GetNumSamples(int layer) const { LayerReadLock lock(m_layerMutex, m_layerLockEnabled); if (layer < m_extraSearchers.size()) return m_extraSearchers[layer]->GetNumSamples(); else return m_topIndex->GetNumSamples(); }
-            inline DimensionType GetFeatureDim() const { LayerReadLock lock(m_layerMutex, m_layerLockEnabled); return m_topIndex->GetFeatureDim(); }
+            inline SizeType GetNumSamples(int layer) const
+            {
+                LayerReadLock lock(m_layerMutex, m_layerLockEnabled);
+                if (m_knnMode.load(std::memory_order_acquire))
+                    return m_knnCount.load(std::memory_order_acquire) -
+                           m_knnDeletedCount.load(std::memory_order_acquire);
+                if (layer < m_extraSearchers.size()) return m_extraSearchers[layer]->GetNumSamples();
+                return m_topIndex ? m_topIndex->GetNumSamples() : 0;
+            }
+            inline DimensionType GetFeatureDim() const
+            {
+                LayerReadLock lock(m_layerMutex, m_layerLockEnabled);
+                if (m_knnMode.load(std::memory_order_acquire) || !m_topIndex)
+                    return m_options.m_dim;
+                return m_topIndex->GetFeatureDim();
+            }
             inline SizeType GetValueSize() const { return m_options.m_dim * sizeof(T); }
 
             inline int GetCurrMaxCheck() const { return m_options.m_maxCheck; }
@@ -299,7 +431,19 @@ namespace SPTAG
             inline IndexAlgoType GetIndexAlgoType() const { return IndexAlgoType::SPANN; }
             inline VectorValueType GetVectorValueType() const { return GetEnumValueType<T>(); }
 
-            void SetQuantizer(std::shared_ptr<SPTAG::COMMON::IQuantizer> quantizer);
+            void SetQuantizer(std::shared_ptr<SPTAG::COMMON::IQuantizer> quantizer) override;
+
+            std::shared_ptr<SPTAG::COMMON::IQuantizer> GetQuantizer() override
+            {
+                LayerReadLock lock(m_layerMutex, m_layerLockEnabled);
+                return m_pQuantizer;
+            }
+
+            std::shared_ptr<const SPTAG::COMMON::IQuantizer> GetQuantizer() const override
+            {
+                LayerReadLock lock(m_layerMutex, m_layerLockEnabled);
+                return m_pQuantizer;
+            }
 
             inline float AccurateDistance(const void* pX, const void* pY) const { 
                 if (m_options.m_distCalcMethod == DistCalcMethod::L2) return m_fComputeDistance((const T*)pX, (const T*)pY, m_options.m_dim);
@@ -319,6 +463,11 @@ namespace SPTAG
             inline bool ContainSample(const SizeType idx) const { return ContainSample(idx, 0); }
             inline bool ContainSample(const SizeType idx, int layer) const { 
                 LayerReadLock lock(m_layerMutex, m_layerLockEnabled);
+                if (m_knnMode.load(std::memory_order_acquire))
+                {
+                    std::shared_lock<LayerMutex> knnLock(m_knnMutex);
+                    return idx >= 0 && idx < m_knnCount.load(std::memory_order_acquire) && (*m_knnDeleted[idx]) == 0;
+                }
                 if (layer < m_extraSearchers.size()) return m_extraSearchers[layer]->ContainSample(idx); 
                 else {
                     auto it = m_topGlobalToLocalID.find(idx);
@@ -331,6 +480,13 @@ namespace SPTAG
             {
                 LayerReadLock lock(m_layerMutex, m_layerLockEnabled);
                 std::shared_ptr<std::vector<std::uint64_t>> buffersize(new std::vector<std::uint64_t>);
+                if (m_knnMode.load(std::memory_order_acquire))
+                {
+                    std::shared_lock<LayerMutex> knnLock(m_knnMutex);
+                    buffersize->push_back(m_knnVectors.BufferSize());
+                    buffersize->push_back(m_knnDeleted.BufferSize());
+                    return std::move(buffersize);
+                }
                 auto headIndexBufferSize = m_topIndex->BufferSize();
                 buffersize->insert(buffersize->end(), headIndexBufferSize->begin(), headIndexBufferSize->end());
                 buffersize->push_back(sizeof(long long) * m_topIndex->GetNumSamples());
@@ -341,6 +497,16 @@ namespace SPTAG
             {
                 LayerReadLock lock(m_layerMutex, m_layerLockEnabled);
                 std::shared_ptr<std::vector<std::string>> files(new std::vector<std::string>);
+                if (m_knnMode.load(std::memory_order_acquire))
+                {
+                    const std::string prefix =
+                        m_options.m_knnCheckpointGen > 0
+                            ? (std::string("knn_ckpt_") + std::to_string(m_options.m_knnCheckpointGen) + FolderSep)
+                            : std::string();
+                    files->push_back(prefix + "knn_vectors.bin");
+                    files->push_back(prefix + "knn_deleted.bin");
+                    return std::move(files);
+                }
                 auto headfiles = m_topIndex->GetIndexFiles();
                 for (auto file : *headfiles) {
                     files->push_back(m_options.m_headIndexFolder + FolderSep + file);
@@ -355,6 +521,10 @@ namespace SPTAG
             ErrorCode LoadConfig(Helper::IniReader& p_reader);
             ErrorCode LoadIndexData(const std::vector<std::shared_ptr<Helper::DiskIO>>& p_indexStreams);
             ErrorCode LoadIndexDataFromMemory(const std::vector<ByteArray>& p_indexBlobs);
+            ErrorCode PrepareSaveIndexToDir(const std::string& p_folderPath) override;
+            void RollbackSaveIndexToDir(const std::string& p_folderPath) override;
+            ErrorCode FinalizeSaveIndexToDir(const std::string& p_folderPath) override;
+            ErrorCode FinalizeLoadIndex(bool p_fromDirectory, const std::string& p_loaderDir = std::string()) override;
 
             using VectorIndex::BuildIndex;
             using VectorIndex::AddIndex;
@@ -389,10 +559,18 @@ namespace SPTAG
 
             inline const void* GetSample(const SizeType idx) const { return nullptr; }
             inline SizeType GetNumDeleted() const { return GetNumDeleted(0); }
-            inline SizeType GetNumDeleted(int layer) const { LayerReadLock lock(m_layerMutex, m_layerLockEnabled); if (layer < m_extraSearchers.size()) return m_extraSearchers[layer]->GetNumDeleted(); else return m_topIndex->GetNumDeleted(); }
+            inline SizeType GetNumDeleted(int layer) const
+            {
+                LayerReadLock lock(m_layerMutex, m_layerLockEnabled);
+                if (m_knnMode.load(std::memory_order_acquire))
+                    return 0;
+                if (layer < m_extraSearchers.size()) return m_extraSearchers[layer]->GetNumDeleted();
+                return m_topIndex ? m_topIndex->GetNumDeleted() : 0;
+            }
             inline bool NeedRefine() const
             {
                 LayerReadLock lock(m_layerMutex, m_layerLockEnabled);
+                if (m_knnMode.load(std::memory_order_acquire) || !m_topIndex) return false;
                 // Coordinated checkpoints preserve head slots and mappings; topology rebuilds compact them.
                 if (m_layerLockEnabled) return false;
                 return m_topIndex->NeedRefine();
@@ -450,6 +628,9 @@ namespace SPTAG
             ErrorCode GetHeadIndexMapping(int tolayer, std::vector<SizeType>& globalIDs) {
                 LayerReadLock lock(m_layerMutex, m_layerLockEnabled);
                 globalIDs.clear();
+                if (m_knnMode.load(std::memory_order_acquire)) {
+                    return ErrorCode::Success;
+                }
                 if (tolayer >= m_extraSearchers.size()) {
                     for (SizeType i = 0; i < m_topLocalToGlobalID.R(); i++) {
                         if (m_topIndex->ContainSample(i))
@@ -514,6 +695,20 @@ namespace SPTAG
             ErrorCode ValidateDynamicLayers() const;
             void StartLayerResizeWorker();
             void RequestLayerResize();
+            void RequestKnnPromotionIfNeeded();
+            ErrorCode EnsureKnnDatasetRowsLocked(SizeType targetRows, SizeType& prevVecR, SizeType& prevDelR);
+            void RollbackKnnDatasetRowsLocked(SizeType prevVecR, SizeType prevDelR);
+            void ReplaceDuplicateKnnMetaLocked(const std::string& meta, SizeType newVID, SizeType validBound);
+            void CloseKnnWalLocked();
+            ErrorCode OpenKnnWalLocked();
+            ErrorCode AppendKnnWalRecord(std::uint8_t op, SizeType beginVID, SizeType count, const void* payload,
+                                         std::uint32_t payloadBytes, std::int64_t* outPreOffset = nullptr);
+            bool RollbackKnnWalToOffset(std::int64_t preOffset);
+            ErrorCode ReplayKnnWal();
+            ErrorCode BuildKnnStage(std::shared_ptr<Helper::VectorSetReader>& p_reader);
+            ErrorCode SearchKnnIndex(QueryResult& p_query, SearchStats* p_stats, bool p_searchDeleted,
+                                     const std::function<bool(const ByteArray&)>& p_filterFunc = nullptr) const;
+            ErrorCode PromoteKnnToSpann();
             bool ShouldAttemptAutomaticShrink() const;
             bool PostingMaintenanceFinished();
             ErrorCode ResizeTopLayer(bool shrink, bool automatic = false);
@@ -544,7 +739,9 @@ namespace SPTAG
             void PrepareDB(std::shared_ptr<Helper::KeyValueIO>& db, int layer = 0);
             
             bool AllFinished() { 
-                if (m_resizeRequested || m_resizeWorkerBusy || m_resizingLayers) return false;
+                if (m_resizeRequested || m_knnPromotionRequested || m_resizeWorkerBusy || m_resizingLayers ||
+                    m_promotingFromKnn)
+                    return false;
                 return PostingMaintenanceFinished();
             }
 
@@ -563,6 +760,7 @@ namespace SPTAG
 
         public:
             void ForceCompaction() { 
+                LayerReadLock lock(m_layerMutex, m_layerLockEnabled);
                 if (m_options.m_storage == Storage::ROCKSDBIO) {
                     for (auto& searcher : m_extraSearchers) {
                         if (searcher) searcher->ForceCompaction(); 

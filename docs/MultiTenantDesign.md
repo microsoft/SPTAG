@@ -64,6 +64,7 @@ not mean the entire native compatibility suite is green.
 Root=/dedicated/path/to/node
 Storage=ROCKSDBIO
 MaxTenants=64
+KnnThreshold=0
 MaxResidentTenants=0
 MaxResidentBytes=34359738368
 ResidentWaitMilliseconds=5000
@@ -169,10 +170,36 @@ SPTAG_AUTO_CHECKPOINT=0|1
 SPTAG_CHECKPOINT_LOG_BYTES=1073741824
 SPTAG_CHECKPOINT_PRESSURE_BYTES=4294967296
 SPTAG_CHECKPOINT_MIN_INTERVAL_SECONDS=300
+SPTAG_KNN_THRESHOLD=0
 ```
 
 Checkpoint numeric overrides must be unsigned integers. In-process callers set
 the corresponding `TenantIndexManager::Limits` fields.
+
+## Adaptive small-dataset KNN stage
+
+Both standalone `SPANN::Index` (`[BuildSSDIndex] KnnThreshold`) and
+`TenantIndexManager` (`Limits::knnThreshold`, `[MultiTenant] KnnThreshold`, or
+per-tenant `[BuildSSDIndex] KnnThreshold`) support an opt-in two-stage adaptive
+mode (`KnnThreshold > 0`, e.g. `5000`):
+
+- **Stage 0 (`live vectors < KnnThreshold`)**: Skips head clustering, BKT/KDT
+  graph construction, and posting I/O, serving exact SIMD KNN over flat
+  in-memory vectors (`knn_vectors.bin`, `knn_deleted.bin`, optional metadata and
+  quantizer). Tenants and standalone indexes may be created with `0` or `< 64`
+  seed vectors (`>= 1` seed vector when RaBitQ quantization is enabled so the
+  quantizer can fit). Standalone persistence uses generation-switched base
+  checkpoints (`knn_ckpt_<gen>/`, `KnnCheckpointGen` in atomically renamed
+  `indexloader.ini`) plus `fdatasync`'d CRC32-framed WAL files (`knn_wal.bin` /
+  `knn_wal_<gen>.bin`) with torn-tail truncation on recovery; `TenantIndexManager`
+  uses the shared `recovery_log` + immutable `snapshot_<N>/` checkpoints.
+- **Background promotion (`live vectors >= KnnThreshold`)**: A background worker
+  snapshots Stage-0 vectors, builds the `Head + Posting` index without blocking
+  foreground `Search`, `AddIndex` / `Insert`, or `DeleteIndex`, replays
+  concurrent delta mutations, durably stages `HeadIndex/*`, `spann_metadata.bin`,
+  `spann_quantizer.bin`, and `indexloader.ini`, and atomically switches over
+  under `LayerMutex`. Promotion is one-way (subsequent deletes do not downgrade
+  `Head + Posting` back to Stage 0).
 
 ## TiKV repair and performance boundaries
 

@@ -566,7 +566,9 @@ namespace SPTAG
                 SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Save %s To %s\n", name.c_str(), sDataPointsFileName.c_str());
                 auto ptr = f_createIO();
                 if (ptr == nullptr || !ptr->Initialize(sDataPointsFileName.c_str(), std::ios::binary | std::ios::out)) return ErrorCode::FailedCreateFile;
-                return Save(ptr);
+                ErrorCode ret = Save(ptr);
+                if (!ptr->FlushAndClose() && ret == ErrorCode::Success) return ErrorCode::DiskIOFail;
+                return ret;
             }
 
             ErrorCode Load(std::shared_ptr<Helper::DiskIO> pInput, SizeType blockSize, SizeType capacity)
@@ -575,8 +577,13 @@ namespace SPTAG
                 DimensionType c;
                 IOBINARY(pInput, ReadBinary, sizeof(SizeType), (char*)&(r));
                 IOBINARY(pInput, ReadBinary, sizeof(DimensionType), (char*)(&c));
+                if (r < 0 || c <= 0) return ErrorCode::FailedParseValue;
 
-                if (data == nullptr || r != rows + incRows) Initialize(r, c, blockSize, capacity);
+                if (data == nullptr || r != rows + incRows || c != mycols)
+                {
+                    ErrorCode ret = Initialize(r, c, blockSize, capacity);
+                    if (ret != ErrorCode::Success) return ret;
+                }
                 
                 for (SizeType i = 0; i < r; i++) {
                     IOBINARY(pInput, ReadBinary, sizeof(T) * mycols, (char*)At(i));
@@ -603,8 +610,10 @@ namespace SPTAG
 
                 C = *((DimensionType*)pDataPointsMemFile);
                 pDataPointsMemFile += sizeof(DimensionType);
+                if (R < 0 || C <= 0) return ErrorCode::FailedParseValue;
 
-                Initialize(R, C, blockSize, capacity, (char*)pDataPointsMemFile);
+                ErrorCode ret = Initialize(R, C, blockSize, capacity, (char*)pDataPointsMemFile);
+                if (ret != ErrorCode::Success) return ret;
                 SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Load %s (%d,%d) Finish!\n", name.c_str(), R, C);
                 return ErrorCode::Success;
             }

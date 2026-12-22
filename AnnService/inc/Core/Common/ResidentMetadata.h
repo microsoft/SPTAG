@@ -17,6 +17,7 @@ namespace COMMON
 // fields remain std::string for source compatibility.
 template <size_t Count> class ResidentStringOwners
 {
+    template <size_t> friend class ResidentStringOwners;
     struct Entry
     {
         std::string *target = nullptr;
@@ -45,6 +46,31 @@ template <size_t Count> class ResidentStringOwners
             m_entries[0].target = &myTarget;
         if (other.m_entries[0].target || other.m_entries[0].charge.Bytes())
             other.m_entries[0].target = &otherTarget;
+    }
+    void SwapWithSingle(ResidentStringOwners<1> &single, std::string &myTarget, std::string &singleTarget) noexcept
+    {
+        Entry *entry = nullptr;
+        for (auto &candidate : m_entries)
+            if (candidate.target == &myTarget)
+            {
+                entry = &candidate;
+                break;
+            }
+        if (!entry)
+            for (auto &candidate : m_entries)
+                if (!candidate.target)
+                {
+                    entry = &candidate;
+                    break;
+                }
+        myTarget.swap(singleTarget);
+        if (entry)
+        {
+            std::swap(entry->charge, single.m_entries[0].charge);
+            entry->target = (!myTarget.empty() || entry->charge.Bytes()) ? &myTarget : nullptr;
+            single.m_entries[0].target =
+                (!singleTarget.empty() || single.m_entries[0].charge.Bytes()) ? &singleTarget : nullptr;
+        }
     }
     void Assign(std::string &target, std::string staging)
     {

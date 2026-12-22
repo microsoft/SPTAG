@@ -191,7 +191,7 @@ try
         return Failure("TiKV postings require a build with both ROCKSDB and TIKV", ErrorCode::FailedParseValue);
 #endif
     if (root.empty() || !limits.maxTenants || limits.maxVectorsPerTenant < 64 || limits.maxDimension <= 0 ||
-        limits.maxResults <= 0 || !limits.cacheBytes || !limits.maxResidentBytes ||
+        limits.maxResults <= 0 || limits.knnThreshold < 0 || !limits.cacheBytes || !limits.maxResidentBytes ||
         (limits.autoCheckpoint &&
          (!limits.checkpointLogBytes || limits.checkpointPressureBytes < limits.checkpointLogBytes)) ||
         (limits.posting.storage != Storage::ROCKSDBIO && limits.posting.storage != Storage::FILEIO &&
@@ -544,7 +544,8 @@ ErrorCode TenantIndexManager::Create(const std::string &name, VectorValueType ty
         return status;
     if (name.empty() || name.size() > 1024 || m_tenants.count(name) || m_tenants.size() >= m_limits.maxTenants ||
         dimension <= 0 || dimension > m_limits.maxDimension || GetValueTypeSize(type) == 0 ||
-        (metric != DistCalcMethod::L2 && metric != DistCalcMethod::Cosine) || count < 64 || postingLayers < 0 ||
+        (metric != DistCalcMethod::L2 && metric != DistCalcMethod::Cosine) || count < 0 ||
+        count > m_limits.maxVectorsPerTenant || postingLayers < 0 ||
         (headIndexAlgo != IndexAlgoType::Undefined && headIndexAlgo != IndexAlgoType::BKT &&
          headIndexAlgo != IndexAlgoType::KDT))
         return Failure("Invalid create request, duplicate tenant, or node capacity", ErrorCode::FailedParseValue);
@@ -554,7 +555,7 @@ ErrorCode TenantIndexManager::Create(const std::string &name, VectorValueType ty
     tenant->type = type;
     tenant->dimension = dimension;
     tenant->metric = metric;
-    if (!ValidVectors(*tenant, vectors, count))
+    if ((count == 0 && vectors.Length() != 0) || (count > 0 && !ValidVectors(*tenant, vectors, count)))
         return Failure("Invalid seed vectors", ErrorCode::FailedParseValue);
     bool useRaBitQ = false;
     int rabitqBits = 4;
@@ -611,6 +612,8 @@ ErrorCode TenantIndexManager::Create(const std::string &name, VectorValueType ty
     tenant->index = VectorIndex::CreateInstance(IndexAlgoType::SPANN, storedType);
     if (!tenant->index)
         return Failure("Unsupported vector type", ErrorCode::FailedParseValue);
+    if (m_limits.knnThreshold > 0)
+        tenant->index->SetParameter("KnnThreshold", std::to_string(m_limits.knnThreshold).c_str(), "BuildSSDIndex");
     if (useRaBitQ)
         tenant->index->SetParameter("EnableADC", rabitqADC ? "true" : "false", "BuildSSDIndex");
     if (configuration)
@@ -619,6 +622,15 @@ ErrorCode TenantIndexManager::Create(const std::string &name, VectorValueType ty
                 if ((status = tenant->index->SetParameter(parameter.first.c_str(), parameter.second.c_str(),
                                                           section)) != ErrorCode::Success)
                     return status;
+    SizeType effectiveKnnThreshold = 0;
+    if (!Helper::Convert::ConvertStringTo<SizeType>(
+            tenant->index->GetParameter("KnnThreshold", "BuildSSDIndex").c_str(), effectiveKnnThreshold) ||
+        effectiveKnnThreshold < 0)
+        return Failure("Invalid KnnThreshold setting", ErrorCode::FailedParseValue);
+    if (effectiveKnnThreshold <= 0 && count < 64)
+        return Failure("Invalid create request, duplicate tenant, or node capacity", ErrorCode::FailedParseValue);
+    if (useRaBitQ && count <= 0)
+        return Failure("RaBitQ quantization requires at least one seed vector", ErrorCode::FailedParseValue);
     if (useRaBitQ && rabitqADCExplicit)
         tenant->index->SetParameter("EnableADC", rabitqADC ? "true" : "false", "BuildSSDIndex");
     if (postingLayers && tenant->index->SetParameter("Layers", std::to_string(postingLayers).c_str(),
@@ -660,8 +672,12 @@ ErrorCode TenantIndexManager::Create(const std::string &name, VectorValueType ty
             if (!SafeRelativePath(file))
                 return Failure("Head files must stay within the tenant directory", ErrorCode::FailedParseValue);
     }
-    auto seed = ByteArray::Alloc(vectors.Length());
-    memcpy(seed.Data(), vectors.Data(), vectors.Length());
+    ByteArray seed = ByteArray::c_empty;
+    if (count > 0)
+    {
+        seed = ByteArray::Alloc(vectors.Length());
+        memcpy(seed.Data(), vectors.Data(), vectors.Length());
+    }
     DimensionType storedDimension = dimension;
     bool buildNormalized = false;
 #ifdef RABITQ
@@ -736,7 +752,8 @@ ErrorCode TenantIndexManager::Save(Tenant &tenant)
     auto status = tenant.index->DrainUpdates();
     if (status != ErrorCode::Success)
         return status;
-    if (tenant.hasSnapshot && tenant.sequence == tenant.savedSequence)
+    const std::uint64_t currentTopology = tenant.index->TopologyGeneration();
+    if (tenant.hasSnapshot && tenant.sequence == tenant.savedSequence && currentTopology == tenant.savedTopology)
         return ErrorCode::Success;
     if ((status = tenant.index->SaveIndex(Directory(tenant), nullptr, true)) != ErrorCode::Success)
         return status;
@@ -749,7 +766,7 @@ ErrorCode TenantIndexManager::Save(Tenant &tenant)
     if (!Helper::Convert::ConvertStringTo<bool>(
             tenant.index->GetParameter("DistributedVersionMap", "BuildSSDIndex").c_str(), distributed))
         return Failure("Invalid version map mode in snapshot");
-    if (m_limits.posting.storage != Storage::TIKVIO || !distributed)
+    if (!tenant.index->IsInKnnStage() && (m_limits.posting.storage != Storage::TIKVIO || !distributed))
     {
         const auto versionFile = tenant.index->GetParameter("DeletedIDs", "Base");
         for (int layer = 0; layer < layers; ++layer)
@@ -830,6 +847,7 @@ ErrorCode TenantIndexManager::Save(Tenant &tenant)
     {
         std::lock_guard<std::mutex> cache(m_cacheMutex);
         tenant.savedSequence = tenant.sequence;
+        tenant.savedTopology = currentTopology;
         tenant.hasSnapshot = true;
         tenant.filesReady = true;
         tenant.stats.snapshotBytes = snapshotBytes;
@@ -1172,6 +1190,10 @@ try
         return status;
     {
         std::lock_guard<std::mutex> cache(m_cacheMutex);
+        // The restored on-disk snapshot always corresponds to initial topology generation 0;
+        // if background Stage-0 -> SPANN promotion completed during LoadLocked, TopologyGeneration() > 0
+        // must remain dirty relative to savedTopology so Checkpoint/Unload persists the promoted index.
+        tenant.savedTopology = 0;
         tenant.stats.snapshotBytes = snapshotBytes;
         tenant.filesReady = true;
     }
@@ -1325,9 +1347,20 @@ ErrorCode TenantIndexManager::Apply(Tenant &tenant, const std::string &record)
             return Failure("Invalid recovery vector size");
         COMMON::ResidentMemory::Reservation reservation;
         CapacityWait wait(m_limits.residentWaitMilliseconds);
-        if ((status = ReserveCapacity(tenant, tenant.index->ResidentGrowthBytes(static_cast<SizeType>(count)),
-                                      reservation, wait)) != ErrorCode::Success)
-            return status;
+        std::unique_ptr<VectorIndex::MutationScopeGuard> mutationScope;
+        std::uint64_t topologyGen = tenant.index->TopologyGeneration();
+        for (;;)
+        {
+            reservation.Reset();
+            if ((status = ReserveCapacity(tenant, tenant.index->ResidentGrowthBytes(static_cast<SizeType>(count)),
+                                          reservation, wait)) != ErrorCode::Success)
+                return status;
+            mutationScope = tenant.index->AcquireMutationScope();
+            if (tenant.index->TopologyGeneration() == topologyGen)
+                break;
+            mutationScope.reset();
+            topologyGen = tenant.index->TopologyGeneration();
+        }
         COMMON::ResidentMemory::Scope memory(tenant.memory, &reservation);
         if ((status = tenant.index->PrepareResidentGrowth(static_cast<SizeType>(count))) != ErrorCode::Success)
             return status;
@@ -1351,6 +1384,7 @@ ErrorCode TenantIndexManager::Apply(Tenant &tenant, const std::string &record)
     }
     else if (operation == 2 && reader.End())
     {
+        auto mutationScope = tenant.index->AcquireMutationScope();
         status = tenant.index->DeleteIndex(static_cast<SizeType>(id));
     }
     else
@@ -1430,9 +1464,20 @@ ErrorCode TenantIndexManager::Insert(const std::string &name, const ByteArray &v
             return Poison(status);
         if (static_cast<int64_t>(tenant.index->GetNumSamples()) + count > m_limits.maxVectorsPerTenant)
             return ErrorCode::MemoryOverFlow;
-        if ((status = ReserveCapacity(tenant, tenant.index->ResidentGrowthBytes(count), reservation, *wait)) !=
-            ErrorCode::Success)
-            return status;
+        std::unique_ptr<VectorIndex::MutationScopeGuard> mutationScope;
+        std::uint64_t topologyGen = tenant.index->TopologyGeneration();
+        for (;;)
+        {
+            reservation.Reset();
+            if ((status = ReserveCapacity(tenant, tenant.index->ResidentGrowthBytes(count), reservation, *wait)) !=
+                ErrorCode::Success)
+                return status;
+            mutationScope = tenant.index->AcquireMutationScope();
+            if (tenant.index->TopologyGeneration() == topologyGen)
+                break;
+            mutationScope.reset();
+            topologyGen = tenant.index->TopologyGeneration();
+        }
         COMMON::ResidentMemory::Scope memory(tenant.memory, &reservation);
         if ((status = tenant.index->PrepareResidentGrowth(count)) != ErrorCode::Success)
             return status;
@@ -1528,6 +1573,7 @@ ErrorCode TenantIndexManager::DeleteVector(const std::string &name, SizeType id)
     Lease lease;
     if ((status = Acquire(tenant, lease, true)) != ErrorCode::Success)
         return status;
+    auto mutationScope = tenant.index->AcquireMutationScope();
     std::lock_guard<std::mutex> lock(tenant.submitMutex);
     if ((status = Ready()) != ErrorCode::Success)
         return status;
@@ -1861,7 +1907,9 @@ void TenantIndexManager::GetStats(NodeStats &node, std::vector<TenantStats> &ten
         stats.activeRequests += m_readers.Active(&tenant);
         stats.name = tenant.name;
         stats.indexID = tenant.id;
-        stats.dirty = !tenant.hasSnapshot || tenant.sequence != tenant.savedSequence;
+        const bool topologyDirty = stats.state == Residency::Resident && tenant.index &&
+                                   tenant.index->TopologyGeneration() != tenant.savedTopology;
+        stats.dirty = !tenant.hasSnapshot || tenant.sequence != tenant.savedSequence || topologyDirty;
         tenants.emplace_back(std::move(stats));
     }
 }

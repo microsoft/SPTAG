@@ -10,6 +10,7 @@
 #include "rabitqlib/quantization/rabitq.hpp"
 #include "rabitqlib/utils/space.hpp"
 
+#include <atomic>
 #include <memory>
 #include <vector>
 
@@ -109,7 +110,7 @@ private:
     DimensionType m_padded_dimension = 0;
     int m_bits = 0;
     bool m_normalize = false;
-    bool m_enable_adc = false;
+    std::atomic<bool> m_enable_adc{false};
     rabitqlib::quant::RabitqConfig m_quantizer_config;
     rabitqlib::ex_ipfunc m_ip_func = nullptr;
     ResidentVector<float> m_centroid;

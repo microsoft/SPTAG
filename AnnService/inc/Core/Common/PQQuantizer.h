@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <atomic>
 #include <limits>
 #include <memory>
 
@@ -91,7 +92,7 @@ namespace SPTAG
             int m_KsPerSubvector;
             DimensionType m_DimPerSubvector;
             int m_BlockSize;
-            bool m_EnableADC;
+            std::atomic<bool> m_EnableADC{false};
             DistCalcMethod m_distCalcMethod = DistCalcMethod::L2;
             const int m_base = COMMON::Utils::GetBase<T>() * COMMON::Utils::GetBase<T>();
 
@@ -400,13 +401,13 @@ namespace SPTAG
         template <typename T>
         bool PQQuantizer<T>::GetEnableADC() const
         {
-            return m_EnableADC;
+            return m_EnableADC.load(std::memory_order_acquire);
         }
 
         template <typename T>
         void PQQuantizer<T>::SetEnableADC(bool enableADC)
         {
-            m_EnableADC = enableADC;
+            m_EnableADC.store(enableADC, std::memory_order_release);
         }
 
         template <typename T>

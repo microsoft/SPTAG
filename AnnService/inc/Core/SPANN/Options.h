@@ -53,6 +53,11 @@ namespace SPTAG {
                 else
                     field = std::forward<U>(value);
             }
+            void SwapResidentString(COMMON::ResidentStringOwners<1> &single, std::string &field,
+                                    std::string &singleTarget) noexcept
+            {
+                m_residentStrings.SwapWithSingle(single, field, singleTarget);
+            }
             // Runtime-only injection; never serialized in index configuration.
             std::shared_ptr<Helper::KeyValueIO> m_postingStore;
             VectorValueType m_valueType;
@@ -264,6 +269,11 @@ namespace SPTAG {
             int m_layerResizeTimeoutSeconds;
             int m_layerResizeCooldownSeconds;
             std::string m_layerStoragePrefixes;
+
+            // Adaptive small-dataset KNN stage
+            SizeType m_knnThreshold;
+            bool m_inKnnStage;
+            std::uint64_t m_knnCheckpointGen;
 
             int GetIOThreadCount() const
             {
