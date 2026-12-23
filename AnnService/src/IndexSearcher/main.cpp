@@ -109,6 +109,9 @@ template <typename T> int Process(std::shared_ptr<SearcherOptions> options, Vect
         dataVectors = dataReader->GetVectorSet();
     }
 
+    if (options->m_truthK < 0)
+        options->m_truthK = options->m_K;
+
     std::shared_ptr<Helper::DiskIO> ftruth;
     int truthDim = 0;
     if (options->m_truthFile != "")
@@ -173,8 +176,6 @@ template <typename T> int Process(std::shared_ptr<SearcherOptions> options, Vect
     }
 
     std::vector<std::string> maxCheck = Helper::StrUtils::SplitString(options->m_maxCheck, "#");
-    if (options->m_truthK < 0)
-        options->m_truthK = options->m_K;
 
     std::vector<std::set<SizeType>> truth(options->m_batch);
     int internalResultNum = options->m_K;
