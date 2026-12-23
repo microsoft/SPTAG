@@ -317,7 +317,7 @@ template <typename T> int Process(std::shared_ptr<SearcherOptions> options, Vect
                     }
                     else
                     {
-                        std::string qid = std::to_string(i);
+                        std::string qid = std::to_string(startQuery + i);
                         if (fp->WriteBinary(qid.length(), qid.c_str()) != qid.length())
                         {
                             SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Cannot write qid %d bytes!\n", qid.length());
