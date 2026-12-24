@@ -1168,6 +1168,7 @@ impl AggregatorService {
                 result_num: merged.len(),
                 with_meta,
                 results: merged,
+                visited_nodes: 0,
             };
             let idx_name = chosen_index_name.unwrap_or_else(|| "aggregated".to_string());
             aggregated

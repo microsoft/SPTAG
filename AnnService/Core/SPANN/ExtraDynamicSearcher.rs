@@ -4402,31 +4402,36 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                     return false;
                 }
                 if !head_old_to_new.is_empty() {
-                    if let Ok(reloaded_head) = crate::Core::load_mem_index_from_folder(&head_folder)
-                    {
-                        if reloaded_head.get_vector_value_type() == VectorValueType::UInt8 {
-                            if let Some(q) = self.inner.parent.quantizer() {
-                                reloaded_head.set_quantizer(Some(q));
+                    let reloaded_head =
+                        match super::index::load_spann_head(&head_folder, opts.storage) {
+                            Ok(head) => head,
+                            Err(error) => {
+                                tracing::error!(?error, path = %head_folder.display(), "Failed to reload compacted head index");
+                                return false;
                             }
+                        };
+                    if reloaded_head.get_vector_value_type() == VectorValueType::UInt8 {
+                        if let Some(q) = self.inner.parent.quantizer() {
+                            reloaded_head.set_quantizer(Some(q));
                         }
-                        let _ = reloaded_head.set_parameter(
-                            "NumberOfThreads",
-                            &opts.ssd_number_of_threads.to_string(),
-                            None,
-                        );
-                        let _ = reloaded_head.set_parameter(
-                            "MaxCheck",
-                            &opts.max_check.to_string(),
-                            None,
-                        );
-                        let _ = reloaded_head.set_parameter(
-                            "HashTableExponent",
-                            &opts.hash_exp.to_string(),
-                            None,
-                        );
-                        head_index = reloaded_head;
-                        self.inner.parent.set_top_index(Some(Arc::clone(&head_index)));
                     }
+                    let _ = reloaded_head.set_parameter(
+                        "NumberOfThreads",
+                        &opts.ssd_number_of_threads.to_string(),
+                        None,
+                    );
+                    let _ = reloaded_head.set_parameter(
+                        "MaxCheck",
+                        &opts.max_check.to_string(),
+                        None,
+                    );
+                    let _ = reloaded_head.set_parameter(
+                        "HashTableExponent",
+                        &opts.hash_exp.to_string(),
+                        None,
+                    );
+                    head_index = reloaded_head;
+                    self.inner.parent.set_top_index(Some(Arc::clone(&head_index)));
                 }
             }
 

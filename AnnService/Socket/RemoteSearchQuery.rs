@@ -601,6 +601,7 @@ impl RemoteSearchResult {
                 result_num: res_num,
                 with_meta,
                 results: results_vec,
+                visited_nodes: 0,
             };
             self.all_index_results
                 .push(IndexSearchResult::new(index_name, qr));

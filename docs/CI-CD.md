@@ -127,6 +127,12 @@ YAML edits required:
 #### Option 1: Custom SPANN / SPFresh Configuration (`"kind": "spfresh"`)
 
 See [`Tools/ci/profiles/sift1m-fileio-layer1.json`](../Tools/ci/profiles/sift1m-fileio-layer1.json).
+
+Use `--suite sift --profile sift1m-fileio-vamana --sift-data-dir <dir>` with
+[`run_local_ci.sh`](../Tools/ci/run_local_ci.sh) to test a Vamana head on SIFT1M.
+This profile sets `[Base] IndexAlgoType=Vamana`; BKT remains the benchmark
+default, including for head selection. This is separate from the SIFT10M
+evidence required for engine changes.
 You can customize `layers`, `value_type`, `dimension`, `dist_calc_method`,
 `ini_overrides`, `"suites"` tags, and declarative `"rules"`, for example
 `Tools/ci/profiles/sift1m-merge24-check4096.json`:

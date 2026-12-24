@@ -171,7 +171,9 @@ pub fn create_any_index(
     value_type: VectorValueType,
 ) -> Option<Arc<dyn VectorIndex>> {
     match algo {
-        IndexAlgoType::BKT | IndexAlgoType::KDT => create_mem_instance(algo, value_type),
+        IndexAlgoType::BKT | IndexAlgoType::KDT | IndexAlgoType::Vamana => {
+            create_mem_instance(algo, value_type)
+        }
         IndexAlgoType::SPANN => match value_type {
             VectorValueType::Int8 => Some(Arc::new(SpannIndex::<i8>::new())),
             VectorValueType::UInt8 => Some(Arc::new(SpannIndex::<u8>::new())),
@@ -193,7 +195,9 @@ pub fn load_any_index(folder: &Path) -> SptagResult<Arc<dyn VectorIndex>> {
     }
     let algo = IndexAlgoType::from_str(&algo_str).map_err(|_| ErrorCode::FailedParseValue)?;
     match algo {
-        IndexAlgoType::BKT | IndexAlgoType::KDT => load_mem_index_from_folder(folder),
+        IndexAlgoType::BKT | IndexAlgoType::KDT | IndexAlgoType::Vamana => {
+            load_mem_index_from_folder(folder)
+        }
         IndexAlgoType::SPANN => {
             let mut val_str = ini.get_parameter("Index", "ValueType", String::new());
             if val_str.is_empty() {

@@ -39,6 +39,7 @@ fn algo_to_str(a: IndexAlgoType) -> &'static str {
         IndexAlgoType::BKT => "BKT",
         IndexAlgoType::KDT => "KDT",
         IndexAlgoType::SPANN => "SPANN",
+        IndexAlgoType::Vamana => "Vamana",
         IndexAlgoType::Undefined => "Undefined",
     }
 }

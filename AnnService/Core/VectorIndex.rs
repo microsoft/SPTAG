@@ -413,6 +413,10 @@ pub trait VectorIndex: Send + Sync {
     fn set_metadata(&self, metadata: Option<Arc<dyn MetadataSet>>);
     fn get_metadata(&self) -> Option<Arc<dyn MetadataSet>>;
 
+    fn supports_slot_reuse(&self) -> bool {
+        false
+    }
+
     fn save_index_to_folder(&self, folder: &Path) -> SptagResult<()>;
 
     /// Saves the index to `folder`, optionally populating `old_to_new` (`reverse_indices`)
@@ -432,13 +436,14 @@ pub trait VectorIndex: Send + Sync {
 pub trait SeekableReadWrite: Read + Write + Seek + Send + Sync {}
 impl<T: Read + Write + Seek + Send + Sync> SeekableReadWrite for T {}
 
-/// Factory for in-memory `BKT` / `KDT` indexes matching `SPTAG::VectorIndex::CreateInstance`.
+/// Factory for in-memory `BKT`, `KDT`, and `Vamana` indexes.
 pub fn create_mem_instance(
     algo: IndexAlgoType,
     value_type: VectorValueType,
 ) -> Option<Arc<dyn VectorIndex>> {
     use crate::Core::BKT::BktIndex;
     use crate::Core::KDT::KdtIndex;
+    use crate::Core::Vamana::VamanaIndex;
     match (algo, value_type) {
         (IndexAlgoType::BKT, VectorValueType::Int8) => Some(Arc::new(BktIndex::<i8>::new())),
         (IndexAlgoType::BKT, VectorValueType::UInt8) => Some(Arc::new(BktIndex::<u8>::new())),
@@ -448,16 +453,28 @@ pub fn create_mem_instance(
         (IndexAlgoType::KDT, VectorValueType::UInt8) => Some(Arc::new(KdtIndex::<u8>::new())),
         (IndexAlgoType::KDT, VectorValueType::Int16) => Some(Arc::new(KdtIndex::<i16>::new())),
         (IndexAlgoType::KDT, VectorValueType::Float) => Some(Arc::new(KdtIndex::<f32>::new())),
+        (IndexAlgoType::Vamana, VectorValueType::Int8) => Some(Arc::new(VamanaIndex::<i8>::new())),
+        (IndexAlgoType::Vamana, VectorValueType::UInt8) => Some(Arc::new(VamanaIndex::<u8>::new())),
+        (IndexAlgoType::Vamana, VectorValueType::Int16) => Some(Arc::new(VamanaIndex::<i16>::new())),
+        (IndexAlgoType::Vamana, VectorValueType::Float) => Some(Arc::new(VamanaIndex::<f32>::new())),
         _ => None,
     }
 }
 
-/// Polymorphic folder loader for in-memory `BKT` / `KDT` indexes.
+/// Polymorphic folder loader for in-memory `BKT`, `KDT`, and `Vamana` indexes.
 pub fn load_mem_index_from_folder(folder: &Path) -> SptagResult<Arc<dyn VectorIndex>> {
+    load_mem_index_with_vamana_options(folder, &[])
+}
+
+pub(crate) fn load_mem_index_with_vamana_options(
+    folder: &Path,
+    vamana_options: &[(&str, &str)],
+) -> SptagResult<Arc<dyn VectorIndex>> {
     use crate::Core::BKT::BktIndex;
     use crate::Core::definition_list::ErrorCode;
     use crate::Core::index_ini::IniReader;
     use crate::Core::KDT::KdtIndex;
+    use crate::Core::Vamana::VamanaIndex;
     use std::str::FromStr;
 
     let ini = IniReader::load_from_file(&folder.join("indexloader.ini"))?;
@@ -495,6 +512,18 @@ pub fn load_mem_index_from_folder(folder: &Path) -> SptagResult<Arc<dyn VectorIn
         }
         (IndexAlgoType::KDT, VectorValueType::Float) => {
             Ok(Arc::new(KdtIndex::<f32>::load_index_from_folder(folder)?))
+        }
+        (IndexAlgoType::Vamana, VectorValueType::Int8) => {
+            Ok(Arc::new(VamanaIndex::<i8>::load_index_from_folder_with_overrides(folder, vamana_options)?))
+        }
+        (IndexAlgoType::Vamana, VectorValueType::UInt8) => {
+            Ok(Arc::new(VamanaIndex::<u8>::load_index_from_folder_with_overrides(folder, vamana_options)?))
+        }
+        (IndexAlgoType::Vamana, VectorValueType::Int16) => {
+            Ok(Arc::new(VamanaIndex::<i16>::load_index_from_folder_with_overrides(folder, vamana_options)?))
+        }
+        (IndexAlgoType::Vamana, VectorValueType::Float) => {
+            Ok(Arc::new(VamanaIndex::<f32>::load_index_from_folder_with_overrides(folder, vamana_options)?))
         }
         _ => Err(ErrorCode::FailedParseValue),
     }

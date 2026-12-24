@@ -1418,8 +1418,15 @@ fn run_benchmark_typed<T: VectorElement>(
         let build_start = Instant::now();
         let posting_limit = (4 * std::mem::size_of::<T>()).to_string();
         let idx = SpannIndex::<T>::new();
-        idx.set_parameter("IndexAlgoType", "BKT", Some("Base"))
-            .unwrap();
+        let head_algo = ini.get_raw_value("Base", "IndexAlgoType").unwrap_or("BKT");
+        match head_algo.parse::<sptag::Core::IndexAlgoType>() {
+            Ok(sptag::Core::IndexAlgoType::BKT
+                | sptag::Core::IndexAlgoType::KDT
+                | sptag::Core::IndexAlgoType::Vamana) => {}
+            _ => return Err(format!("Invalid [Base] IndexAlgoType: {head_algo}")),
+        }
+        idx.set_parameter("IndexAlgoType", head_algo, Some("Base"))
+            .map_err(|e| format!("Could not set [Base] IndexAlgoType: {e:?}"))?;
         idx.set_parameter("DistCalcMethod", &dist_str, Some("Base"))
             .unwrap();
         idx.set_parameter("Dim", &dimension.to_string(), Some("Base"))
@@ -1551,7 +1558,7 @@ fn run_benchmark_typed<T: VectorElement>(
         idx.set_parameter("DistributedVersionMap", "false", Some("BuildSSDIndex"))
             .unwrap();
 
-        // Apply section overrides from INI (`[SelectHead]`, `[BuildHead]`, `[BuildSSDIndex]`, plus TiKV keys in `[Benchmark]`)
+        // Apply head and posting overrides and the legacy TiKV keys under [Benchmark].
         for (k, v) in ini.get_parameters("Benchmark") {
             if matches!(
                 k.to_ascii_lowercase().as_str(),

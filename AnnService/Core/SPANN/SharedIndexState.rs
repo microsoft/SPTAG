@@ -1107,9 +1107,11 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
             .as_ref()
             .ok_or(ErrorCode::EmptyIndex)?;
 
-        if let Some(local_id) = self.top_global_to_local_id.get(&vid).map(|v| *v) {
-            let _ = top.reset_index_by_id(local_id);
-            return Ok(());
+        if !top.supports_slot_reuse() {
+            if let Some(local_id) = self.top_global_to_local_id.get(&vid).map(|v| *v) {
+                let _ = top.reset_index_by_id(local_id);
+                return Ok(());
+            }
         }
 
         let converted_buf: Vec<u8>;
@@ -1157,7 +1159,7 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
         let (begin, end, replica_ranges) = {
             let _wg = self.top_local_to_global_write_lock.lock();
             if let Some(local_id) = self.top_global_to_local_id.get(&vid).map(|v| *v) {
-                let _ = top.reset_index_by_id(local_id);
+                top.reset_index_by_id(local_id)?;
                 let reps = self.numa_top_replicas.load();
                 for rep in reps.iter().skip(1) {
                     let _ = rep.reset_index_by_id(local_id);
@@ -1217,15 +1219,21 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
             return searcher.delete_index(vid);
         }
 
-        let Some(local_id) = self.top_global_to_local_id.get(&vid).map(|v| *v) else {
-            return Err(ErrorCode::VectorNotFound);
-        };
         let top = self
             .top_index
             .load()
             .as_ref()
             .ok_or(ErrorCode::EmptyIndex)?;
+        let reuse_slot = top.supports_slot_reuse();
+        let _slot_guard = reuse_slot.then(|| self.top_local_to_global_write_lock.lock());
+        let Some(local_id) = self.top_global_to_local_id.get(&vid).map(|v| *v) else {
+            return Err(ErrorCode::VectorNotFound);
+        };
         let res = top.delete_index_by_id(local_id);
+        if reuse_slot && res.is_ok() {
+            self.top_local_to_global_id.set_row(local_id, &[-1])?;
+            self.top_global_to_local_id.remove(&vid);
+        }
         let reps = self.numa_top_replicas.load();
         for rep in reps.iter().skip(1) {
             let _ = rep.delete_index_by_id(local_id);

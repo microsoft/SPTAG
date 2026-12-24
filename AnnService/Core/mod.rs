@@ -2,6 +2,7 @@ pub mod BKT;
 pub mod Common;
 pub mod KDT;
 pub mod SPANN;
+pub mod Vamana;
 
 #[path = "CommonDataStructure.rs"]
 pub mod common_data_structure;

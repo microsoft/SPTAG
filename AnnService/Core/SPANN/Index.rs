@@ -22,6 +22,7 @@ use crate::Core::Graph::{
     create_instance, load_index_from_folder as load_mem_index_from_folder,
     query_add_point, query_sort_result, ResultIterator,
 };
+use crate::Core::vector_index::load_mem_index_with_vamana_options;
 use crate::Quantizer::load_quantizer_from_file;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
@@ -30,6 +31,14 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+pub(crate) fn load_spann_head(folder: &Path, storage: Storage) -> SptagResult<Arc<dyn VectorIndex>> {
+    if storage == Storage::STATIC {
+        load_mem_index_from_folder(folder)
+    } else {
+        load_mem_index_with_vamana_options(folder, &[("VamanaDynamicMode", "true")])
+    }
+}
 
 pub struct SpannIndex<T: VectorElement> {
     state: Arc<SharedIndexState<T>>,
@@ -200,7 +209,7 @@ impl<T: VectorElement> SpannIndex<T> {
             folder.join(&opts_snap.head_index_folder)
         };
 
-        let top_idx = load_mem_index_from_folder(&head_folder)?;
+        let top_idx = load_spann_head(&head_folder, opts_snap.storage)?;
         if top_idx.get_vector_value_type() == VectorValueType::UInt8 {
             if let Some(q) = self.state.quantizer.read().clone() {
                 top_idx.set_quantizer(Some(q));
@@ -801,6 +810,9 @@ impl<T: VectorElement> SpannIndex<T> {
             for (k, v) in self.state.top_parameters.read().iter() {
                 let _ = top_idx.set_parameter(k, v, None);
             }
+            if opts.index_algo_type == IndexAlgoType::Vamana && opts.storage != Storage::STATIC {
+                top_idx.set_parameter("VamanaDynamicMode", "true", None)?;
+            }
 
             if let Some(ref vs) = in_mem_head_vs {
                 top_idx.build_index(vs.data(), vs.count(), dims, true)?;
@@ -832,7 +844,7 @@ impl<T: VectorElement> SpannIndex<T> {
                 let head_folder = Path::new(&opts.index_directory).join(&opts.head_index_folder);
                 top_idx.save_index_to_folder(&head_folder)?;
                 drop(top_idx);
-                let reloaded = load_mem_index_from_folder(&head_folder)?;
+                let reloaded = load_spann_head(&head_folder, opts.storage)?;
                 if reloaded.get_vector_value_type() == VectorValueType::UInt8 {
                     reloaded.set_quantizer(quantizer.clone());
                 }
@@ -864,7 +876,7 @@ impl<T: VectorElement> SpannIndex<T> {
         if opts.enable_ssd {
             if self.state.top_index.read().is_none() {
                 let head_folder = Path::new(&opts.index_directory).join(&opts.head_index_folder);
-                let loaded_top = load_mem_index_from_folder(&head_folder)?;
+                let loaded_top = load_spann_head(&head_folder, opts.storage)?;
                 for (k, v) in self.state.top_parameters.read().iter() {
                     let _ = loaded_top.set_parameter(k, v, None);
                 }

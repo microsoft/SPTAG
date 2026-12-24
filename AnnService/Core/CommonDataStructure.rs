@@ -83,6 +83,7 @@ pub enum IndexAlgoType {
     KDT = 1,
     SPANN = 2,
     Undefined = 3,
+    Vamana = 4,
 }
 
 impl FromStr for IndexAlgoType {
@@ -92,6 +93,7 @@ impl FromStr for IndexAlgoType {
             "bkt" => Ok(Self::BKT),
             "kdt" => Ok(Self::KDT),
             "spann" => Ok(Self::SPANN),
+            "vamana" => Ok(Self::Vamana),
             _ => Err(()),
         }
     }
@@ -281,6 +283,7 @@ pub struct QueryResult {
     pub result_num: usize,
     pub with_meta: bool,
     pub results: Vec<BasicResult>,
+    pub visited_nodes: i32,
 }
 
 impl QueryResult {
@@ -291,10 +294,12 @@ impl QueryResult {
             result_num,
             with_meta,
             results: vec![BasicResult::default(); result_num],
+            visited_nodes: 0,
         }
     }
 
     pub fn reset(&mut self) {
+        self.visited_nodes = 0;
         for r in &mut self.results {
             r.vid = -1;
             r.dist = MAX_DIST;

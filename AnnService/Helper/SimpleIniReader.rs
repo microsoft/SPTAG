@@ -184,6 +184,7 @@ impl StringConvert for IndexAlgoType {
             Self::BKT => "BKT",
             Self::KDT => "KDT",
             Self::SPANN => "SPANN",
+            Self::Vamana => "Vamana",
             Self::Undefined => "Undefined",
         }
         .to_string()

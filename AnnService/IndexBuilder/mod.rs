@@ -778,7 +778,7 @@ pub fn run_with_report(options: &BuilderOptions) -> SptagResult<BuilderRunReport
         }
 
         match options.index_algo_type {
-            IndexAlgoType::BKT | IndexAlgoType::KDT => {
+            IndexAlgoType::BKT | IndexAlgoType::KDT | IndexAlgoType::Vamana => {
                 if metadata.is_some() || options.meta_mapping {
                     index_builder.add_index(
                         vecset.data(),

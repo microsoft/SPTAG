@@ -151,6 +151,9 @@ name = "TiKVIOTest"
 path = "Test/src/TiKVIOTest.rs"
 
 [dependencies]
+diskann.workspace = true
+diskann-providers.workspace = true
+diskann-vector.workspace = true
 libc = "0.2"
 parking_lot = "0.12"
 dashmap = "6.1"
@@ -184,4 +187,57 @@ approx = "0.5"
 [build-dependencies]
 tonic-build = { version = "0.12", features = ["prost"] }
 protox = "0.7"
+
+[workspace]
+members = ["ThirdParty/diskann", "ThirdParty/diskann-providers"]
+default-members = ["."]
+resolver = "3"
+
+[workspace.package]
+version = "0.48.0"
+description = "DiskANN is a fast approximate nearest neighbor search library for high dimensional data"
+authors = ["Microsoft"]
+documentation = "https://github.com/microsoft/DiskANN"
+license = "MIT"
+
+[workspace.dependencies]
+diskann = { path = "ThirdParty/diskann", version = "=0.48.0" }
+diskann-providers = { path = "ThirdParty/diskann-providers", version = "=0.48.0", default-features = false }
+diskann-linalg = "=0.48.0"
+diskann-platform = "=0.48.0"
+diskann-quantization = { version = "=0.48.0", default-features = false }
+diskann-utils = { version = "=0.48.0", default-features = false }
+diskann-vector = "=0.48.0"
+diskann-wide = "=0.48.0"
+anyhow = "1.0.98"
+approx = "0.5.1"
+arc-swap = "1.7.1"
+bf-tree = "0.4.10"
+bincode = "1.3.3"
+bytemuck = "1.23.0"
+byteorder = "1.5.0"
+cfg-if = "1.0.0"
+criterion = "0.5.1"
+dashmap = "6.1.0"
+futures-util = { version = "0.3.31", default-features = false }
+half = "2.6.0"
+hashbrown = "0.16.0"
+iai-callgrind = "0.14.0"
+itertools = "0.13.0"
+num-traits = "0.2.15"
+once_cell = "1.19.0"
+opentelemetry = "0.31.0"
+pin-project = "1.1.8"
+proptest = "1.6.0"
+rand = "0.9.2"
+rand_distr = "0.5"
+rayon = "1.10.0"
+rstest = "0.23.0"
+serde = "1.0.228"
+serde_json = "1.0.142"
+tempfile = "3.20.0"
+thiserror = "2.0.12"
+tokio = "1.48.0"
+tracing = "0.1.40"
+vfs = "0.12.1"
 

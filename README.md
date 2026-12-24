@@ -26,7 +26,7 @@ compatibility with C++ SPTAG (`users/qiazh/pre-merge-tikv-bugfix`).
 
 | Your workload | Engine capability | Start here |
 | --- | --- | --- |
-| Search vectors in memory | `BKT` / `KDT` (`BktIndex<T>`, `KdtIndex<T>`) | [CLI quick start](docs/CLIQuickStart.md), [Parameters](docs/Parameters.md) |
+| Search vectors in memory | `BKT` / `KDT` / `Vamana` | [CLI quick start](docs/CLIQuickStart.md), [Parameters](docs/Parameters.md) |
 | Search disk-backed postings | `SPANN` (`STATIC` / `FILEIO`) | [SPANN configuration](docs/GettingStart.md#spann-index-build) |
 | Maintain a changing corpus | `SPFresh` incremental insert/delete, split/merge/reassign & WAL | [Dynamic indexing](docs/Architecture.md#dynamic-index-maintenance) |
 | Reduce vector storage cost | `PQ` / `OPQ` and Global `RaBitQ` (L2 & InnerProduct, auto-tuner) | [RaBitQ 2-Bit & 4-Bit IP Guide](docs/RaBitQ_4Bit_InnerProduct_Guide.md), [Quantization and tuning](docs/RaBitQ_Global_Quantizer.md) |
@@ -52,7 +52,9 @@ compatibility with C++ SPTAG (`users/qiazh/pre-merge-tikv-bugfix`).
 
 ## Build & verify
 
-Only a standard Rust toolchain (`rustup`, `cargo >= 1.80`) and system C/C++ linker (`build-essential` on Linux or MSVC Build Tools on Windows) are needed; `protoc` is vendored automatically.
+Use a Rust toolchain with Rust 2024 edition support for the vendored DiskANN
+crates and a system C/C++ linker (`build-essential` on Linux or MSVC Build Tools
+on Windows); `protoc` is vendored automatically.
 
 ```bash
 GIT_LFS_SKIP_SMUDGE=1 git clone --branch users/zhangt/main-rust https://github.com/microsoft/SPTAG.git
@@ -69,6 +71,10 @@ node Tools/quickstart.mjs target/release
 ```
 
 Compiled binaries in `target/release/`: `indexbuilder`, `indexsearcher`, `quantizer`, `ssdserving`, `spfresh`, `balanceddatapartition`, `server`, `client`, and `aggregator`.
+
+To use Vamana as a SPANN or SPFresh head, set `IndexAlgoType=Vamana` under
+`[Base]`; head selection is configured independently. This branch uses the
+in-tree DiskANN and DiskANN Providers crates based on DiskANN 0.48.0.
 
 ## Documentation
 
