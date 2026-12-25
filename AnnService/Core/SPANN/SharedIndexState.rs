@@ -200,13 +200,24 @@ impl<T: VectorElement> SharedIndexState<T> {
 
     /// Rebuilds `top_global_to_local_id` from `top_local_to_global_id` under writer lock.
     pub fn rebuild_top_global_to_local(&self, count: SizeType) {
+        use rayon::prelude::*;
         let _wg = self.top_local_to_global_write_lock.lock();
         self.top_global_to_local_id.clear();
         let rows = count.min(self.top_local_to_global_id.rows());
-        for i in 0..rows {
-            if let Some(gid) = self.top_local_to_global_id.with_row(i, |r| r[0]) {
-                if gid >= 0 {
-                    self.top_global_to_local_id.insert(gid, i);
+        if rows >= 65_536 {
+            (0..rows).into_par_iter().for_each(|i| {
+                if let Some(gid) = self.top_local_to_global_id.with_row(i, |r| r[0]) {
+                    if gid >= 0 {
+                        self.top_global_to_local_id.insert(gid, i);
+                    }
+                }
+            });
+        } else {
+            for i in 0..rows {
+                if let Some(gid) = self.top_local_to_global_id.with_row(i, |r| r[0]) {
+                    if gid >= 0 {
+                        self.top_global_to_local_id.insert(gid, i);
+                    }
                 }
             }
         }
@@ -402,15 +413,44 @@ impl<T: VectorElement> SharedIndexState<T> {
     }
 
     /// Builds one socket-local `HeadIndex` replica per online NUMA node (`MPOL_PREFERRED` + `MADV_HUGEPAGE`)
-    /// when multi-socket topology and ample free system memory are detected.
+    /// when multi-socket topology, multi-node CPU affinity, and ample free system memory are detected.
     pub fn refresh_numa_top_replicas(&self) {
         let Some(primary) = self.top_index.load().clone() else {
             self.numa_top_replicas.store(Vec::new());
             return;
         };
         let topo = crate::Core::Common::numa_utils::NumaTopology::get();
+        let multi_socket_allowed = {
+            #[cfg(target_os = "linux")]
+            {
+                let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+                if unsafe {
+                    libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut mask)
+                } == 0
+                {
+                    let max_cpus = std::mem::size_of::<libc::cpu_set_t>() * 8;
+                    let active_nodes = topo
+                        .nodes()
+                        .iter()
+                        .filter(|n| {
+                            n.cpus
+                                .iter()
+                                .any(|&c| c < max_cpus && unsafe { libc::CPU_ISSET(c, &mask) })
+                        })
+                        .count();
+                    active_nodes >= 2
+                } else {
+                    topo.is_multi_node()
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                topo.is_multi_node()
+            }
+        };
         let mem_bytes = primary.estimated_memory_bytes();
         if !topo.is_multi_node()
+            || !multi_socket_allowed
             || mem_bytes < 16 * 1024 * 1024
             || !crate::Core::Common::numa_utils::should_replicate_head_across_numa(
                 mem_bytes,

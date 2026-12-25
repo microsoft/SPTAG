@@ -302,6 +302,9 @@ impl StoreChannelPool {
             let endpoint = Endpoint::from_shared(uri.clone())
                 .map_err(|_| ErrorCode::SocketFailedResolveEndPoint)?
                 .connect_timeout(Duration::from_secs(5))
+                .initial_stream_window_size(Some(16 * 1024 * 1024))
+                .initial_connection_window_size(Some(64 * 1024 * 1024))
+                .http2_adaptive_window(true)
                 .tcp_nodelay(true);
             let channel = endpoint.connect_lazy();
             let client = TikvClient::new(channel)
@@ -1348,8 +1351,33 @@ impl CoreState {
     ) -> Vec<(RegionInfo, Vec<(usize, Vec<u8>)>)> {
         let mut groups: HashMap<(u64, u64, String), (RegionInfo, Vec<(usize, Vec<u8>)>)> =
             HashMap::new();
+        let mut misses: Vec<usize> = Vec::new();
 
-        for (idx, pkey) in prefixed_keys.iter().enumerate() {
+        {
+            let guard = self.region_cache.regions.read();
+            if !guard.is_empty() {
+                for (idx, pkey) in prefixed_keys.iter().enumerate() {
+                    if let Some((_, info)) = guard.range(..=pkey.clone()).next_back() {
+                        if !info.leader_addr.is_empty()
+                            && key_in_range(pkey, &info.start_key, &info.end_key)
+                        {
+                            let gkey = (info.region_id, info.store_id, info.leader_addr.clone());
+                            let entry = groups
+                                .entry(gkey)
+                                .or_insert_with(|| (info.clone(), Vec::new()));
+                            entry.1.push((idx, pkey.clone()));
+                            continue;
+                        }
+                    }
+                    misses.push(idx);
+                }
+            } else {
+                misses.extend(0..prefixed_keys.len());
+            }
+        }
+
+        for idx in misses {
+            let pkey = &prefixed_keys[idx];
             let region = match self.resolve_region(pkey).await {
                 Ok(r) => r,
                 Err(_) => {

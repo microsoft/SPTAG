@@ -122,9 +122,15 @@ impl<T: VectorElement> SpannIndex<T> {
         let mut ini = IniReader::new();
         ini.load_ini_file(&ini_path)?;
 
-        let (pre_recovery, pre_wal, pre_pb_path) = {
+        let (pre_recovery, pre_wal, pre_pb_path, pre_pd, pre_prefix) = {
             let g = self.state.options.read();
-            (g.recovery, g.enable_wal, g.persistent_buffer_path.clone())
+            (
+                g.recovery,
+                g.enable_wal,
+                g.persistent_buffer_path.clone(),
+                g.tikv_pd_addresses.clone(),
+                g.tikv_key_prefix.clone(),
+            )
         };
 
         {
@@ -140,6 +146,12 @@ impl<T: VectorElement> SpannIndex<T> {
             }
             if !pre_pb_path.is_empty() {
                 opts.persistent_buffer_path = pre_pb_path;
+            }
+            if pre_pd != "127.0.0.1:2379" && !pre_pd.is_empty() {
+                opts.tikv_pd_addresses = pre_pd;
+            }
+            if pre_prefix != "spann" && !pre_prefix.is_empty() {
+                opts.tikv_key_prefix = pre_prefix;
             }
             self.state.options.store(opts);
         }
@@ -390,14 +402,9 @@ impl<T: VectorElement> SpannIndex<T> {
             }
             if layer_idx == 0 {
                 if let Some(ref ds) = dyn_opt {
-                    max_replayed = max_replayed.max(ds.max_replayed_vid());
+                    max_replayed = max_replayed.max(ds.max_known_vid());
                 }
                 let samples = searcher.get_num_samples();
-                if let Ok(contained) = searcher.get_contained_ids() {
-                    if let Some(&mx) = contained.iter().max() {
-                        max_replayed = max_replayed.max(mx as i32);
-                    }
-                }
                 if samples > 0 {
                     max_replayed = max_replayed.max((samples - 1) as i32);
                 }

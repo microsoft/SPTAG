@@ -18,7 +18,7 @@ use crate::DistributedCluster::kv_server::{run_kv_server, KvServerConfig};
 use crate::Server::search_service::{SearchService, ServiceContext, ServiceSettings};
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -669,9 +669,40 @@ async fn write_http_json(
 }
 
 #[derive(Default)]
+struct EndpointIdleQueue {
+    conns: crossbeam_queue::SegQueue<FramedHttpStream>,
+    len: AtomicUsize,
+}
+
+#[derive(Default)]
 struct UpstreamHttpPool {
-    idle: parking_lot::Mutex<HashMap<String, Vec<FramedHttpStream>>>,
+    idle: dashmap::DashMap<String, Arc<EndpointIdleQueue>>,
     inflight: dashmap::DashMap<String, Arc<AtomicUsize>>,
+}
+
+#[derive(Clone, Copy)]
+enum ReplyExpect {
+    Search { k: u64 },
+    Insert { count: usize },
+    Delete { vid: i64 },
+}
+
+#[derive(serde::Serialize)]
+struct ForwardSearchPayload<'a> {
+    query: &'a [f32],
+    k: usize,
+}
+
+#[derive(serde::Serialize)]
+struct ForwardInsertPayload<'a> {
+    request_id: &'a Option<String>,
+    item_keys: &'a Option<Vec<String>>,
+    vectors: &'a [Vec<f32>],
+}
+
+#[derive(serde::Serialize)]
+struct ForwardDeletePayload {
+    vid: SizeType,
 }
 
 impl UpstreamHttpPool {
@@ -727,9 +758,9 @@ impl UpstreamHttpPool {
     }
 
     fn checkout(&self, endpoint: &str) -> Option<FramedHttpStream> {
-        let mut guard = self.idle.lock();
-        let list = guard.get_mut(endpoint)?;
-        while let Some(conn) = list.pop() {
+        let q = self.idle.get(endpoint).map(|e| Arc::clone(e.value()))?;
+        while let Some(conn) = q.conns.pop() {
+            q.len.fetch_sub(1, Ordering::Relaxed);
             if conn.is_reusable_alive() {
                 return Some(conn);
             }
@@ -742,21 +773,29 @@ impl UpstreamHttpPool {
         if !conn.buf.is_empty() || conn.should_close {
             return;
         }
-        let mut guard = self.idle.lock();
-        let list = guard.entry(endpoint.to_string()).or_default();
-        if list.len() < 128 {
-            list.push(conn);
+        let q = match self.idle.get(endpoint) {
+            Some(e) => Arc::clone(e.value()),
+            None => Arc::clone(
+                self.idle
+                    .entry(endpoint.to_string())
+                    .or_insert_with(|| Arc::new(EndpointIdleQueue::default()))
+                    .value(),
+            ),
+        };
+        if q.len.load(Ordering::Relaxed) < 128 {
+            q.len.fetch_add(1, Ordering::Relaxed);
+            q.conns.push(conn);
         }
     }
 
-    async fn post_json(
+    async fn post_raw_json(
         &self,
         endpoint: &str,
         path: &str,
-        payload: &serde_json::Value,
+        body: &[u8],
+        expect: ReplyExpect,
         timeout: Duration,
     ) -> Result<(u16, serde_json::Value), &'static str> {
-        let body = serde_json::to_vec(payload).map_err(|_| "encode_error")?;
         let req_head = format!(
             "POST {path} HTTP/1.1\r\nHost: {endpoint}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
             body.len()
@@ -776,13 +815,13 @@ impl UpstreamHttpPool {
                 Some(c) => c,
                 None => FramedHttpStream::connect(endpoint).await?,
             };
-            conn.write_raw_frame(&req_head, &body)
+            conn.write_raw_frame(&req_head, body)
                 .await
                 .map_err(|_| "unavailable")?;
             let (code, resp_body, peer_ka) = conn.read_response().await?;
             let reply: serde_json::Value =
                 serde_json::from_slice(&resp_body).map_err(|_| "protocol_error")?;
-            if !valid_worker_reply(path, payload, code, &reply) {
+            if !valid_worker_reply_expect(path, expect, code, &reply) {
                 return Err("protocol_error");
             }
             if peer_ka {
@@ -826,9 +865,9 @@ fn gateway_status(error: &str) -> &'static str {
     })
 }
 
-fn valid_worker_reply(
+fn valid_worker_reply_expect(
     path: &str,
-    payload: &serde_json::Value,
+    expect: ReplyExpect,
     status: u16,
     reply: &serde_json::Value,
 ) -> bool {
@@ -858,29 +897,58 @@ fn valid_worker_reply(
         return false;
     }
     let valid_vid = |v: &serde_json::Value| v.as_u64().is_some_and(|id| id <= SizeType::MAX as u64);
-    match path {
-        "/v1/search" => reply["results"].as_array().is_some_and(|hits| {
-            hits.len() as u64 <= payload["k"].as_u64().unwrap_or(0)
+    match (path, expect) {
+        ("/v1/search", ReplyExpect::Search { k }) => reply["results"].as_array().is_some_and(|hits| {
+            hits.len() as u64 <= k
                 && hits.iter().all(|hit| {
                     valid_vid(&hit["vid"])
                         && hit["dist"].as_f64().is_some_and(|d| (d as f32).is_finite())
                 })
         }),
-        "/v1/insert" => {
+        ("/v1/insert", ReplyExpect::Insert { count }) => {
             reply["outcome"] == "committed"
                 && reply["vids"].as_array().is_some_and(|ids| {
                     let mut seen = HashSet::with_capacity(ids.len());
-                    Some(ids.len()) == payload["vectors"].as_array().map(Vec::len)
-                        && ids.iter().all(|v| valid_vid(v) && seen.insert(v.as_u64()))
+                    ids.len() == count && ids.iter().all(|v| valid_vid(v) && seen.insert(v.as_u64()))
                 })
         }
-        "/v1/delete" => {
+        ("/v1/delete", ReplyExpect::Delete { vid }) => {
             reply["outcome"] == "committed"
                 && valid_vid(&reply["vid"])
-                && reply["vid"] == payload["vid"]
+                && reply["vid"].as_i64() == Some(vid)
         }
         _ => false,
     }
+}
+
+#[cfg(test)]
+fn valid_worker_reply(
+    path: &str,
+    payload: &serde_json::Value,
+    status: u16,
+    reply: &serde_json::Value,
+) -> bool {
+    let expect = match path {
+        "/v1/search" => ReplyExpect::Search {
+            k: payload["k"].as_u64().unwrap_or(0),
+        },
+        "/v1/insert" => {
+            let Some(count) = payload["vectors"].as_array().map(Vec::len) else {
+                return status != 200
+                    && valid_worker_reply_expect(path, ReplyExpect::Insert { count: 0 }, status, reply);
+            };
+            ReplyExpect::Insert { count }
+        }
+        "/v1/delete" => {
+            let Some(vid) = payload["vid"].as_i64() else {
+                return status != 200
+                    && valid_worker_reply_expect(path, ReplyExpect::Delete { vid: -1 }, status, reply);
+            };
+            ReplyExpect::Delete { vid }
+        }
+        _ => return false,
+    };
+    valid_worker_reply_expect(path, expect, status, reply)
 }
 
 #[cfg(test)]
@@ -1149,6 +1217,16 @@ impl<T: VectorElement> TypedWorkerHandle for TypedSpannHandle<T> {
     }
 
     fn rebind_worker(&self, worker: &Arc<WorkerNode>) -> Result<(), String> {
+        if let Some(ds) = self.idx.dynamic_searcher(0) {
+            let _ = ds.refresh_distributed_metadata();
+        }
+        let samples = self.idx.get_num_samples();
+        if samples > 0 {
+            self.idx
+                .shared_state()
+                .allocator
+                .bump_vector_size_at_least(samples);
+        }
         let result = self.idx.set_worker(Some(Arc::clone(worker)));
         worker.finish_rebind(result.is_ok());
         result.map_err(|e| format!("rebind_worker failed: {e:?}"))
@@ -1175,6 +1253,7 @@ impl<T: VectorElement> TypedWorkerHandle for TypedSpannHandle<T> {
                     return Err(ErrorCode::DiskIOFail);
                 }
             }
+            ds.refresh_distributed_metadata()?;
             let shards = r.prev_slots.len().max(r.slots.len()) as i32;
             let log = HeadSyncLog::new(db.clone(), slot as i32, 500);
             ds.prepare_head_cut(&log, shards)?;
@@ -1234,7 +1313,7 @@ fn open_typed_worker<T: VectorElement>(
     };
 
     let handle = TypedSpannHandle { idx };
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(300);
     while !handle.prepare_epoch(worker).map_err(|e| format!("worker preparation failed: {e:?}"))? {
         if Instant::now() >= deadline {
             return Err("worker did not receive an active grant".into());
@@ -1986,10 +2065,19 @@ pub fn run_with_stop_signal(
                                         return;
                                     }
 
-                                    let forward_payload = serde_json::json!({
-                                        "query": req.query,
-                                        "k": req.k,
-                                    });
+                                    let Ok(forward_bytes) = serde_json::to_vec(&ForwardSearchPayload {
+                                        query: &req.query,
+                                        k: req.k,
+                                    }) else {
+                                        write_http_json(
+                                            &mut stream,
+                                            "HTTP/1.1 500 Internal Server Error",
+                                            &serde_json::json!({"status": "error", "code": "encode_error"}),
+                                        )
+                                        .await;
+                                        return;
+                                    };
+                                    let expect = ReplyExpect::Search { k: req.k as u64 };
                                     let mut last_status = "HTTP/1.1 503 Service Unavailable";
                                     let mut last_body = serde_json::json!({"status": "error", "code": "unavailable"});
                                     let mut degraded_failover = false;
@@ -1999,10 +2087,11 @@ pub fn run_with_stop_signal(
                                             degraded_failover = true;
                                         }
                                         match pool
-                                            .post_json(
+                                            .post_raw_json(
                                                 ep,
                                                 "/v1/search",
-                                                &forward_payload,
+                                                &forward_bytes,
+                                                expect,
                                                 per_try_timeout,
                                             )
                                             .await
@@ -2107,21 +2196,33 @@ pub fn run_with_stop_signal(
                                         return;
                                     }
 
-                                    let forward_payload = serde_json::json!({
-                                        "request_id": req.request_id,
-                                        "item_keys": req.item_keys,
-                                        "vectors": req.vectors,
-                                    });
+                                    let Ok(forward_bytes) = serde_json::to_vec(&ForwardInsertPayload {
+                                        request_id: &req.request_id,
+                                        item_keys: &req.item_keys,
+                                        vectors: &req.vectors,
+                                    }) else {
+                                        write_http_json(
+                                            &mut stream,
+                                            "HTTP/1.1 500 Internal Server Error",
+                                            &serde_json::json!({"status": "error", "code": "encode_error", "outcome": "rejected"}),
+                                        )
+                                        .await;
+                                        return;
+                                    };
+                                    let expect = ReplyExpect::Insert {
+                                        count: req.vectors.len(),
+                                    };
                                     let mut last_status = "HTTP/1.1 503 Service Unavailable";
                                     let mut last_body = serde_json::json!({"status": "error", "code": "unavailable", "outcome": "rejected"});
                                     let mut uncertain = false;
 
                                     for (attempt_idx, (widx, ep)) in candidates.iter().enumerate() {
                                         match pool
-                                            .post_json(
+                                            .post_raw_json(
                                                 ep,
                                                 "/v1/insert",
-                                                &forward_payload,
+                                                &forward_bytes,
+                                                expect,
                                                 per_try_timeout,
                                             )
                                             .await
@@ -2210,9 +2311,28 @@ pub fn run_with_stop_signal(
                                         .await;
                                         return;
                                     };
-                                    let payload = serde_json::json!({"vid": req.vid});
+                                    let Ok(forward_bytes) =
+                                        serde_json::to_vec(&ForwardDeletePayload { vid: req.vid })
+                                    else {
+                                        write_http_json(
+                                            &mut stream,
+                                            "HTTP/1.1 500 Internal Server Error",
+                                            &serde_json::json!({"status": "error", "code": "encode_error", "outcome": "rejected"}),
+                                        )
+                                        .await;
+                                        return;
+                                    };
+                                    let expect = ReplyExpect::Delete {
+                                        vid: req.vid as i64,
+                                    };
                                     match pool
-                                        .post_json(&ep, "/v1/delete", &payload, default_timeout)
+                                        .post_raw_json(
+                                            &ep,
+                                            "/v1/delete",
+                                            &forward_bytes,
+                                            expect,
+                                            default_timeout,
+                                        )
                                         .await
                                     {
                                         Ok((code, val)) => {

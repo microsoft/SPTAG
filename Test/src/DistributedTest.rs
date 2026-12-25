@@ -2051,3 +2051,52 @@ fn test_coalesced_vm_reservation_and_batched_fenced_multi_merge() {
     assert_eq!(new_io.get(10, timeout).unwrap().unwrap(), b"rec0rec1rec2recZ");
     assert_eq!(new_io.get(11, timeout).unwrap().unwrap(), b"recArecB");
 }
+
+#[test]
+fn test_concurrent_fenced_read_postings_and_rejoin_metadata_sync() {
+    use sptag::Core::Common::TikvVersionMap;
+    use sptag::Core::IVersionMap;
+
+    let storage = Arc::new(MemoryKV::new());
+    let auth = Arc::new(MembershipLease::new(storage.clone()));
+    let slots = [MembershipLease::format_endpoint("read-owner", "19010")];
+    auth.bootstrap(&slots, 64).unwrap();
+    let timeout = Duration::from_secs(4);
+
+    // Key 20 = COLD, Key 21 = LIVE, Key 22 = RETIRED, Key 23 = missing
+    storage.put(20, b"cold20", timeout).unwrap();
+    storage.put(21, b"cold21", timeout).unwrap();
+    storage.put(22, b"cold22", timeout).unwrap();
+
+    let io = LeaseGuardedPostingIO::new(
+        storage.clone(),
+        auth.clone(),
+        &auth.read().unwrap().0,
+        1,
+        0,
+    )
+    .unwrap();
+    io.merge(21, b"_live", timeout).unwrap();
+    io.delete(22).unwrap();
+
+    let batch = io.multi_get(&[20, 21, 22, 23], timeout).unwrap();
+    assert_eq!(batch[0].as_deref(), Some(&b"cold20"[..]));
+    assert_eq!(batch[1].as_deref(), Some(&b"cold21_live"[..]));
+    assert_eq!(batch[2], None);
+    assert_eq!(batch[3], None);
+
+    // Rejoining worker metadata sync: when peer worker advances `vc:0`/`vm:0` while a worker is
+    // out of the active ring, `load_metadata_from_tikv` refreshes local watermarks accurately.
+    let vm_writer = TikvVersionMap::new(storage.clone(), 0);
+    vm_writer.initialize(100, 1024, 10_000, None).unwrap();
+    let vm_rejoiner = TikvVersionMap::new(storage.clone(), 0);
+    vm_rejoiner.load_metadata_from_tikv().unwrap();
+    assert_eq!(vm_rejoiner.count(), 100);
+
+    vm_writer.advance_count_to(250).unwrap();
+    assert_eq!(vm_rejoiner.count(), 100);
+    vm_rejoiner.load_metadata_from_tikv().unwrap();
+    assert_eq!(vm_rejoiner.count(), 250);
+    assert!(vm_rejoiner.max_vid() >= 249);
+}
+

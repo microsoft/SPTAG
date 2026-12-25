@@ -1,0 +1,1 @@
+VERIFIED: saved index reload reports 10000000 samples; contained IDs exactly [0,10000000); all 100000 inserted metadata entries map bijectively within their batches.

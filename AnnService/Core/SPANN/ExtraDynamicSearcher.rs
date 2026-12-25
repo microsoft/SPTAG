@@ -235,6 +235,129 @@ unsafe fn scan_posting_fast_ip_avx512(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn scan_posting_fast_ip_tikv_avx512(
+    posting_slice: &[u8],
+    vector_num: usize,
+    vec_info_size: usize,
+    vec_data_size: usize,
+    fast_q: &crate::Core::Common::FastIpQuery256,
+    lcb_scale: f32,
+    defer_dedup: bool,
+    check_vm: bool,
+    deduper: &mut crate::Core::OptHashPosVector,
+    tikv_candidates: &mut Vec<(SizeType, Option<u8>, f32)>,
+    results: &mut [BasicResult],
+    result_num: usize,
+    real_num: &mut i32,
+    list_elements: &mut i32,
+) {
+    use std::arch::x86_64::*;
+
+    let zhi0 = _mm512_loadu_si512(fast_q.hi_planes[0].as_ptr() as *const __m512i);
+    let zhi1 = _mm512_loadu_si512(fast_q.hi_planes[1].as_ptr() as *const __m512i);
+    let zhi2 = _mm512_loadu_si512(fast_q.hi_planes[2].as_ptr() as *const __m512i);
+    let zhi3 = _mm512_loadu_si512(fast_q.hi_planes[3].as_ptr() as *const __m512i);
+    let zlo0 = _mm512_loadu_si512(fast_q.lo_planes[0].as_ptr() as *const __m512i);
+    let zlo1 = _mm512_loadu_si512(fast_q.lo_planes[1].as_ptr() as *const __m512i);
+    let zlo2 = _mm512_loadu_si512(fast_q.lo_planes[2].as_ptr() as *const __m512i);
+    let zlo3 = _mm512_loadu_si512(fast_q.lo_planes[3].as_ptr() as *const __m512i);
+    let ones16 = _mm512_set1_epi16(1);
+    let m03 = _mm512_set1_epi8(0x03);
+    let m0f = _mm512_set1_epi8(0x0F);
+
+    let inv_scale = fast_q.inv_scale;
+    let k1_scaled = fast_q.k1_scaled;
+    let neg_c_dot = fast_q.neg_centroid_dot;
+    let pb = fast_q.packed_bytes;
+    let is_2bit = fast_q.bits == 2;
+    let base_ptr = posting_slice.as_ptr();
+    let heap_len = result_num.min(results.len());
+
+    for ci in 0..vector_num {
+        if ci + 2 < vector_num {
+            let pf = base_ptr.add((ci + 2) * vec_info_size) as *const i8;
+            _mm_prefetch(pf, _MM_HINT_T0);
+            if vec_info_size > 64 {
+                _mm_prefetch(pf.add(64), _MM_HINT_T0);
+            }
+        }
+
+        let chunk = &posting_slice[ci * vec_info_size..(ci + 1) * vec_info_size];
+        let (vid, entry_ver, vec_bytes) = parse_entry(chunk, vec_data_size);
+        if vid < 0 {
+            *real_num -= 1;
+            *list_elements -= 1;
+            continue;
+        }
+        if !defer_dedup && deduper.check_and_set(vid) {
+            *list_elements -= 1;
+            continue;
+        }
+
+        let c_ptr = vec_bytes.as_ptr();
+        let (c0, c1, c2, c3) = if is_2bit {
+            let zc = _mm512_loadu_si512(c_ptr as *const __m512i);
+            (
+                _mm512_and_si512(zc, m03),
+                _mm512_and_si512(_mm512_srli_epi16(zc, 2), m03),
+                _mm512_and_si512(_mm512_srli_epi16(zc, 4), m03),
+                _mm512_and_si512(_mm512_srli_epi16(zc, 6), m03),
+            )
+        } else {
+            let zc0 = _mm512_loadu_si512(c_ptr as *const __m512i);
+            let zc1 = _mm512_loadu_si512(c_ptr.add(64) as *const __m512i);
+            (
+                _mm512_and_si512(zc0, m0f),
+                _mm512_and_si512(_mm512_srli_epi16(zc0, 4), m0f),
+                _mm512_and_si512(zc1, m0f),
+                _mm512_and_si512(_mm512_srli_epi16(zc1, 4), m0f),
+            )
+        };
+
+        let hi16 = _mm512_add_epi16(
+            _mm512_add_epi16(
+                _mm512_maddubs_epi16(c0, zhi0),
+                _mm512_maddubs_epi16(c1, zhi1),
+            ),
+            _mm512_add_epi16(
+                _mm512_maddubs_epi16(c2, zhi2),
+                _mm512_maddubs_epi16(c3, zhi3),
+            ),
+        );
+        let lo16 = _mm512_add_epi16(
+            _mm512_add_epi16(
+                _mm512_maddubs_epi16(c0, zlo0),
+                _mm512_maddubs_epi16(c1, zlo1),
+            ),
+            _mm512_add_epi16(
+                _mm512_maddubs_epi16(c2, zlo2),
+                _mm512_maddubs_epi16(c3, zlo3),
+            ),
+        );
+        let hi32 = _mm512_madd_epi16(hi16, ones16);
+        let lo32 = _mm512_madd_epi16(lo16, ones16);
+        let tot32 = _mm512_add_epi32(_mm512_slli_epi32(hi32, 7), lo32);
+        let ip = (_mm512_reduce_add_epi32(tot32) as f32) * inv_scale;
+
+        let f_rescale = f32::from_bits((c_ptr.add(pb + 4) as *const u32).read_unaligned().to_le());
+        let ip_add = f32::from_bits((c_ptr.add(pb + 20) as *const u32).read_unaligned().to_le());
+        let mut dist = ip_add + neg_c_dot + (0.5_f32 * f_rescale) * (ip + k1_scaled);
+        if lcb_scale != 0.0 {
+            let f_error = f32::from_bits((c_ptr.add(pb + 8) as *const u32).read_unaligned().to_le());
+            dist -= lcb_scale * f_error;
+        }
+
+        if check_vm {
+            tikv_candidates.push((vid, Some(entry_ver), dist));
+        } else if heap_len > 0 {
+            let _ = results_add_point(results, heap_len, vid, dist);
+        }
+    }
+}
+
 struct DynamicSearcherInner<T: VectorElement> {
     layer: usize,
     parent: Arc<dyn SpannParentOps>,
@@ -698,6 +821,21 @@ impl<T: VectorElement> ExtraDynamicSearcher<T> {
 
     pub fn max_replayed_vid(&self) -> i32 {
         self.inner.max_replayed_vid.load(Ordering::Acquire)
+    }
+
+    pub fn max_known_vid(&self) -> i32 {
+        let mut mx = self.inner.max_replayed_vid.load(Ordering::Acquire);
+        if let Some(ref vm) = self.inner.tikv_vm {
+            mx = mx.max(vm.max_vid());
+        }
+        mx
+    }
+
+    pub fn refresh_distributed_metadata(&self) -> SptagResult<()> {
+        if let Some(ref vm) = self.inner.tikv_vm {
+            vm.load_metadata_from_tikv()?;
+        }
+        Ok(())
     }
 
     pub fn split(
@@ -5281,13 +5419,12 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         let mut vm_us: f64 = 0.0;
         let mut vm_check_count: i32 = 0;
 
-        let mut tikv_candidates: Vec<(SizeType, Option<u8>, f32)> = Vec::new();
         // The local VM has deletion-only search semantics. Only a distributed
         // VM requires keeping multiple payload versions until the batch read.
         let defer_dedup = is_tikv && check_vm && self.inner.tikv_vm.is_some();
 
-        // Split borrow `ws` so `page_buffers`, `posting_lengths`, `posting_ids`, `deduper`, and `iterator_layer_states`
-        // coexist with zero per-query heap allocations!
+        // Split borrow `ws` so `page_buffers`, `posting_lengths`, `posting_ids`, `deduper`,
+        // `tikv_candidates`, and `iterator_layer_states` coexist with zero per-query heap allocations!
         let ExtraWorkSpace {
             ref posting_ids,
             ref mut page_buffers,
@@ -5295,9 +5432,11 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             ref mut deduper,
             active_iterator_layer,
             ref mut iterator_layer_states,
+            ref mut tikv_candidates,
             version_read_policy,
             ..
         } = *ws;
+        tikv_candidates.clear();
 
         let mut active_deduper_opt = active_iterator_layer
             .and_then(|idx| iterator_layer_states.get_mut(idx))
@@ -5329,25 +5468,46 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                         };
 
                     #[cfg(target_arch = "x86_64")]
-                    if let (Some(ref fast_q), false) = (&fast_ip_opt, is_tikv) {
-                        unsafe {
-                            scan_posting_fast_ip_avx512(
-                                posting_slice,
-                                vector_num,
-                                vec_info_size,
-                                vec_data_size,
-                                fast_q,
-                                lcb_scale,
-                                local_vm_opt,
-                                &*self.inner.version_map,
-                                version_read_policy,
-                                need_stale_count,
-                                dedup_ref,
-                                results,
-                                result_num,
-                                &mut real_num,
-                                &mut list_elements,
-                            );
+                    if let Some(ref fast_q) = fast_ip_opt {
+                        if is_tikv {
+                            unsafe {
+                                scan_posting_fast_ip_tikv_avx512(
+                                    posting_slice,
+                                    vector_num,
+                                    vec_info_size,
+                                    vec_data_size,
+                                    fast_q,
+                                    lcb_scale,
+                                    defer_dedup,
+                                    check_vm,
+                                    dedup_ref,
+                                    tikv_candidates,
+                                    results,
+                                    result_num,
+                                    &mut real_num,
+                                    &mut list_elements,
+                                );
+                            }
+                        } else {
+                            unsafe {
+                                scan_posting_fast_ip_avx512(
+                                    posting_slice,
+                                    vector_num,
+                                    vec_info_size,
+                                    vec_data_size,
+                                    fast_q,
+                                    lcb_scale,
+                                    local_vm_opt,
+                                    &*self.inner.version_map,
+                                    version_read_policy,
+                                    need_stale_count,
+                                    dedup_ref,
+                                    results,
+                                    result_num,
+                                    &mut real_num,
+                                    &mut list_elements,
+                                );
+                            }
                         }
                     } else {
                         for ci in 0..vector_num {
@@ -5488,31 +5648,46 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                     tikv_candidates.push((res.vid, None, res.dist));
                 }
             }
-            tikv_candidates.sort_unstable_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+            let cmp_cand = |a: &(SizeType, Option<u8>, f32), b: &(SizeType, Option<u8>, f32)| {
+                a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0))
+            };
             let dedup = active_deduper_opt.unwrap_or(deduper);
             let mut accepted = HashSet::with_capacity(fetch_count);
             let mut live = Vec::with_capacity(fetch_count);
-            for batch in tikv_candidates.chunks(fetch_count.max(16)) {
-                if live.len() == fetch_count {
-                    break;
+            let window_step = (fetch_count * 2).max(32);
+            let mut cursor = 0usize;
+            while cursor < tikv_candidates.len() && live.len() < fetch_count {
+                let rem = &mut tikv_candidates[cursor..];
+                let wlen = rem.len().min(window_step);
+                if rem.len() > wlen {
+                    rem.select_nth_unstable_by(wlen - 1, cmp_cand);
                 }
-                let candidate_vids: Vec<_> = batch.iter().map(|c| c.0).collect();
-                let vm_start = Instant::now();
-                let versions = self.inner.checked_versions(&candidate_vids, version_read_policy)?;
-                vm_us += vm_start.elapsed().as_secs_f64() * 1_000_000.0;
-                vm_check_count += candidate_vids.len() as i32;
-                for (&(vid, entry_ver, dist), current) in batch.iter().zip(versions) {
-                    if current == VERSION_DELETED
-                        || (defer_dedup && entry_ver.is_some_and(|v| v != current || dedup.check_and_set(vid)))
-                        || !accepted.insert(vid)
-                    {
-                        continue;
-                    }
-                    live.push((vid, dist));
+                let window = &mut rem[..wlen];
+                window.sort_unstable_by(cmp_cand);
+                for batch in window.chunks(fetch_count.max(16)) {
                     if live.len() == fetch_count {
                         break;
                     }
+                    let candidate_vids: Vec<_> = batch.iter().map(|c| c.0).collect();
+                    let vm_start = Instant::now();
+                    let versions = self.inner.checked_versions(&candidate_vids, version_read_policy)?;
+                    vm_us += vm_start.elapsed().as_secs_f64() * 1_000_000.0;
+                    vm_check_count += candidate_vids.len() as i32;
+                    for (&(vid, entry_ver, dist), current) in batch.iter().zip(versions) {
+                        if current == VERSION_DELETED
+                            || (defer_dedup
+                                && entry_ver.is_some_and(|v| v != current || dedup.check_and_set(vid)))
+                            || !accepted.insert(vid)
+                        {
+                            continue;
+                        }
+                        live.push((vid, dist));
+                        if live.len() == fetch_count {
+                            break;
+                        }
+                    }
                 }
+                cursor += wlen;
             }
             query_results.reset();
             for (vid, dist) in live {

@@ -70,7 +70,45 @@ impl LeaseGuardedPostingIO {
         keys: &[SizeType],
         timeout: Duration,
     ) -> SptagResult<Vec<Option<Vec<u8>>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
         let names: Vec<_> = keys.iter().map(|&k| self.record(k)).collect();
+        if keys.len() >= 2 {
+            let (values_res, backing_res) = std::thread::scope(|s| {
+                let names_ref = &names;
+                let h_ctrl = s.spawn(move || self.state.authority.db.multi_get_str(names_ref, timeout));
+                let h_base = s.spawn(move || self.state.backing.multi_get(keys, timeout));
+                let v = h_ctrl.join().map_err(|_| ErrorCode::DiskIOFail)?;
+                let b = h_base.join().map_err(|_| ErrorCode::DiskIOFail);
+                Ok::<_, ErrorCode>((v, b))
+            })?;
+            let mut values = values_res?;
+            if values.len() != keys.len() {
+                return Err(ErrorCode::DiskIOFail);
+            }
+            let mut cold = Vec::new();
+            for (i, val) in values.iter_mut().enumerate() {
+                match decode(val.as_deref())?.0 {
+                    COLD => cold.push(i),
+                    LIVE => {
+                        val.as_mut().unwrap().drain(..HEADER);
+                    }
+                    _ => *val = None,
+                }
+            }
+            if !cold.is_empty() {
+                let mut base = backing_res??;
+                if base.len() != keys.len() {
+                    return Err(ErrorCode::DiskIOFail);
+                }
+                for i in cold {
+                    values[i] = base[i].take();
+                }
+            }
+            return Ok(values);
+        }
+
         let mut values = self.state.authority.db.multi_get_str(&names, timeout)?;
         if values.len() != keys.len() {
             return Err(ErrorCode::DiskIOFail);
