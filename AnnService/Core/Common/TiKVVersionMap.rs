@@ -47,7 +47,7 @@ impl TikvVersionMap {
             layer,
             count: AtomicI64::new(0),
             max_vid: AtomicI64::new(-1),
-            initial_count: AtomicI64::new(0),
+            initial_count: AtomicI64::new(-1),
             deleted: AtomicI64::new(0),
             // Commit bbb454c: default alive slot version is VERSION_UNINIT (0xff).
             default_version: AtomicU8::new(VERSION_UNINIT),
@@ -58,7 +58,25 @@ impl TikvVersionMap {
 
     #[inline]
     pub fn initial_count(&self) -> SizeType {
-        self.initial_count.load(Ordering::Acquire).max(0) as SizeType
+        let cached = self.initial_count.load(Ordering::Acquire);
+        if cached >= 0 {
+            cached as SizeType
+        } else {
+            self.durable_initial_count().unwrap_or(0)
+        }
+    }
+
+    pub(crate) fn durable_initial_count(&self) -> SptagResult<SizeType> {
+        let cached = self.initial_count.load(Ordering::Acquire);
+        if cached >= 0 {
+            return Ok(cached as SizeType);
+        }
+        let init = self.read_size(&self.initial_count_key())?;
+        if init < 0 {
+            return Err(ErrorCode::DiskIOFail);
+        }
+        self.initial_count.store(init as i64, Ordering::Release);
+        Ok(init)
     }
 
     #[inline]
@@ -131,26 +149,50 @@ impl TikvVersionMap {
         self.db.put_str(key, &val.to_le_bytes(), MAX_TIMEOUT)
     }
 
-    fn decode_version(&self, data: Option<&[u8]>) -> SptagResult<u8> {
-        match data {
-            None => Ok(self.layer_default_version()),
-            Some(&[v]) if v <= VERSION_MASK || v == VERSION_DELETED || v == VERSION_UNINIT => Ok(v),
+    #[inline]
+    fn missing_key_version(&self, vid: SizeType, initial_count: SizeType) -> u8 {
+        if vid >= 0 && vid < initial_count {
+            self.layer_default_version()
+        } else {
+            VERSION_DELETED
+        }
+    }
+
+    #[inline]
+    fn decode_stored_byte(&self, bytes: &[u8]) -> SptagResult<u8> {
+        match bytes {
+            &[v] if v <= VERSION_MASK || v == VERSION_DELETED || v == VERSION_UNINIT => Ok(v),
             _ => Err(ErrorCode::DiskIOFail),
         }
     }
 
-    /// Only an absent key has the layer default. Never use the infallible trait
-    /// accessors to decide which records to discard or overwrite.
+    #[inline]
+    fn decode_version_for(
+        &self,
+        vid: SizeType,
+        initial_count: SizeType,
+        data: Option<&[u8]>,
+    ) -> SptagResult<u8> {
+        match data {
+            None => Ok(self.missing_key_version(vid, initial_count)),
+            Some(bytes) => self.decode_stored_byte(bytes),
+        }
+    }
+
+    /// Cold base VIDs `[0, initial_count)` use the layer default when absent;
+    /// dynamic VIDs `>= initial_count` must be explicitly materialized to exist.
     pub(crate) fn try_get_version(&self, vid: SizeType) -> SptagResult<u8> {
         if vid < 0 {
             return Err(ErrorCode::KeyOverFlow);
         }
+        let initial = self.durable_initial_count()?;
         let data = self.db.get_str(&self.version_key(vid), MAX_TIMEOUT)
             .map_err(|_| ErrorCode::DiskIOFail)?;
-        self.decode_version(data.as_deref())
+        self.decode_version_for(vid, initial, data.as_deref())
     }
 
     pub(crate) fn try_batch_get_versions(&self, vids: &[SizeType]) -> SptagResult<Vec<u8>> {
+        let initial = self.durable_initial_count()?;
         let mut versions = vec![VERSION_DELETED; vids.len()];
         for (chunk, dst) in vids
             .chunks(BATCH_CHUNK_SIZE)
@@ -170,11 +212,122 @@ impl TikvVersionMap {
                 return Err(ErrorCode::DiskIOFail);
             }
             let valid = chunk.iter().zip(dst).filter(|(vid, _)| **vid >= 0);
-            for ((_, ver), value) in valid.zip(values) {
-                *ver = self.decode_version(value.as_deref())?;
+            for ((&vid, ver), value) in valid.zip(values) {
+                *ver = self.decode_version_for(vid, initial, value.as_deref())?;
             }
         }
         Ok(versions)
+    }
+
+    pub(crate) fn has_allocated_slot(&self, vid: SizeType) -> SptagResult<bool> {
+        if vid < 0 {
+            return Ok(false);
+        }
+        let initial = self.durable_initial_count()?;
+        if vid < initial && self.layer_default_version() != VERSION_DELETED {
+            return Ok(true);
+        }
+        let raw = self
+            .db
+            .get_str(&self.version_key(vid), MAX_TIMEOUT)
+            .map_err(|_| ErrorCode::DiskIOFail)?;
+        match raw.as_deref() {
+            Some(bytes) => {
+                let _ = self.decode_stored_byte(bytes)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    pub(crate) fn ensure_insert_versions(
+        &self,
+        vids: &[SizeType],
+        default_ver: u8,
+        fail_if_deleted: bool,
+    ) -> SptagResult<Vec<u8>> {
+        if default_ver == VERSION_DELETED
+            || (default_ver > VERSION_MASK && default_ver != VERSION_UNINIT)
+        {
+            return Err(ErrorCode::Fail);
+        }
+        if vids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if vids.iter().any(|&v| v < 0) {
+            return Err(ErrorCode::KeyOverFlow);
+        }
+        let initial = self.durable_initial_count()?;
+        let layer_def = self.layer_default_version();
+        let mut out = vec![default_ver; vids.len()];
+
+        for (chunk, dst) in vids
+            .chunks(BATCH_CHUNK_SIZE)
+            .zip(out.chunks_mut(BATCH_CHUNK_SIZE))
+        {
+            let keys: Vec<String> = chunk.iter().map(|&vid| self.version_key(vid)).collect();
+            let values = self
+                .db
+                .multi_get_str(&keys, MAX_TIMEOUT)
+                .map_err(|_| ErrorCode::DiskIOFail)?;
+            if values.len() != keys.len() {
+                return Err(ErrorCode::DiskIOFail);
+            }
+            for (((&vid, key), raw_opt), slot_ver) in chunk
+                .iter()
+                .zip(keys.iter())
+                .zip(values.into_iter())
+                .zip(dst.iter_mut())
+            {
+                match raw_opt {
+                    Some(raw) => {
+                        let v = self.decode_stored_byte(&raw)?;
+                        if v != VERSION_DELETED {
+                            *slot_ver = v;
+                        } else if fail_if_deleted {
+                            return Err(ErrorCode::VectorNotFound);
+                        } else {
+                            self.try_set_version(vid, default_ver)?;
+                            *slot_ver = default_ver;
+                        }
+                    }
+                    None if vid < initial && layer_def != VERSION_DELETED => {
+                        *slot_ver = layer_def;
+                    }
+                    None => {
+                        let _lock = self.version_mutex(vid).lock();
+                        let cas = self
+                            .db
+                            .compare_and_swap(
+                                key,
+                                std::slice::from_ref(&default_ver),
+                                true,
+                                &[],
+                                MAX_TIMEOUT,
+                            )
+                            .map_err(|_| ErrorCode::DiskIOFail)?;
+                        if cas.swapped {
+                            *slot_ver = default_ver;
+                        } else {
+                            if cas.actual_not_exist {
+                                return Err(ErrorCode::DiskIOFail);
+                            }
+                            let actual = self.decode_stored_byte(&cas.actual_value)?;
+                            if actual != VERSION_DELETED {
+                                *slot_ver = actual;
+                            } else if fail_if_deleted {
+                                return Err(ErrorCode::VectorNotFound);
+                            } else {
+                                drop(_lock);
+                                self.try_set_version(vid, default_ver)?;
+                                *slot_ver = default_ver;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn read_size(&self, key: &str) -> SptagResult<SizeType> {
@@ -275,13 +428,29 @@ impl TikvVersionMap {
     }
 
     pub(crate) fn try_set_version(&self, vid: SizeType, version: u8) -> SptagResult<()> {
+        if vid < 0 {
+            return Err(ErrorCode::KeyOverFlow);
+        }
+        let initial = self.durable_initial_count()?;
         if vid >= self.count() {
             self.advance_count_to(vid.checked_add(1).ok_or(ErrorCode::KeyOverFlow)?)?;
         }
         let _lock = self.version_mutex(vid).lock();
-        let old_val = self.try_get_version(vid)?;
-        self.put_byte(&self.version_key(vid), version)?;
-        self.update_delete_count(old_val, version);
+        let vkey = self.version_key(vid);
+        let raw = self
+            .db
+            .get_str(&vkey, MAX_TIMEOUT)
+            .map_err(|_| ErrorCode::DiskIOFail)?;
+        let was_counted_deleted = match raw.as_deref() {
+            Some(bytes) => self.decode_stored_byte(bytes)? == VERSION_DELETED,
+            None => vid < initial && self.layer_default_version() == VERSION_DELETED,
+        };
+        self.put_byte(&vkey, version)?;
+        if was_counted_deleted && version != VERSION_DELETED {
+            self.deleted.fetch_sub(1, Ordering::Relaxed);
+        } else if !was_counted_deleted && version == VERSION_DELETED {
+            self.deleted.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -290,18 +459,58 @@ impl TikvVersionMap {
         vid: SizeType,
         before_write: impl FnOnce() -> SptagResult<()>,
     ) -> SptagResult<()> {
-        if vid < 0 || vid >= self.durable_count()? {
+        if vid < 0 {
+            return Err(ErrorCode::VectorNotFound);
+        }
+        let initial = self.durable_initial_count()?;
+        if vid >= self.durable_count()? {
             return Err(ErrorCode::VectorNotFound);
         }
         let _lock = self.version_mutex(vid).lock();
-        let old_val = self.try_get_version(vid)?;
-        if old_val == VERSION_DELETED {
+        let vkey = self.version_key(vid);
+        let raw = self
+            .db
+            .get_str(&vkey, MAX_TIMEOUT)
+            .map_err(|_| ErrorCode::DiskIOFail)?;
+        let mut missing = raw.is_none();
+        let mut current = self.decode_version_for(vid, initial, raw.as_deref())?;
+        if current == VERSION_DELETED {
             return Err(ErrorCode::VectorNotFound);
         }
+        let mut expected_raw = raw.unwrap_or_default();
         before_write()?;
-        self.put_byte(&self.version_key(vid), VERSION_DELETED)?;
-        self.update_delete_count(old_val, VERSION_DELETED);
-        Ok(())
+
+        for _ in 0..MAX_CAS_CONFLICTS {
+            let cas = self
+                .db
+                .compare_and_swap(
+                    &vkey,
+                    std::slice::from_ref(&VERSION_DELETED),
+                    missing,
+                    &expected_raw,
+                    MAX_TIMEOUT,
+                )
+                .map_err(|_| ErrorCode::DiskIOFail)?;
+            if cas.swapped {
+                self.update_delete_count(current, VERSION_DELETED);
+                return Ok(());
+            }
+            missing = cas.actual_not_exist;
+            current = self.decode_version_for(
+                vid,
+                initial,
+                (!missing).then_some(cas.actual_value.as_slice()),
+            )?;
+            if current == VERSION_DELETED {
+                return Err(ErrorCode::VectorNotFound);
+            }
+            expected_raw = if missing {
+                Vec::new()
+            } else {
+                cas.actual_value
+            };
+        }
+        Err(ErrorCode::KeyConflict)
     }
 
     #[inline]
@@ -460,10 +669,11 @@ impl IVersionMap for TikvVersionMap {
         if key < 0 {
             return None;
         }
+        let initial = self.durable_initial_count().ok()?;
 
         let vkey = self.version_key(key);
         let raw = self.db.get_str(&vkey, MAX_TIMEOUT).ok()?;
-        let mut current = self.decode_version(raw.as_deref()).ok()?;
+        let mut current = self.decode_version_for(key, initial, raw.as_deref()).ok()?;
         let mut current_not_exist = raw.is_none();
         let mut expected_raw = raw.unwrap_or_default();
 
@@ -504,9 +714,13 @@ impl IVersionMap for TikvVersionMap {
             // Re-evaluate returned actual_value on CAS conflict.
             current_not_exist = cas_res.actual_not_exist;
             current = self
-                .decode_version((!current_not_exist).then_some(cas_res.actual_value.as_slice()))
+                .decode_version_for(
+                    key,
+                    initial,
+                    (!current_not_exist).then_some(cas_res.actual_value.as_slice()),
+                )
                 .ok()?;
-            expected_raw = if cas_res.actual_not_exist {
+            expected_raw = if current_not_exist {
                 Vec::new()
             } else {
                 cas_res.actual_value
@@ -522,6 +736,7 @@ impl IVersionMap for TikvVersionMap {
         }
 
         let _guard = self.metadata_lock.lock();
+        let initial = self.durable_initial_count()?;
         let old_count = self.count.load(Ordering::Acquire);
         let new_count = old_count
             .checked_add(num as i64)
@@ -530,21 +745,32 @@ impl IVersionMap for TikvVersionMap {
 
         let layer_default = self.layer_default_version();
         if deleted {
-            if layer_default != VERSION_DELETED {
+            if old_count < initial as i64 && layer_default != VERSION_DELETED {
+                let end_cold = new_count.min(initial as i64);
                 let mut start = old_count;
-                while start < new_count {
-                    let end = (start + BATCH_CHUNK_SIZE as i64).min(new_count);
+                while start < end_cold {
+                    let end = (start + BATCH_CHUNK_SIZE as i64).min(end_cold);
                     let vids: Vec<SizeType> = (start..end).map(|v| v as SizeType).collect();
                     self.batch_put_uniform_byte(&vids, VERSION_DELETED)?;
                     start = end;
                 }
             }
-        } else if layer_default == VERSION_DELETED {
-            let mut start = old_count;
+        } else {
+            let alive_byte = if self.layer == 0 {
+                self.default_version()
+            } else {
+                0x00
+            };
+            let dyn_start = if layer_default == VERSION_DELETED {
+                old_count
+            } else {
+                old_count.max(initial as i64)
+            };
+            let mut start = dyn_start;
             while start < new_count {
                 let end = (start + BATCH_CHUNK_SIZE as i64).min(new_count);
                 let vids: Vec<SizeType> = (start..end).map(|v| v as SizeType).collect();
-                self.batch_put_uniform_byte(&vids, 0x00)?;
+                self.batch_put_uniform_byte(&vids, alive_byte)?;
                 start = end;
             }
         }

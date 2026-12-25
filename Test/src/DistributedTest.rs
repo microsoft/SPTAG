@@ -1654,7 +1654,7 @@ fn test_version_io_failure_preserves_posting_and_cold_restart_replays_retirement
     assert!(ctrl.events().iter().any(|e| e.injected));
     assert_eq!(db.get(0, timeout).unwrap(), Some(posting));
     ctrl.clear();
-    ctrl.arm(FaultRule::one_shot("storage.put-string.before", -1, 1, FaultAction::Fail));
+    ctrl.arm(FaultRule::one_shot("storage.cas.before", -1, 1, FaultAction::Fail));
     assert_eq!(ds.delete_index(17), Err(ErrorCode::DiskIOFail));
     assert!(search().unwrap().contains(&17));
     ds.version_map().set_version(17, 1);
@@ -1746,3 +1746,112 @@ fn test_monotonic_metadata_and_sequential_headsync() {
     assert_eq!(replayed[1].entry.head_vid, 11);
 }
 
+#[test]
+fn test_empty_slots_endpoint_validation_and_unallocated_vid_delete_cas() {
+    use sptag::Core::Common::TikvVersionMap;
+    use sptag::Core::SPANN::Distributed::DispatcherNode;
+    use sptag::Core::{IVersionMap, VERSION_DELETED, VERSION_UNINIT};
+    use sptag::DistributedCluster::cluster_daemon::{
+        run_with_stop_signal, DistributedCli, LeaseAction, SubCommand,
+    };
+    use std::sync::Barrier;
+
+    // 1. Empty / placeholder slot encoding and validation (`0::` must never become an active ring node).
+    assert_eq!(MembershipLease::format_endpoint("", ""), "");
+    assert_eq!(MembershipLease::format_endpoint("127.0.0.1", ""), "");
+    assert_eq!(MembershipLease::format_endpoint("", "9001"), "");
+    assert!(MembershipLease::parse_endpoint("0::").is_none());
+    assert!(!MembershipLease::valid_slots(
+        &[MembershipLease::format_endpoint("127.0.0.1", "9001"), "0::".to_string()],
+        64
+    ));
+    let placeholder_slots = [
+        MembershipLease::format_endpoint("127.0.0.1", "9001"),
+        String::new(),
+    ];
+    assert!(MembershipLease::valid_slots(&placeholder_slots, 64));
+
+    let db: Arc<dyn KeyValueIO> = Arc::new(MemoryKV::new());
+    let auth = MembershipLease::new(Arc::clone(&db));
+    auth.bootstrap(&placeholder_slots, 64).unwrap();
+    let (roster, _) = auth.read().unwrap();
+    assert_eq!(roster.slots, placeholder_slots);
+    let ring = MembershipLease::build_ring(&roster);
+    assert_eq!(ring.node_count(), 1);
+    assert!(ring.has_node(1) && !ring.has_node(2));
+
+    let disp = DispatcherNode::initialize(
+        ("127.0.0.1".to_string(), "0".to_string()),
+        vec![
+            ("127.0.0.1".to_string(), "19001".to_string()),
+            (String::new(), String::new()),
+        ],
+        64,
+    )
+    .unwrap();
+    assert_eq!(disp.hash_ring().node_count(), 1);
+    assert!(disp.hash_ring().has_node(1) && !disp.hash_ring().has_node(2));
+
+    // Reject empty mandatory endpoints on CLI.
+    assert!(run_with_stop_signal(
+        DistributedCli {
+            command: SubCommand::Lease {
+                pd: "127.0.0.1:1".to_string(),
+                prefix: "unused".to_string(),
+                lease_ttl_ms: 1000,
+                guard_band_ms: 100,
+                action: LeaseAction::Bootstrap {
+                    slots: ",".to_string(),
+                    vnodes: 64,
+                },
+            },
+        },
+        None,
+    )
+    .is_err());
+
+    // 2. Unallocated / gap dynamic VIDs (< vc:0) must fail delete with false (404) without writing tombstones,
+    //    and concurrent deletes on a materialized VID must admit at most one winner via CAS.
+    let vm = Arc::new(TikvVersionMap::new(Arc::clone(&db), 0));
+    vm.initialize(100, 1024, 10_000, None).unwrap();
+    vm.advance_count_to(110).unwrap();
+    vm.set_version(102, VERSION_UNINIT);
+    vm.set_version(105, VERSION_UNINIT);
+
+    // 101 is < vc:0 (110) but was never materialized:
+    assert!(vm.deleted(101));
+    assert_eq!(vm.get_version(101), VERSION_DELETED);
+    assert!(!vm.delete(101));
+    assert_eq!(
+        db.get_str(&vm.version_key(101), Duration::from_secs(1)).unwrap(),
+        None,
+        "failed delete on unallocated gap VID must not materialize a tombstone"
+    );
+    let contained = vm.get_contained_ids().unwrap();
+    assert_eq!(contained.len(), 102);
+    assert!(!contained.contains(&101) && contained.contains(&102) && contained.contains(&105));
+
+    // Delayed retry materializing 101 still succeeds cleanly:
+    vm.set_version(101, VERSION_UNINIT);
+    assert!(!vm.deleted(101));
+
+    // 8 threads racing `delete(102)` concurrently -> exactly ONE thread returns `true`!
+    let threads = 8usize;
+    let bar = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let vm_c = Arc::clone(&vm);
+        let b = Arc::clone(&bar);
+        handles.push(thread::spawn(move || {
+            b.wait();
+            vm_c.delete(102)
+        }));
+    }
+    let winners = handles
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .filter(|&ok| ok)
+        .count();
+    assert_eq!(winners, 1, "concurrent delete CAS must produce exactly 1 winner");
+    assert!(vm.deleted(102));
+}

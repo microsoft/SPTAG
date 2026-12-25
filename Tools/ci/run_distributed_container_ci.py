@@ -316,7 +316,7 @@ def main() -> int:
         # Successful posting reads do not imply that visibility metadata was available.
         for op, fault, payload in [
             ("search", "fail_get_substring", {"query": qvec0, "k": 5}),
-            ("delete", "fail_put_substring", {"vid": tracked_vectors[0][0]}),
+            ("delete", "fail_cas_substring", {"vid": tracked_vectors[0][0]}),
         ]:
             assert http_json("POST", f"{kv_url}/v1/fault/configure", {fault: "v:0:"})[0] == 200
             try:

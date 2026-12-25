@@ -510,15 +510,23 @@ impl DispatcherNode {
         worker_addrs: Vec<(String, String)>,
         vnode_count: i32,
     ) -> SptagResult<Self> {
+        if dispatcher_addr.0.is_empty()
+            || dispatcher_addr.1.is_empty()
+            || worker_addrs.iter().all(|(h, p)| h.is_empty() || p.is_empty())
+        {
+            return Err(ErrorCode::LackOfInputs);
+        }
         let num_workers = worker_addrs.len() as i32;
         let mut all_addrs = Vec::with_capacity(1 + worker_addrs.len());
         all_addrs.push(dispatcher_addr);
-        all_addrs.extend(worker_addrs);
+        all_addrs.extend(worker_addrs.iter().cloned());
 
         let core = NetworkCore::new(0, all_addrs, vnode_count, 1, num_workers, -1)?;
         let mut ring = ConsistentHashRing::new(vnode_count);
-        for i in 1..=num_workers {
-            ring.add_node(i);
+        for (i, (h, p)) in worker_addrs.iter().enumerate() {
+            if !h.is_empty() && !p.is_empty() {
+                ring.add_node((i + 1) as i32);
+            }
         }
         core.set_hash_ring(Arc::new(ring));
 
@@ -876,7 +884,14 @@ impl WorkerNode {
         store_addrs: Vec<String>,
         vnode_count: i32,
     ) -> SptagResult<Arc<Self>> {
-        if store_addrs.is_empty() || worker_index < 0 || (worker_index as usize) >= worker_addrs.len() {
+        if store_addrs.is_empty()
+            || dispatcher_addr.0.is_empty()
+            || dispatcher_addr.1.is_empty()
+            || worker_index < 0
+            || (worker_index as usize) >= worker_addrs.len()
+            || worker_addrs[worker_index as usize].0.is_empty()
+            || worker_addrs[worker_index as usize].1.is_empty()
+        {
             return Err(ErrorCode::LackOfInputs);
         }
         let num_workers = worker_addrs.len() as i32;
@@ -1103,6 +1118,7 @@ impl WorkerNode {
         let idx = self.inner.core.local_node_index() as u32;
         let self_endpoint = configured
             .get((idx - 1) as usize)
+            .filter(|s| !s.is_empty())
             .cloned()
             .ok_or(ErrorCode::Fail)?;
 

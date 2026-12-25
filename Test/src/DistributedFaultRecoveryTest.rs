@@ -2111,11 +2111,12 @@ fn test_stateless_distributed_base_spb1_and_production_daemon_cli() {
         2,
     ));
 
-    // 2. Bootstrap Epoch 1 via CLI `lease bootstrap`
+    // 2. Bootstrap Epoch 1 via CLI `lease bootstrap` with a trailing empty reserve slot (`,`)
+    //    and verify that empty placeholder slots are NOT counted as active ring nodes!
     let disp_port = reserve_free_port();
     let w0_port = reserve_free_port();
     let w1_port = reserve_free_port();
-    let slots_str = format!("127.0.0.1:{w0_port},127.0.0.1:{w1_port}");
+    let slots_str = format!("127.0.0.1:{w0_port},127.0.0.1:{w1_port},");
 
     run_with_stop_signal(
         DistributedCli {
@@ -2141,7 +2142,7 @@ fn test_stateless_distributed_base_spb1_and_production_daemon_cli() {
         w_http_ports.push(reserve_free_port());
         w_query_ports.push(reserve_free_port());
     }
-    let worker_http_spec = format!("127.0.0.1:{},127.0.0.1:{}", w_http_ports[0], w_http_ports[1]);
+    let worker_http_spec = format!("127.0.0.1:{},127.0.0.1:{},", w_http_ports[0], w_http_ports[1]);
 
     let disp_stop = Arc::new(AtomicBool::new(false));
     let disp_http_port = reserve_free_port();
@@ -2278,6 +2279,15 @@ fn test_stateless_distributed_base_spb1_and_production_daemon_cli() {
         "dispatcher /healthz 200 OK",
     );
 
+    let status_raw = http_get(&disp_http_port, "/v1/status").unwrap();
+    let status_json: serde_json::Value =
+        serde_json::from_str(status_raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(
+        status_json["active_ring_nodes"], 2,
+        "trailing empty bootstrap slot must not become an active ring node: {status_json}"
+    );
+    assert_eq!(status_json["roster"]["slots"][2], "");
+
     let ins_payload = r#"{"request_id":"gw-batch-1","vectors":[[1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0],[8.0,7.0,6.0,5.0,4.0,3.0,2.0,1.0]]}"#;
     let ins_resp1 = http_post(&disp_http_port, "/v1/insert", ins_payload);
     assert!(ins_resp1.contains("200 OK"), "gateway insert failed: {ins_resp1}");
@@ -2288,6 +2298,32 @@ fn test_stateless_distributed_base_spb1_and_production_daemon_cli() {
     let j2: serde_json::Value =
         serde_json::from_str(ins_resp2.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     assert_eq!(j1["vids"], j2["vids"], "idempotent gateway insert VIDs diverged!");
+    assert_eq!(
+        j1["vids"],
+        serde_json::json!([140, 141]),
+        "shared vm:0 CAS allocator must assign contiguous VIDs without worker-stride gaps"
+    );
+
+    // Advance `vc:0` / `vm:0` past 145 without materializing 142 so 142 is an unallocated gap < vc:0;
+    // `/v1/delete` on 142 MUST return 404 vector_not_found, while `/v1/delete` on 140 returns 200 then 404!
+    {
+        let gap_io = cluster.connect_io(prefix);
+        let gap_vm = sptag::Core::SPANN::TikvVersionMap::new(gap_io as Arc<dyn KeyValueIO>, 0);
+        gap_vm.load_metadata_from_tikv().unwrap();
+        gap_vm.advance_count_to(146).unwrap();
+    }
+    let gap_del = http_post(&disp_http_port, "/v1/delete", r#"{"vid":142}"#);
+    assert!(
+        gap_del.contains("404 Not Found") && gap_del.contains("vector_not_found"),
+        "expected 404 vector_not_found on unallocated gap VID 142, got: {gap_del}"
+    );
+    let ok_del = http_post(&disp_http_port, "/v1/delete", r#"{"vid":140}"#);
+    assert!(ok_del.contains("200 OK"), "expected 200 OK deleting VID 140: {ok_del}");
+    let dup_del = http_post(&disp_http_port, "/v1/delete", r#"{"vid":140}"#);
+    assert!(
+        dup_del.contains("404 Not Found") && dup_del.contains("vector_not_found"),
+        "expected 404 on repeat delete of VID 140, got: {dup_del}"
+    );
 
     // Conflicting payload with same request_id must fail closed with 409 idempotency_conflict!
     let bad_payload = r#"{"request_id":"gw-batch-1","vectors":[[99.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0],[8.0,7.0,6.0,5.0,4.0,3.0,2.0,1.0]]}"#;
@@ -3087,4 +3123,3 @@ fn test_mixed_precision_int8_head_rabitq_2bit_distributed_cluster_split_and_head
     workers[1].shutdown();
     disp.shutdown();
 }
-

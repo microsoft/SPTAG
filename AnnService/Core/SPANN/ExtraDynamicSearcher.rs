@@ -6781,11 +6781,6 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         width: usize,
     ) -> SptagResult<Vec<SizeType>> {
         let max_id = self.inner.parent.options_ref().max_id;
-        let (stride, worker_idx) = if let Some(w) = self.inner.worker.read().clone() {
-            (w.num_worker_nodes().max(1), w.worker_node_index().max(0))
-        } else {
-            (1, 0)
-        };
         resolve_insert_vids(
             self.inner.baseline_db.as_ref(),
             self.inner.initial_global_count(),
@@ -6794,8 +6789,8 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             keys,
             data,
             width,
-            stride,
-            worker_idx,
+            1,
+            0,
         )
     }
 
@@ -6837,24 +6832,34 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         let vec_info_size = self.inner.vec_info_size();
         let def_ver = self.inner.version_map.default_version();
 
-        // Publish the bound before any posting containing a new VID can be observed.
-        if let Some(tvm) = &self.inner.tikv_vm {
-            let max_assigned = if let Some(slice) = ids {
-                if slice.len() != count as usize || slice.iter().any(|&id| id < 0) {
-                    return Err(ErrorCode::KeyOverFlow);
-                }
-                slice.iter().copied().max().unwrap_or(begin)
-            } else {
-                (count - 1)
+        let batch_vids: Vec<SizeType> = if let Some(slice) = ids {
+            if slice.len() != count as usize || slice.iter().any(|&id| id < 0) {
+                return Err(ErrorCode::KeyOverFlow);
+            }
+            slice.to_vec()
+        } else {
+            let mut out = Vec::with_capacity(count as usize);
+            for v in 0..count {
+                let vid = v
                     .checked_mul(vid_stride)
                     .and_then(|offset| begin.checked_add(offset))
-                    .ok_or(ErrorCode::KeyOverFlow)?
-            };
+                    .ok_or(ErrorCode::KeyOverFlow)?;
+                out.push(vid);
+            }
+            out
+        };
+
+        // Publish the bound and materialize dynamic per-VID versions before any posting containing a new VID can be observed.
+        let tikv_vers = if let Some(tvm) = &self.inner.tikv_vm {
+            let max_assigned = batch_vids.iter().copied().max().unwrap_or(begin);
             if max_assigned < 0 || max_assigned >= opts.max_id {
                 return Err(ErrorCode::KeyOverFlow);
             }
             tvm.advance_count_to(max_assigned + 1)?;
-        }
+            Some(tvm.ensure_insert_versions(&batch_vids, def_ver, ids.is_some())?)
+        } else {
+            None
+        };
 
         let wal_opt = if opts.enable_wal {
             self.inner.wal.read().clone()
@@ -6866,21 +6871,9 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         let q_opt = self.inner.parent.quantizer_ref();
 
         for v in 0..count {
-            let vid = if let Some(slice) = ids {
-                slice[v as usize]
-            } else {
-                begin + v * vid_stride
-            };
-            let ver = if let Some(vm) = &self.inner.tikv_vm {
-                let cur_v = vm.try_get_version(vid)?;
-                if cur_v != VERSION_DELETED {
-                    cur_v
-                } else if ids.is_some() {
-                    return Err(ErrorCode::VectorNotFound);
-                } else {
-                    vm.try_set_version(vid, def_ver)?;
-                    def_ver
-                }
+            let vid = batch_vids[v as usize];
+            let ver = if let Some(ref vers) = tikv_vers {
+                vers[v as usize]
             } else if ids.is_some() {
                 let cur_v = self.inner.version_map.get_version(vid);
                 if cur_v == VERSION_DELETED {
@@ -6988,7 +6981,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
     fn reset_index(&self, id: SizeType) -> SptagResult<()> {
         let def_ver = self.inner.version_map.default_version();
         if let Some(vm) = &self.inner.tikv_vm {
-            if id < 0 || id >= vm.durable_count()? {
+            if id < 0 || id >= vm.durable_count()? || !vm.has_allocated_slot(id)? {
                 return Err(ErrorCode::VectorNotFound);
             }
             return vm.try_set_version(id, def_ver);
@@ -7150,4 +7143,3 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         }
     }
 }
-

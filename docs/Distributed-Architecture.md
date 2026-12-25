@@ -173,10 +173,11 @@ Client (`request_id`, `vectors`) ──► Dispatcher ──► Coordinating Wor
       ▼
 [1] CAS `insert/request/<id>` Pending (count, dimension, type, SHA-256 of client values)
     `resolve_insert_vids`: Batch `multi_get_str("insert/item/*")`
-    + Single CAS on `vm:0` + `CAS("insert/item/<k>", (vid, digest64, width32))`
+    + Single contiguous CAS on `vm:0` + `CAS("insert/item/<k>", (vid, digest64, width32))`
       │
       ▼
-[2] `advance_count_to` (Monotonic CAS on `vc:0` & `vm:0`) + RNG Head Selection
+[2] `advance_count_to` (Monotonic CAS on `vc:0` & `vm:0`)
+    + `ensure_insert_versions` (`CAS` materializing `v:0:<vid>`) + RNG Head Selection
       │
       ├─────────────────────────────┬─────────────────────────────────┐
       ▼ (Local Owned Heads)         ▼ (Remote Owned Heads)            │

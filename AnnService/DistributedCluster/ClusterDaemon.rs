@@ -319,17 +319,52 @@ fn default_reconfig_timeout() -> u64 {
 
 fn parse_host_port(spec: &str) -> Result<(String, String), String> {
     let trimmed = spec.trim();
-    if trimmed.is_empty() {
-        return Ok((String::new(), String::new()));
-    }
     let Some((h, p)) = trimmed.rsplit_once(':') else {
         return Err(format!("Invalid host:port endpoint '{trimmed}'"));
     };
-    Ok((h.trim().to_string(), p.trim().to_string()))
+    let host = h.trim();
+    let port = p.trim();
+    if host.is_empty()
+        || port.is_empty()
+        || host.contains(char::is_whitespace)
+        || port.contains(char::is_whitespace)
+    {
+        return Err(format!("Invalid host:port endpoint '{trimmed}'"));
+    }
+    Ok((host.to_string(), port.to_string()))
+}
+
+fn parse_worker_slot_addr(spec: &str) -> Result<(String, String), String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed == "-" {
+        return Ok((String::new(), String::new()));
+    }
+    parse_host_port(trimmed)
 }
 
 fn parse_worker_list(spec: &str) -> Result<Vec<(String, String)>, String> {
-    spec.split(',').map(parse_host_port).collect()
+    spec.split(',').map(parse_worker_slot_addr).collect()
+}
+
+fn parse_encoded_slots<'a>(
+    items: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<String>, String> {
+    items
+        .into_iter()
+        .map(|s| {
+            let (h, p) = parse_worker_slot_addr(s)?;
+            Ok(MembershipLease::format_endpoint(&h, &p))
+        })
+        .collect()
+}
+
+fn normalize_http_slot(spec: &str) -> String {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed == "-" {
+        String::new()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn parse_value_type(s: &str) -> Result<VectorValueType, String> {
@@ -1201,18 +1236,26 @@ pub fn run_with_stop_signal(
                     let mut slot_json = Vec::new();
                     for (i, ep) in r.slots.iter().enumerate() {
                         let slot_no = (i + 1) as u32;
-                        let lease_info = match auth.read_slot_lease(r.epoch, slot_no) {
-                            Ok(l) => serde_json::json!({
-                                "slot": slot_no,
-                                "endpoint": ep,
-                                "seq": l.seq,
-                                "surrendered": l.surrendered,
-                            }),
-                            Err(_) => serde_json::json!({
+                        let lease_info = if ep.is_empty() {
+                            serde_json::json!({
                                 "slot": slot_no,
                                 "endpoint": ep,
                                 "lease": null,
-                            }),
+                            })
+                        } else {
+                            match auth.read_slot_lease(r.epoch, slot_no) {
+                                Ok(l) => serde_json::json!({
+                                    "slot": slot_no,
+                                    "endpoint": ep,
+                                    "seq": l.seq,
+                                    "surrendered": l.surrendered,
+                                }),
+                                Err(_) => serde_json::json!({
+                                    "slot": slot_no,
+                                    "endpoint": ep,
+                                    "lease": null,
+                                }),
+                            }
                         };
                         slot_json.push(lease_info);
                     }
@@ -1227,17 +1270,12 @@ pub fn run_with_stop_signal(
                     Ok(())
                 }
                 LeaseAction::Bootstrap { slots, vnodes } => {
-                    let parsed: Vec<String> = slots
-                        .split(',')
-                        .map(|s| {
-                            parse_host_port(s)
-                                .map(|(h, p)| MembershipLease::format_endpoint(&h, &p))
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
+                    let parsed = parse_encoded_slots(slots.split(','))?;
+                    let active_nodes = parsed.iter().filter(|s| !s.is_empty()).count();
                     auth.bootstrap(&parsed, vnodes)
                         .map_err(|e| format!("Bootstrap failed: {e:?}"))?;
                     println!(
-                        "{{\"status\":\"ok\",\"action\":\"bootstrap\",\"epoch\":1,\"slots\":{}}}",
+                        "{{\"status\":\"ok\",\"action\":\"bootstrap\",\"epoch\":1,\"slots\":{},\"active_nodes\":{active_nodes}}}",
                         parsed.len()
                     );
                     Ok(())
@@ -1248,18 +1286,7 @@ pub fn run_with_stop_signal(
                     vnodes,
                     timeout_sec,
                 } => {
-                    let parsed: Vec<String> = slots
-                        .split(',')
-                        .map(|s| {
-                            let t = s.trim();
-                            if t.is_empty() || t == "-" {
-                                Ok(String::new())
-                            } else {
-                                parse_host_port(t)
-                                    .map(|(h, p)| MembershipLease::format_endpoint(&h, &p))
-                            }
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
+                    let parsed = parse_encoded_slots(slots.split(','))?;
                     auth.authorize(expected_epoch, &parsed, vnodes)
                         .map_err(|e| format!("Authorize failed: {e:?}"))?;
                     auth.wait_for_ready_epoch(
@@ -1317,7 +1344,7 @@ pub fn run_with_stop_signal(
             let disp_addr = parse_host_port(&listen)?;
             let worker_addrs = parse_worker_list(&workers)?;
             let initial_http_eps: Vec<String> = match worker_http_endpoints {
-                Some(ref spec) => spec.split(',').map(|s| s.trim().to_string()).collect(),
+                Some(ref spec) => spec.split(',').map(normalize_http_slot).collect(),
                 None => Vec::new(),
             };
             let worker_http_table = Arc::new(parking_lot::RwLock::new(initial_http_eps));
@@ -1478,28 +1505,24 @@ pub fn run_with_stop_signal(
                                                 return;
                                             }
                                         };
-                                    let mut encoded_slots = Vec::with_capacity(req.slots.len());
-                                    for s in &req.slots {
-                                        let t = s.trim();
-                                        if t.is_empty() || t == "-" {
-                                            encoded_slots.push(String::new());
-                                        } else {
-                                            match parse_host_port(t) {
-                                                Ok((h, p)) => encoded_slots
-                                                    .push(MembershipLease::format_endpoint(&h, &p)),
-                                                Err(e) => {
-                                                    write_http_json(
-                                                        &mut stream,
-                                                        "HTTP/1.1 400 Bad Request",
-                                                        &serde_json::json!({"status": "error", "code": "bad_request", "message": e}),
-                                                    )
-                                                    .await;
-                                                    return;
-                                                }
+                                    let encoded_slots =
+                                        match parse_encoded_slots(req.slots.iter().map(String::as_str)) {
+                                            Ok(slots) => slots,
+                                            Err(e) => {
+                                                write_http_json(
+                                                    &mut stream,
+                                                    "HTTP/1.1 400 Bad Request",
+                                                    &serde_json::json!({"status": "error", "code": "bad_request", "message": e}),
+                                                )
+                                                .await;
+                                                return;
                                             }
-                                        }
-                                    }
-                                    let eps_snap = req.worker_http_endpoints.clone().unwrap_or_else(|| whttp.read().clone());
+                                        };
+                                    let eps_snap: Vec<String> = req
+                                        .worker_http_endpoints
+                                        .as_ref()
+                                        .map(|eps| eps.iter().map(|s| normalize_http_slot(s)).collect())
+                                        .unwrap_or_else(|| whttp.read().clone());
                                     if eps_snap.len() != encoded_slots.len()
                                         || eps_snap.iter().zip(&encoded_slots).any(|(http, rpc)| http.is_empty() != rpc.is_empty())
                                     {

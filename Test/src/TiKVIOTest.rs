@@ -1541,9 +1541,10 @@ fn test_tikv_version_map_layers_add_batch_cas_and_bbb454c() {
     assert!(!vm0.delete(-1));
     assert_eq!(vm0.inc_version(-1, VERSION_UNINIT), None);
 
-    // Out-of-local-count VIDs (e.g. inserted by another distributed worker) fall back to layer default.
-    assert!(!vm0.deleted(75));
-    assert_eq!(vm0.get_version(75), VERSION_UNINIT);
+    // Dynamic VIDs >= initial_count (60) that were never materialized are absent (deleted=true, delete=false).
+    assert!(vm0.deleted(75));
+    assert_eq!(vm0.get_version(75), VERSION_DELETED);
+    assert!(!vm0.delete(75));
 
     // Commit bbb454c edge case: first reassign of unmaterialized Layer 0 slot (0xff -> 0x00)
     // uses expected_old = 0xff and CAS previous_not_exist = true!
@@ -1611,6 +1612,17 @@ fn test_tikv_version_map_layers_add_batch_cas_and_bbb454c() {
         .load_from_file(Path::new("unused_tikv"), 1024, 1024)
         .unwrap();
     assert_eq!(vm0_reloaded.count(), 75);
+
+    // Materialized dynamic VIDs beyond a lagging peer's local `count()` are visible immediately,
+    // while unallocated holes remain absent and non-deletable.
+    vm0.set_version(76, VERSION_UNINIT);
+    assert_eq!(vm0_reloaded.count(), 75);
+    assert!(!vm0_reloaded.deleted(76));
+    assert_eq!(vm0_reloaded.get_version(76), VERSION_UNINIT);
+    assert!(vm0_reloaded.deleted(77));
+    assert!(!vm0_reloaded.delete(77));
+    assert!(vm0_reloaded.delete(76));
+    assert!(!vm0_reloaded.delete(76));
 
     // ---- 4. Cross-region batch_get_versions ----
     vm0.delete(52);
@@ -1846,4 +1858,3 @@ fn test_fileio_build_initializes_local_versions_with_tikv_enabled() {
         }
     }
 }
-

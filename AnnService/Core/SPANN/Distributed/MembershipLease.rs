@@ -114,7 +114,13 @@ impl MembershipLease {
     }
 
     pub fn format_endpoint(host: &str, port: &str) -> String {
-        format!("{}:{}:{}", host.len(), host, port)
+        let h = host.trim();
+        let p = port.trim();
+        if h.is_empty() || p.is_empty() {
+            String::new()
+        } else {
+            format!("{}:{}:{}", h.len(), h, p)
+        }
     }
 
     pub fn parse_endpoint(encoded: &str) -> Option<(String, String)> {
@@ -129,7 +135,11 @@ impl MembershipLease {
         }
         let host = &rest[..host_len];
         let port = &rest[host_len + 1..];
-        if host.is_empty() || port.is_empty() {
+        if host.is_empty()
+            || port.is_empty()
+            || host.contains(char::is_whitespace)
+            || port.contains(char::is_whitespace)
+        {
             return None;
         }
         Some((host.to_string(), port.to_string()))
@@ -142,7 +152,11 @@ impl MembershipLease {
         let mut seen = BTreeSet::new();
         for s in slots {
             if !s.is_empty() {
-                if s.contains([' ', '\n', '\r', '\t']) || s == "-" || !seen.insert(s.as_str()) {
+                if s.contains([' ', '\n', '\r', '\t'])
+                    || s == "-"
+                    || Self::parse_endpoint(s).is_none()
+                    || !seen.insert(s.as_str())
+                {
                     return false;
                 }
             }
@@ -153,7 +167,7 @@ impl MembershipLease {
     pub fn build_ring(roster: &Roster) -> Arc<ConsistentHashRing> {
         let mut ring = ConsistentHashRing::new(roster.vnodes as i32);
         for (i, slot) in roster.slots.iter().enumerate() {
-            if !slot.is_empty() {
+            if Self::parse_endpoint(slot).is_some() {
                 ring.add_node((i + 1) as i32);
             }
         }
@@ -197,7 +211,11 @@ impl MembershipLease {
             let tok = it.next().ok_or(ErrorCode::Fail)?;
             prev_slots.push(if tok == "-" { String::new() } else { tok.to_string() });
         }
-        if !Self::valid_slots(&slots, vnodes) {
+        if !Self::valid_slots(&slots, vnodes)
+            || prev_slots
+                .iter()
+                .any(|s| !s.is_empty() && Self::parse_endpoint(s).is_none())
+        {
             return Err(ErrorCode::Fail);
         }
         Ok((
