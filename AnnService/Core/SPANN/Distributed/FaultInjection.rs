@@ -646,6 +646,42 @@ impl KeyValueIO for FaultStorage {
         })
     }
 
+    fn multi_compare_and_swap(
+        &self,
+        keys: &[String],
+        values: &[Vec<u8>],
+        previous_not_exist: &[bool],
+        previous_values: &[Vec<u8>],
+        timeout: Duration,
+    ) -> SptagResult<Vec<CasResult>> {
+        if !self.controller.is_armed() {
+            return self.inner.multi_compare_and_swap(
+                keys,
+                values,
+                previous_not_exist,
+                previous_values,
+                timeout,
+            );
+        }
+        if keys.len() != values.len()
+            || keys.len() != previous_not_exist.len()
+            || keys.len() != previous_values.len()
+        {
+            return Err(ErrorCode::Undefined);
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for i in 0..keys.len() {
+            out.push(self.compare_and_swap(
+                &keys[i],
+                &values[i],
+                previous_not_exist[i],
+                &previous_values[i],
+                timeout,
+            )?);
+        }
+        Ok(out)
+    }
+
     fn compare_and_swap_posting(
         &self,
         key: SizeType,
@@ -672,6 +708,40 @@ impl KeyValueIO for FaultStorage {
         self.invoke("cas-posting", head as i64, || {
             self.inner.commit_posting(control, head, record, expected, next, timeout)
         })
+    }
+
+    fn commit_postings(
+        &self,
+        control: &dyn KeyValueIO,
+        heads: &[SizeType],
+        records: &[String],
+        expected: &[Option<Vec<u8>>],
+        next: &[Vec<u8>],
+        timeout: Duration,
+    ) -> SptagResult<Vec<CasResult>> {
+        if !self.controller.is_armed() {
+            return self
+                .inner
+                .commit_postings(control, heads, records, expected, next, timeout);
+        }
+        if heads.len() != records.len()
+            || records.len() != expected.len()
+            || records.len() != next.len()
+        {
+            return Err(ErrorCode::Undefined);
+        }
+        let mut out = Vec::with_capacity(records.len());
+        for i in 0..records.len() {
+            out.push(self.commit_posting(
+                control,
+                heads[i],
+                &records[i],
+                expected[i].as_deref(),
+                &next[i],
+                timeout,
+            )?);
+        }
+        Ok(out)
     }
 
     fn merge(&self, key: SizeType, value: &[u8], timeout: Duration) -> SptagResult<usize> {

@@ -2,7 +2,7 @@
 //! validating the roster. Once the roster is staged, the controller can invalidate
 //! every outstanding compare operand, including an absent key, before activation.
 use super::{LeaseGuardedPostingIO, MembershipLease, CONTROL_TIMEOUT};
-use crate::Core::{CasResult, ErrorCode, SizeType, SptagResult};
+use crate::Core::{CasResult, ErrorCode, KeyValueIO, SizeType, SptagResult};
 use std::time::Duration;
 
 const PENDING: &str = "membership/v2/pending/";
@@ -32,21 +32,28 @@ impl MembershipLease {
     pub(super) fn fence_pending(&self, epoch: u32) -> SptagResult<()> {
         let prefix = format!("{PENDING}{epoch}/");
         for (ticket, bytes) in self.db.scan_prefix(&prefix, 0, CONTROL_TIMEOUT)? {
-            let key = std::str::from_utf8(&bytes).map_err(|_| ErrorCode::DiskIOFail)?;
-            if !key.starts_with(DATA) {
+            let text = std::str::from_utf8(&bytes).map_err(|_| ErrorCode::DiskIOFail)?;
+            let mut any_key = false;
+            for key in text.split('\n').filter(|s| !s.is_empty()) {
+                any_key = true;
+                if !key.starts_with(DATA) {
+                    return Err(ErrorCode::DiskIOFail);
+                }
+                let raw = self.db.get_str(key, CONTROL_TIMEOUT)?;
+                let (tag, payload) = decode(raw.as_deref())?;
+                // A failed comparison means another commit already invalidated the
+                // previous generation. Neither tombstones nor cold markers are erased.
+                self.db.compare_and_swap(
+                    key,
+                    &encode(tag, payload),
+                    raw.is_none(),
+                    raw.as_deref().unwrap_or_default(),
+                    CONTROL_TIMEOUT,
+                )?;
+            }
+            if !any_key {
                 return Err(ErrorCode::DiskIOFail);
             }
-            let raw = self.db.get_str(key, CONTROL_TIMEOUT)?;
-            let (tag, payload) = decode(raw.as_deref())?;
-            // A failed comparison means another commit already invalidated the
-            // previous generation. Neither tombstones nor cold markers are erased.
-            self.db.compare_and_swap(
-                key,
-                &encode(tag, payload),
-                raw.is_none(),
-                raw.as_deref().unwrap_or_default(),
-                CONTROL_TIMEOUT,
-            )?;
             self.db.delete_str(&ticket, CONTROL_TIMEOUT)?;
         }
         Ok(())
@@ -151,6 +158,191 @@ impl LeaseGuardedPostingIO {
             }
             result.swapped = true;
             Ok(result)
+        })
+    }
+
+    pub(super) fn mutate_batch(
+        &self,
+        heads: &[SizeType],
+        payloads: &[Vec<u8>],
+        append: bool,
+        dedup_stride: Option<usize>,
+        timeout: Duration,
+    ) -> SptagResult<Vec<usize>> {
+        if heads.len() != payloads.len() || dedup_stride == Some(0) {
+            return Err(ErrorCode::Undefined);
+        }
+        if heads.is_empty() {
+            return Ok(Vec::new());
+        }
+        {
+            let mut seen_heads = std::collections::HashSet::with_capacity(heads.len());
+            if !heads.iter().all(|&h| seen_heads.insert(h)) {
+                if !self.state.owns_all_keys(heads) {
+                    return Err(ErrorCode::KeyConflict);
+                }
+                let mut out = Vec::with_capacity(heads.len());
+                for (&h, val) in heads.iter().zip(payloads) {
+                    if let Some(stride) = dedup_stride {
+                        let cur = KeyValueIO::get(self, h, timeout)?.unwrap_or_default();
+                        if cur.len() % stride != 0 || val.len() % stride != 0 {
+                            return Err(ErrorCode::DiskIOFail);
+                        }
+                        let mut seen: std::collections::HashSet<&[u8]> =
+                            cur.chunks_exact(stride).collect();
+                        let mut delta = Vec::new();
+                        for entry in val.chunks_exact(stride) {
+                            if seen.insert(entry) {
+                                delta.extend_from_slice(entry);
+                            }
+                        }
+                        if delta.is_empty() {
+                            out.push(cur.len());
+                        } else {
+                            let r = self.mutate(h, None, &delta, append, timeout)?;
+                            out.push(r.actual_value.len() + delta.len());
+                        }
+                    } else {
+                        let r = self.mutate(h, None, val, append, timeout)?;
+                        out.push(if append {
+                            r.actual_value.len() + val.len()
+                        } else {
+                            val.len()
+                        });
+                    }
+                }
+                return Ok(out);
+            }
+        }
+
+        self.guarded_posting_write(heads, timeout, |budget| {
+            let state = &self.state;
+            let db = state.authority.db.as_ref();
+            let names: Vec<String> = heads.iter().map(|&h| self.record(h)).collect();
+            let raws = db.multi_get_str(&names, budget)?;
+            if raws.len() != heads.len() {
+                return Err(ErrorCode::DiskIOFail);
+            }
+
+            let mut cold_pos = Vec::new();
+            let mut cold_heads = Vec::new();
+            let mut tags = Vec::with_capacity(heads.len());
+            for (i, raw_opt) in raws.iter().enumerate() {
+                let (tag, _) = decode(raw_opt.as_deref())?;
+                if tag == COLD {
+                    cold_pos.push(i);
+                    cold_heads.push(heads[i]);
+                }
+                tags.push(tag);
+            }
+
+            let mut cold_map = vec![None; heads.len()];
+            if !cold_heads.is_empty() {
+                let base_vals = state.backing.multi_get(&cold_heads, budget)?;
+                if base_vals.len() != cold_heads.len() {
+                    return Err(ErrorCode::DiskIOFail);
+                }
+                for (pos, val) in cold_pos.into_iter().zip(base_vals) {
+                    cold_map[pos] = val.filter(|v| !v.is_empty());
+                }
+            }
+
+            let mut out_sizes = vec![0usize; heads.len()];
+            let mut commit_heads = Vec::with_capacity(heads.len());
+            let mut commit_names = Vec::with_capacity(heads.len());
+            let mut commit_expected = Vec::with_capacity(heads.len());
+            let mut commit_next = Vec::with_capacity(heads.len());
+
+            for i in 0..heads.len() {
+                let tag = tags[i];
+                let current: Option<Vec<u8>> = match tag {
+                    COLD => cold_map[i].take(),
+                    LIVE => Some(raws[i].as_deref().unwrap()[HEADER..].to_vec()),
+                    _ => None,
+                };
+                let payload = &payloads[i];
+
+                if append {
+                    if payload.is_empty() || tag == RETIRED {
+                        return Err(ErrorCode::KeyConflict);
+                    }
+                    let mut combined = current.unwrap_or_default();
+                    if let Some(stride) = dedup_stride {
+                        if combined.len() % stride != 0 || payload.len() % stride != 0 {
+                            return Err(ErrorCode::DiskIOFail);
+                        }
+                        let mut added = Vec::new();
+                        {
+                            let mut seen: std::collections::HashSet<&[u8]> =
+                                combined.chunks_exact(stride).collect();
+                            for entry in payload.chunks_exact(stride) {
+                                if seen.insert(entry) {
+                                    added.extend_from_slice(entry);
+                                }
+                            }
+                        }
+                        if added.is_empty() {
+                            out_sizes[i] = combined.len();
+                            continue;
+                        }
+                        combined.extend_from_slice(&added);
+                    } else {
+                        combined.extend_from_slice(payload);
+                    }
+                    out_sizes[i] = combined.len();
+                    commit_heads.push(heads[i]);
+                    commit_names.push(names[i].clone());
+                    commit_expected.push(raws[i].clone());
+                    commit_next.push(encode(LIVE, &combined));
+                } else {
+                    out_sizes[i] = payload.len();
+                    let next = if payload.is_empty() {
+                        encode(RETIRED, &[])
+                    } else {
+                        encode(LIVE, payload)
+                    };
+                    commit_heads.push(heads[i]);
+                    commit_names.push(names[i].clone());
+                    commit_expected.push(raws[i].clone());
+                    commit_next.push(next);
+                }
+            }
+
+            if commit_names.is_empty() {
+                return Ok(out_sizes);
+            }
+
+            let ticket = format!("{PENDING}{}/{:032x}", state.epoch, rand::random::<u128>());
+            let ticket_body = commit_names.join("\n");
+            db.put_str(&ticket, ticket_body.as_bytes(), budget)?;
+
+            let (r, _) = state.authority.read_with_timeout(budget)?;
+            if !r.active || r.epoch != state.epoch || !self.has_write_grant() {
+                db.delete_str(&ticket, budget)?;
+                return Err(ErrorCode::KeyConflict);
+            }
+
+            // Retain the multi-key ticket if any CAS outcome is unknown.
+            let cas_vec = state.backing.commit_postings(
+                db,
+                &commit_heads,
+                &commit_names,
+                &commit_expected,
+                &commit_next,
+                budget,
+            )?;
+            if let Err(e) = db.delete_str(&ticket, budget) {
+                tracing::warn!(?e, %ticket, "posting batch ticket retained for handover");
+            }
+            if cas_vec.len() != commit_next.len() {
+                return Err(ErrorCode::DiskIOFail);
+            }
+            for (cas, next) in cas_vec.iter().zip(commit_next.iter()) {
+                if !cas.swapped && &cas.actual_value != next {
+                    return Err(ErrorCode::KeyConflict);
+                }
+            }
+            Ok(out_sizes)
         })
     }
 }

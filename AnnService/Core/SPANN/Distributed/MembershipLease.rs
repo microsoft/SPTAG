@@ -956,6 +956,25 @@ impl KeyValueIO for LeaseGuardedPostingIO {
         })
     }
 
+    fn multi_compare_and_swap(
+        &self,
+        keys: &[String],
+        values: &[Vec<u8>],
+        previous_not_exist: &[bool],
+        previous_values: &[Vec<u8>],
+        timeout: Duration,
+    ) -> SptagResult<Vec<CasResult>> {
+        self.guarded_meta_write(timeout, |b| {
+            self.state.backing.multi_compare_and_swap(
+                keys,
+                values,
+                previous_not_exist,
+                previous_values,
+                b,
+            )
+        })
+    }
+
     fn compare_and_swap_posting(
         &self,
         key: SizeType,
@@ -972,10 +991,8 @@ impl KeyValueIO for LeaseGuardedPostingIO {
     }
 
     fn multi_put(&self, keys: &[SizeType], values: &[Vec<u8>], timeout: Duration) -> SptagResult<()> {
-        if keys.len() != values.len() || !self.state.owns_all_keys(keys) {
-            return Err(ErrorCode::KeyConflict);
-        }
-        keys.iter().zip(values).try_for_each(|(&k, v)| self.put(k, v, timeout))
+        self.mutate_batch(keys, values, false, None, timeout)
+            .map(|_| ())
     }
 
     fn merge(&self, key: SizeType, value: &[u8], timeout: Duration) -> SptagResult<usize> {
@@ -987,10 +1004,17 @@ impl KeyValueIO for LeaseGuardedPostingIO {
     }
 
     fn multi_merge(&self, keys: &[SizeType], values: &[Vec<u8>], timeout: Duration) -> SptagResult<Vec<usize>> {
-        if keys.len() != values.len() || !self.state.owns_all_keys(keys) {
-            return Err(ErrorCode::KeyConflict);
-        }
-        keys.iter().zip(values).map(|(&k, v)| self.merge(k, v, timeout)).collect()
+        self.mutate_batch(keys, values, true, None, timeout)
+    }
+
+    fn multi_merge_dedup(
+        &self,
+        keys: &[SizeType],
+        values: &[Vec<u8>],
+        record_stride: usize,
+        timeout: Duration,
+    ) -> SptagResult<Vec<usize>> {
+        self.mutate_batch(keys, values, true, Some(record_stride), timeout)
     }
 
     fn delete(&self, key: SizeType) -> SptagResult<()> {

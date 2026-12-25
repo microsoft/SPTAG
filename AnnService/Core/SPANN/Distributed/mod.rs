@@ -51,7 +51,7 @@ pub use head_sync_log::{
 pub use insert_delivery::{BatchRemoteSender, InsertDelivery};
 pub use insert_identity::{
     delete_insert_receipts, insert_payload_digest, purge_insert_receipts_by_prefix,
-    resolve_insert_vids,
+    resolve_insert_vids, resolve_insert_vids_with_coalescer, VmReservationCoalescer,
 };
 pub use membership_lease::{
     LeaseGuardedPostingIO, MembershipLease, MembershipLeaseConfig, Roster, SlotLease,

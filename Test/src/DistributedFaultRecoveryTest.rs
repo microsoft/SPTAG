@@ -2340,6 +2340,50 @@ fn test_stateless_distributed_base_spb1_and_production_daemon_cli() {
     );
     assert!(srch_resp.contains("200 OK"), "gateway search failed: {srch_resp}");
 
+    // Verify persistent HTTP/1.1 Keep-Alive over a single reused TCP connection to Dispatcher!
+    {
+        let mut ka_sock =
+            TcpStream::connect(format!("127.0.0.1:{disp_http_port}")).expect("connect keep-alive");
+        let _ = ka_sock.set_nodelay(true);
+        let _ = ka_sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let q_body = r#"{"query":[8.0,7.0,6.0,5.0,4.0,3.0,2.0,1.0],"k":5}"#;
+        for round in 0..3 {
+            let conn_hdr = if round == 2 { "close" } else { "keep-alive" };
+            let req = format!(
+                "POST /v1/search HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n{q_body}",
+                q_body.len()
+            );
+            ka_sock.write_all(req.as_bytes()).unwrap();
+            let mut buf = Vec::new();
+            let mut byte = [0u8; 4096];
+            let hdr_end = loop {
+                let n = ka_sock.read(&mut byte).unwrap();
+                assert!(n > 0, "unexpected EOF on keep-alive round {round}");
+                buf.extend_from_slice(&byte[..n]);
+                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break p + 4;
+                }
+            };
+            let hdr = std::str::from_utf8(&buf[..hdr_end]).unwrap();
+            assert!(hdr.starts_with("HTTP/1.1 200 OK"), "bad keep-alive header: {hdr}");
+            let clen: usize = hdr
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
+                })
+                .unwrap();
+            while buf.len() < hdr_end + clen {
+                let n = ka_sock.read(&mut byte).unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&byte[..n]);
+            }
+            let js: serde_json::Value =
+                serde_json::from_slice(&buf[hdr_end..hdr_end + clen]).unwrap();
+            assert_eq!(js["status"], "ok");
+        }
+    }
+
     // 5. Trigger graceful worker shutdown (`ws.store(true)`) and verify slot leases are COOPERATIVELY surrendered!
     for ws in &w_stops {
         ws.store(true, Ordering::Release);

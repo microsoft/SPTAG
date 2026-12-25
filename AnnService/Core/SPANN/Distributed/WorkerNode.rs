@@ -26,7 +26,7 @@ use crate::Socket::{
 };
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -338,24 +338,50 @@ struct DispatcherInner {
     current_ring_version: AtomicU32,
     worker_acked_version: Mutex<BTreeMap<i32, u32>>,
     authority: RwLock<Option<Arc<MembershipLease>>>,
-    control_mutex: Mutex<Instant>,
+    epoch_base: Instant,
+    next_read_ns: AtomicU64,
+    last_reconcile_ok: AtomicBool,
+    control_mutex: Mutex<()>,
     reconcile_needed: AtomicBool,
 }
 
 impl DispatcherInner {
-    fn reconcile(&self, authority: &MembershipLease) -> bool {
-        let mut next_read = self.control_mutex.lock();
-        let now = Instant::now();
-        if !self.reconcile_needed.swap(false, Ordering::AcqRel) && now < *next_read {
-            return true;
+    #[inline]
+    fn now_ns(&self) -> u64 {
+        self.epoch_base.elapsed().as_nanos() as u64
+    }
+
+    #[inline]
+    fn cached_authority_state(&self) -> Option<bool> {
+        if self.authority.read().is_none() {
+            return Some(true);
         }
-        *next_read = now;
+        if !self.reconcile_needed.load(Ordering::Acquire)
+            && self.now_ns() < self.next_read_ns.load(Ordering::Acquire)
+        {
+            return Some(self.last_reconcile_ok.load(Ordering::Acquire));
+        }
+        None
+    }
+
+    fn reconcile(&self, authority: &MembershipLease) -> bool {
+        let _guard = self.control_mutex.lock();
+        let now = self.now_ns();
+        if !self.reconcile_needed.swap(false, Ordering::AcqRel)
+            && now < self.next_read_ns.load(Ordering::Acquire)
+        {
+            return self.last_reconcile_ok.load(Ordering::Acquire);
+        }
         let Ok((r, _)) = authority.read() else {
+            self.last_reconcile_ok.store(false, Ordering::Release);
+            self.next_read_ns.store(0, Ordering::Release);
             return false;
         };
         if !r.active {
             // Control plane / operator owns staged epoch activation (`wait_and_activate_epoch`);
             // Dispatcher only adopts rosters once `r.active == true`.
+            self.last_reconcile_ok.store(false, Ordering::Release);
+            self.next_read_ns.store(0, Ordering::Release);
             return false;
         }
         self.core.update_peer_address_table(&r.slots);
@@ -366,7 +392,12 @@ impl DispatcherInner {
             self.current_ring_version.store(r.epoch, Ordering::Release);
             self.broadcast_ring_update();
         }
-        *next_read = now + Duration::from_secs(1);
+        self.last_reconcile_ok.store(true, Ordering::Release);
+        self.next_read_ns.store(
+            self.now_ns()
+                .saturating_add(Duration::from_millis(250).as_nanos() as u64),
+            Ordering::Release,
+        );
         true
     }
 
@@ -541,7 +572,10 @@ impl DispatcherNode {
                 current_ring_version: AtomicU32::new(1),
                 worker_acked_version: Mutex::new(BTreeMap::new()),
                 authority: RwLock::new(None),
-                control_mutex: Mutex::new(Instant::now()),
+                epoch_base: Instant::now(),
+                next_read_ns: AtomicU64::new(0),
+                last_reconcile_ok: AtomicBool::new(false),
+                control_mutex: Mutex::new(()),
                 reconcile_needed: AtomicBool::new(true),
             }),
             bg_stop: Arc::new(AtomicBool::new(false)),
@@ -632,7 +666,7 @@ impl DispatcherNode {
                         break;
                     }
                     thread::sleep(Duration::from_millis(delay_ms));
-                    delay_ms = (delay_ms + 100).min(if has_auth { 300 } else { 1000 });
+                    delay_ms = (delay_ms + 50).min(if has_auth { 200 } else { 1000 });
                 }
             })
             .map_err(|_| ErrorCode::Fail)?;
@@ -654,7 +688,28 @@ impl DispatcherNode {
 
     pub fn set_authority(&self, authority: Option<Arc<MembershipLease>>) {
         *self.inner.authority.write() = authority;
+        self.inner.next_read_ns.store(0, Ordering::Release);
         self.inner.reconcile_needed.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn cached_authority_state(&self) -> Option<bool> {
+        self.inner.cached_authority_state()
+    }
+
+    #[inline]
+    pub fn mark_reconcile_needed(&self) {
+        self.inner.reconcile_needed.store(true, Ordering::Release);
+    }
+
+    pub fn ensure_authority(&self) -> bool {
+        if let Some(ok) = self.inner.cached_authority_state() {
+            return ok;
+        }
+        let Some(auth) = self.inner.authority.read().clone() else {
+            return true;
+        };
+        self.inner.reconcile(&auth)
     }
 
     pub fn refresh_authority(&self) -> bool {

@@ -23,10 +23,10 @@ use crate::Core::Graph::{
     query_sort_result, sort_selections, Edge, KmeansArgs,
 };
 use crate::Core::SPANN::Distributed::{
-    hit_fault, resolve_insert_vids, BatchAppendWAL, HeadSyncEntry, HeadSyncLog, HeadSyncOp,
-    InsertDelivery, RemoteAppendRequest, RemoteLeaseGuard, RemoteLeaseTable, SplitWalHeader,
-    StructuralChild, StructuralJournal, StructuralRecord, StructuralStage, VersionedHeadSyncEntry,
-    WorkerNode,
+    hit_fault, resolve_insert_vids_with_coalescer, BatchAppendWAL, HeadSyncEntry, HeadSyncLog,
+    HeadSyncOp, InsertDelivery, RemoteAppendRequest, RemoteLeaseGuard, RemoteLeaseTable,
+    SplitWalHeader, StructuralChild, StructuralJournal, StructuralRecord, StructuralStage,
+    VersionedHeadSyncEntry, VmReservationCoalescer, WorkerNode,
 };
 use crate::Core::SPANN::{FileIO, FileIOOptions, LocalVersionMap, MemoryKV, PersistentBuffer};
 use crate::Core::SPANN::TikvVersionMap;
@@ -246,6 +246,7 @@ struct DynamicSearcherInner<T: VectorElement> {
     tikv_vm: Option<Arc<TikvVersionMap>>,
     local_version_map: Option<Arc<LocalVersionMap>>,
     is_distributed_vm: bool,
+    vm_coalescer: VmReservationCoalescer,
     worker: RwLock<Option<Arc<WorkerNode>>>,
     remote_lease_table: Arc<RemoteLeaseTable>,
     head_sync_log: RwLock<Option<Arc<HeadSyncLog>>>,
@@ -535,6 +536,7 @@ impl<T: VectorElement> ExtraDynamicSearcher<T> {
             tikv_vm,
             local_version_map,
             is_distributed_vm,
+            vm_coalescer: VmReservationCoalescer::new(),
             worker: RwLock::new(None),
             remote_lease_table: Arc::new(RemoteLeaseTable::new(
                 FineGrainedRWLock::BUCKET_COUNT,
@@ -2691,120 +2693,134 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             local_ids.push(hid);
         }
 
-        // Acquire write locks in canonical ascending deduplicated stripe order (deadlock-free & collision-safe).
-        let deadline = Instant::now() + timeout;
-        let guards = loop {
-            let guards = self.rw_locks.write_many_ordered(&local_ids);
-            if !local_ids.iter().any(|&hid| self.remote_lease_table.is_locked(FineGrainedRWLock::slot_of(hid))) {
-                break guards;
-            }
-            drop(guards);
-            if Instant::now() >= deadline {
-                return Err(ErrorCode::KeyConflict);
-            }
-            thread::sleep(Duration::from_millis(2));
-        };
+        let worker_for_overlap = delivery
+            .filter(|d| d.pending() > 0)
+            .and_then(|_| self.worker.read().clone().filter(|w| w.is_enabled()));
 
-        let mut keys: Vec<SizeType> = Vec::with_capacity(local_ids.len());
-        let mut values: Vec<Vec<u8>> = Vec::with_capacity(local_ids.len());
-        let mut missed_entries: Vec<(SizeType, Vec<u8>)> = Vec::new();
-        let mut missing_sync_heads: Vec<SizeType> = Vec::new();
+        if local_ids.is_empty() {
+            if let (Some(deliv), Some(w_ref)) = (delivery, worker_for_overlap.as_ref()) {
+                return deliv.flush(w_ref.as_ref());
+            }
+            return Ok(());
+        }
 
-        for &hid in &local_ids {
-            let Some(payload) = head_appends.get(&hid) else {
-                continue;
-            };
-            if !self.parent.contain_sample_in_layer(hid, self.layer + 1) {
-                if caller == "Reassign" {
-                    return Err(ErrorCode::VectorNotFound);
+        let local_write = |ws_ref: &mut ExtraWorkSpace| -> SptagResult<Vec<SizeType>> {
+            // Acquire write locks in canonical ascending deduplicated stripe order (deadlock-free & collision-safe).
+            let deadline = Instant::now() + timeout;
+            let guards = loop {
+                let guards = self.rw_locks.write_many_ordered(&local_ids);
+                if !local_ids
+                    .iter()
+                    .any(|&hid| self.remote_lease_table.is_locked(FineGrainedRWLock::slot_of(hid)))
+                {
+                    break guards;
                 }
-                if sync_head_miss {
-                    missing_sync_heads.push(hid);
+                drop(guards);
+                if Instant::now() >= deadline {
+                    return Err(ErrorCode::KeyConflict);
+                }
+                thread::sleep(Duration::from_millis(2));
+            };
+
+            let mut keys: Vec<SizeType> = Vec::with_capacity(local_ids.len());
+            let mut values: Vec<Vec<u8>> = Vec::with_capacity(local_ids.len());
+            let mut missed_entries: Vec<(SizeType, Vec<u8>)> = Vec::new();
+            let mut missing_sync_heads: Vec<SizeType> = Vec::new();
+
+            for &hid in &local_ids {
+                let Some(payload) = head_appends.get(&hid) else {
+                    continue;
+                };
+                if !self.parent.contain_sample_in_layer(hid, self.layer + 1) {
+                    if caller == "Reassign" {
+                        return Err(ErrorCode::VectorNotFound);
+                    }
+                    if sync_head_miss {
+                        missing_sync_heads.push(hid);
+                        continue;
+                    }
+                    for entry in payload.chunks_exact(vec_info_size) {
+                        let (vid, ver, _) = parse_entry(entry, vec_data_size);
+                        if vid >= 0 && self.is_live_entry(vid, ver)? {
+                            self.stats.head_miss.fetch_add(1, Ordering::Relaxed);
+                            missed_entries.push((hid, entry.to_vec()));
+                        }
+                    }
                     continue;
                 }
-                for entry in payload.chunks_exact(vec_info_size) {
-                    let (vid, ver, _) = parse_entry(entry, vec_data_size);
-                    if vid >= 0 && self.is_live_entry(vid, ver)? {
-                        self.stats.head_miss.fetch_add(1, Ordering::Relaxed);
-                        missed_entries.push((hid, entry.to_vec()));
+                keys.push(hid);
+                values.push(payload.clone());
+            }
+
+            if !keys.is_empty() {
+                let db_ks = self.db_keys(&keys);
+                let merge_outcome = if self.worker.read().is_some() {
+                    if vec_info_size == 0 {
+                        return Err(ErrorCode::DiskIOFail);
                     }
-                }
-                continue;
-            }
-            keys.push(hid);
-            values.push(payload.clone());
-        }
+                    self.db()
+                        .multi_merge_dedup(&db_ks, &values, vec_info_size, timeout)
+                } else {
+                    self.db().multi_merge(&db_ks, &values, timeout)
+                };
+                drop(guards);
 
-        if !keys.is_empty() && self.worker.read().is_some() {
-            // Replayed batches can contain a prefix committed before the first
-            // failure. Deduplicate under the same stripes as the append.
-            let existing = self.db().multi_get(&self.db_keys(&keys), timeout)?;
-            if existing.len() != keys.len() || vec_info_size == 0 {
-                return Err(ErrorCode::DiskIOFail);
-            }
-            let mut pending = Vec::new();
-            for ((head, bytes), current) in keys.drain(..).zip(values.drain(..)).zip(existing) {
-                let current = current.unwrap_or_default();
-                if current.len() % vec_info_size != 0 || bytes.len() % vec_info_size != 0 {
-                    return Err(ErrorCode::DiskIOFail);
+                for (hid, entry) in missed_entries {
+                    self.reassign_async(entry, hid, true);
                 }
-                let mut seen: HashSet<_> = current.chunks_exact(vec_info_size).collect();
-                let mut delta = Vec::new();
-                for entry in bytes.chunks_exact(vec_info_size) {
-                    if seen.insert(entry) {
-                        delta.extend_from_slice(entry);
-                    }
-                }
-                if !delta.is_empty() {
-                    pending.push((head, delta));
-                }
-            }
-            (keys, values) = pending.into_iter().unzip();
-        }
-        if !keys.is_empty() {
-            let db_ks = self.db_keys(&keys);
-            let merge_outcome = self.db().multi_merge(&db_ks, &values, timeout);
-            drop(guards);
 
-            for (hid, entry) in missed_entries {
-                self.reassign_async(entry, hid, true);
-            }
-
-            match merge_outcome {
-                Ok(posting_sizes) => {
-                    for (&hid, &pbytes) in keys.iter().zip(posting_sizes.iter()) {
-                        IndexStats::hist_add(&self.stats.append_posting_bytes, pbytes as u64);
-                        self.stats
-                            .append_posting_bytes_total
-                            .fetch_add(pbytes as u64, Ordering::Relaxed);
-                        self.stats
-                            .append_rmw_sample_count
-                            .fetch_add(1, Ordering::Relaxed);
-                        let pvecs = pbytes / vec_info_size;
-                        if pvecs > posting_limit && !disable_split {
+                match merge_outcome {
+                    Ok(posting_sizes) => {
+                        for (&hid, &pbytes) in keys.iter().zip(posting_sizes.iter()) {
+                            IndexStats::hist_add(&self.stats.append_posting_bytes, pbytes as u64);
                             self.stats
-                                .append_triggered_split
+                                .append_posting_bytes_total
+                                .fetch_add(pbytes as u64, Ordering::Relaxed);
+                            self.stats
+                                .append_rmw_sample_count
                                 .fetch_add(1, Ordering::Relaxed);
-                            self.split_async(hid, pvecs as i32);
+                            let pvecs = pbytes / vec_info_size;
+                            if pvecs > posting_limit && !disable_split {
+                                self.stats
+                                    .append_triggered_split
+                                    .fetch_add(1, Ordering::Relaxed);
+                                self.split_async(hid, pvecs as i32);
+                            }
+                            self.total_append_count.fetch_add(1, Ordering::Relaxed);
+                            self.stats.append_task_num.fetch_add(1, Ordering::Relaxed);
                         }
-                        self.total_append_count.fetch_add(1, Ordering::Relaxed);
-                        self.stats.append_task_num.fetch_add(1, Ordering::Relaxed);
                     }
-                }
-                Err(ErrorCode::PostingOverFlow) if caller != "Reassign" => {
-                    for (hid, payload) in keys.into_iter().zip(values.into_iter()) {
-                        let append_num = payload.len() / vec_info_size;
-                        self.append(ws, hid, append_num, &payload, 0, disable_split)?;
+                    Err(ErrorCode::PostingOverFlow) if caller != "Reassign" => {
+                        for (hid, payload) in keys.into_iter().zip(values.into_iter()) {
+                            let append_num = payload.len() / vec_info_size;
+                            self.append(ws_ref, hid, append_num, &payload, 0, disable_split)?;
+                        }
                     }
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
+            } else {
+                drop(guards);
+                for (hid, entry) in missed_entries {
+                    self.reassign_async(entry, hid, true);
+                }
             }
+            Ok(missing_sync_heads)
+        };
+
+        let missing_sync_heads = if let (Some(deliv), Some(w_ref)) =
+            (delivery, worker_for_overlap.as_ref())
+        {
+            thread::scope(|s| {
+                let rem_handle = s.spawn(|| deliv.flush(w_ref.as_ref()));
+                let loc_res = local_write(ws);
+                let rem_res = rem_handle.join().unwrap_or(Err(ErrorCode::Fail));
+                let missing = loc_res?;
+                rem_res?;
+                Ok::<Vec<SizeType>, ErrorCode>(missing)
+            })?
         } else {
-            drop(guards);
-            for (hid, entry) in missed_entries {
-                self.reassign_async(entry, hid, true);
-            }
-        }
+            local_write(ws)?
+        };
 
         // Synchronous fallback placement for retired/unreplicated heads during AddIndex / PeerBatch (`I1`, `I4`)
         for retired in missing_sync_heads {
@@ -6781,7 +6797,7 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         width: usize,
     ) -> SptagResult<Vec<SizeType>> {
         let max_id = self.inner.parent.options_ref().max_id;
-        resolve_insert_vids(
+        let (ids, observed_last) = resolve_insert_vids_with_coalescer(
             self.inner.baseline_db.as_ref(),
             self.inner.initial_global_count(),
             max_id,
@@ -6791,7 +6807,12 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             width,
             1,
             0,
-        )
+            Some(&self.inner.vm_coalescer),
+        )?;
+        if let (Some(tvm), Some(last)) = (&self.inner.tikv_vm, observed_last) {
+            tvm.observe_max_vid(last);
+        }
+        Ok(ids)
     }
 
     fn add_index_distributed(
@@ -6870,62 +6891,117 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
         let mut head_appends: HashMap<SizeType, Vec<u8>> = HashMap::new();
         let q_opt = self.inner.parent.quantizer_ref();
 
-        for v in 0..count {
-            let vid = batch_vids[v as usize];
-            let ver = if let Some(ref vers) = tikv_vers {
-                vers[v as usize]
-            } else if ids.is_some() {
-                let cur_v = self.inner.version_map.get_version(vid);
-                if cur_v == VERSION_DELETED {
+        if worker_opt.is_some() && count >= 4 && wal_opt.is_none() {
+            use rayon::prelude::*;
+            let vers_ref = tikv_vers.as_deref();
+            let prepared: SptagResult<Vec<(Vec<u8>, Vec<BasicResult>)>> = (0..count)
+                .into_par_iter()
+                .map(|v| {
+                    let vid = batch_vids[v as usize];
+                    let ver = if let Some(vers) = vers_ref {
+                        vers[v as usize]
+                    } else {
+                        def_ver
+                    };
+                    let raw_vec = vector_set
+                        .get_vector(v)
+                        .ok_or(ErrorCode::DimensionSizeMismatch)?;
+                    let encoded_buf;
+                    let stored_vec: &[u8] = if let Some(q) = q_opt {
+                        let sub_u = q.num_subvectors().max(1) as usize;
+                        if raw_vec.len() == sub_u {
+                            raw_vec
+                        } else {
+                            let mut tmp = vec![0u8; sub_u];
+                            q.quantize_vector(raw_vec, &mut tmp, false);
+                            encoded_buf = tmp;
+                            &encoded_buf
+                        }
+                    } else {
+                        raw_vec
+                    };
+                    let assign_raw_opt = assign_vectors.and_then(|avs| avs.get_vector(v));
+                    let mut local_ws = self.inner.rent_bg_ws();
+                    let rng_res =
+                        self.inner
+                            .rng_selection_with_raw(&mut local_ws, stored_vec, assign_raw_opt, -1);
+                    self.inner.return_bg_ws(local_ws);
+                    let (_, selections) = rng_res?;
+                    if selections.is_empty() {
+                        return Err(ErrorCode::Fail);
+                    }
+                    let mut entry = vec![0u8; vec_info_size];
+                    serialize_entry(&mut entry, vid, ver, stored_vec);
+                    Ok((entry, selections))
+                })
+                .collect();
+
+            for (entry, selections) in prepared? {
+                for sel in &selections {
+                    head_appends
+                        .entry(sel.vid)
+                        .or_default()
+                        .extend_from_slice(&entry);
+                }
+            }
+        } else {
+            for v in 0..count {
+                let vid = batch_vids[v as usize];
+                let ver = if let Some(ref vers) = tikv_vers {
+                    vers[v as usize]
+                } else if ids.is_some() {
+                    let cur_v = self.inner.version_map.get_version(vid);
+                    if cur_v == VERSION_DELETED {
+                        return Err(ErrorCode::Fail);
+                    }
+                    cur_v
+                } else {
+                    if self.inner.version_map.deleted(vid) {
+                        self.inner.version_map.set_version(vid, def_ver);
+                    }
+                    self.inner.version_map.get_version(vid)
+                };
+
+                let raw_vec = vector_set
+                    .get_vector(v)
+                    .ok_or(ErrorCode::DimensionSizeMismatch)?;
+
+                let encoded_buf;
+                let stored_vec: &[u8] = if let Some(q) = q_opt {
+                    let sub_u = q.num_subvectors().max(1) as usize;
+                    if raw_vec.len() == sub_u {
+                        raw_vec
+                    } else {
+                        let mut tmp = vec![0u8; sub_u];
+                        q.quantize_vector(raw_vec, &mut tmp, false);
+                        encoded_buf = tmp;
+                        &encoded_buf
+                    }
+                } else {
+                    raw_vec
+                };
+
+                let assign_raw_opt = assign_vectors.and_then(|avs| avs.get_vector(v));
+                let (_, selections) =
+                    self.inner
+                        .rng_selection_with_raw(ws, stored_vec, assign_raw_opt, -1)?;
+                if selections.is_empty() && (worker_opt.is_some() || !opts.allow_zero_replica) {
                     return Err(ErrorCode::Fail);
                 }
-                cur_v
-            } else {
-                if self.inner.version_map.deleted(vid) {
-                    self.inner.version_map.set_version(vid, def_ver);
+
+                let mut entry = vec![0u8; vec_info_size];
+                serialize_entry(&mut entry, vid, ver, stored_vec);
+
+                if let Some(ref wal) = wal_opt {
+                    wal.put_assignment(&entry)?;
                 }
-                self.inner.version_map.get_version(vid)
-            };
 
-            let raw_vec = vector_set
-                .get_vector(v)
-                .ok_or(ErrorCode::DimensionSizeMismatch)?;
-
-            let encoded_buf;
-            let stored_vec: &[u8] = if let Some(q) = q_opt {
-                let sub_u = q.num_subvectors().max(1) as usize;
-                if raw_vec.len() == sub_u {
-                    raw_vec
-                } else {
-                    let mut tmp = vec![0u8; sub_u];
-                    q.quantize_vector(raw_vec, &mut tmp, false);
-                    encoded_buf = tmp;
-                    &encoded_buf
+                for sel in &selections {
+                    head_appends
+                        .entry(sel.vid)
+                        .or_default()
+                        .extend_from_slice(&entry);
                 }
-            } else {
-                raw_vec
-            };
-
-            let assign_raw_opt = assign_vectors.and_then(|avs| avs.get_vector(v));
-            let (_, selections) =
-                self.inner
-                    .rng_selection_with_raw(ws, stored_vec, assign_raw_opt, -1)?;
-            if selections.is_empty() && (worker_opt.is_some() || !opts.allow_zero_replica) {
-                return Err(ErrorCode::Fail);
-            }
-
-            let mut entry = vec![0u8; vec_info_size];
-            serialize_entry(&mut entry, vid, ver, stored_vec);
-
-            if let Some(ref wal) = wal_opt {
-                wal.put_assignment(&entry)?;
-            }
-
-            for sel in &selections {
-                head_appends
-                    .entry(sel.vid)
-                    .or_default()
-                    .extend_from_slice(&entry);
             }
         }
 

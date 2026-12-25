@@ -6,13 +6,173 @@
 //! receipts in `insert/request/<id>` bind the entire batch before allocation.
 
 use crate::Core::{ErrorCode, KeyValueIO, SizeType, SptagResult, VectorValueType};
+use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::thread;
 use std::time::Duration;
 
 const INSERT_ID_TIMEOUT: Duration = Duration::from_secs(60);
 const COMPACT_RECORD_BYTES: usize = std::mem::size_of::<SizeType>() + 8 + 4;
+const MAX_VM_CAS_ATTEMPTS: usize = 256;
+
+struct CoalescedWaiter {
+    id: u64,
+    need: i64,
+    result: Option<SptagResult<(SizeType, SizeType)>>,
+}
+
+#[derive(Default)]
+struct CoalescerState {
+    leader_active: bool,
+    next_id: u64,
+    queue: Vec<CoalescedWaiter>,
+}
+
+/// Coalesces concurrent same-worker `vm:0` reservations into one batched CAS,
+/// eliminating intra-process CAS stampedes under high insert concurrency.
+#[derive(Default)]
+pub struct VmReservationCoalescer {
+    mu: Mutex<CoalescerState>,
+    cv: Condvar,
+}
+
+fn reserve_strided_range(
+    db: &dyn KeyValueIO,
+    base: SizeType,
+    limit: SizeType,
+    need: i64,
+    stride: SizeType,
+    worker: SizeType,
+) -> SptagResult<(SizeType, SizeType)> {
+    let stride64 = stride as i64;
+    let worker64 = worker as i64;
+    let base64 = base as i64;
+    let limit64 = limit as i64;
+
+    let mut current = db
+        .get_str("vm:0", INSERT_ID_TIMEOUT)
+        .map_err(receipt_io_error)?
+        .ok_or(ErrorCode::KeyNotFound)?;
+
+    for attempt in 0..MAX_VM_CAS_ATTEMPTS {
+        if current.len() != std::mem::size_of::<SizeType>() {
+            return Err(ErrorCode::Fail);
+        }
+        let mut hb = [0u8; std::mem::size_of::<SizeType>()];
+        hb.copy_from_slice(&current);
+        let hi = SizeType::from_le_bytes(hb) as i64;
+        if hi < base64 - 1 || hi >= limit64 - 1 {
+            return Err(ErrorCode::Fail);
+        }
+        let first = hi + 1;
+        let pad = (worker64 + stride64 - ((first - base64).rem_euclid(stride64))) % stride64;
+        if pad >= limit64 - first || (need - 1) > (limit64 - 1 - first - pad) / stride64 {
+            return Err(ErrorCode::KeyOverFlow);
+        }
+        let last = (first + pad + (need - 1) * stride64) as SizeType;
+        let cas = db
+            .compare_and_swap("vm:0", &last.to_le_bytes(), false, &current, INSERT_ID_TIMEOUT)
+            .map_err(receipt_io_error)?;
+        if cas.swapped {
+            return Ok(((first + pad) as SizeType, last));
+        }
+        if cas.actual_not_exist {
+            return Err(ErrorCode::Fail);
+        }
+        current = cas.actual_value;
+        if attempt >= 2 {
+            thread::sleep(Duration::from_micros((50 * (attempt as u64)).min(400)));
+        }
+    }
+    Err(ErrorCode::Fail)
+}
+
+impl VmReservationCoalescer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn reserve_contiguous(
+        &self,
+        db: &dyn KeyValueIO,
+        base: SizeType,
+        limit: SizeType,
+        need: i64,
+    ) -> SptagResult<(SizeType, SizeType)> {
+        let mut st = self.mu.lock();
+        let my_id = st.next_id;
+        st.next_id = st.next_id.wrapping_add(1);
+        st.queue.push(CoalescedWaiter {
+            id: my_id,
+            need,
+            result: None,
+        });
+
+        loop {
+            if let Some(pos) = st.queue.iter().position(|w| w.id == my_id) {
+                if st.queue[pos].result.is_some() {
+                    return st.queue.swap_remove(pos).result.unwrap();
+                }
+            }
+            if st.leader_active {
+                self.cv.wait(&mut st);
+                continue;
+            }
+
+            st.leader_active = true;
+            let cap = (limit as i64).saturating_sub(base as i64).max(1);
+            let mut batch: Vec<(u64, i64)> = Vec::with_capacity(st.queue.len());
+            let mut total_need = 0i64;
+            for w in &st.queue {
+                if w.result.is_none() {
+                    if !batch.is_empty() && total_need.saturating_add(w.need) > cap {
+                        break;
+                    }
+                    total_need = total_need.saturating_add(w.need);
+                    batch.push((w.id, w.need));
+                }
+            }
+            drop(st);
+
+            struct LeaderReset<'a>(&'a VmReservationCoalescer, bool);
+            impl Drop for LeaderReset<'_> {
+                fn drop(&mut self) {
+                    if self.1 {
+                        let mut g = self.0.mu.lock();
+                        g.leader_active = false;
+                        self.0.cv.notify_all();
+                    }
+                }
+            }
+            let mut guard = LeaderReset(self, true);
+            let rpc_res = reserve_strided_range(db, base, limit, total_need, 1, 0);
+
+            st = self.mu.lock();
+            match rpc_res {
+                Ok((mut cur_first, last_vid)) => {
+                    for (wid, wneed) in batch {
+                        if let Some(w) = st.queue.iter_mut().find(|x| x.id == wid) {
+                            w.result = Some(Ok((cur_first, last_vid)));
+                        }
+                        cur_first = (cur_first as i64 + wneed) as SizeType;
+                    }
+                }
+                Err(e) => {
+                    for (wid, _) in batch {
+                        if let Some(w) = st.queue.iter_mut().find(|x| x.id == wid) {
+                            w.result = Some(Err(e));
+                        }
+                    }
+                }
+            }
+            st.leader_active = false;
+            guard.1 = false;
+            self.cv.notify_all();
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, PartialEq)]
 struct RequestIdentity {
@@ -134,6 +294,25 @@ pub fn resolve_insert_vids(
     stride: SizeType,
     worker: SizeType,
 ) -> SptagResult<Vec<SizeType>> {
+    resolve_insert_vids_with_coalescer(
+        db, base, limit, count, keys, data, width, stride, worker, None,
+    )
+    .map(|(ids, _)| ids)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_insert_vids_with_coalescer(
+    db: &dyn KeyValueIO,
+    base: SizeType,
+    limit: SizeType,
+    count: SizeType,
+    keys: Option<&[String]>,
+    data: &[u8],
+    width: usize,
+    stride: SizeType,
+    worker: SizeType,
+    coalescer: Option<&VmReservationCoalescer>,
+) -> SptagResult<(Vec<SizeType>, Option<SizeType>)> {
     if count <= 0 || base < 0 || base >= limit || stride < 1 || worker < 0 || worker >= stride {
         return Err(ErrorCode::Fail);
     }
@@ -225,71 +404,54 @@ pub fn resolve_insert_vids(
     }
 
     if unresolved.is_empty() {
-        return Ok(ids);
+        return Ok((ids, None));
     }
 
-    // Reserve all needed VIDs in ONE CAS on `vm:0`.
+    // Reserve all needed VIDs via coalesced or single `vm:0` CAS.
     let need = unresolved.len() as i64;
-    let stride64 = stride as i64;
-    let worker64 = worker as i64;
-    let base64 = base as i64;
-    let limit64 = limit as i64;
+    let (first_reserved, observed_last) = match coalescer.filter(|_| stride == 1 && worker == 0) {
+        Some(c) => c.reserve_contiguous(db, base, limit, need)?,
+        None => reserve_strided_range(db, base, limit, need, stride, worker)?,
+    };
 
-    let mut current = db
-        .get_str("vm:0", INSERT_ID_TIMEOUT)
-        .map_err(receipt_io_error)?
-        .ok_or(ErrorCode::KeyNotFound)?;
-
-    let mut next_vid: Option<SizeType> = None;
-    for _ in 0..64 {
-        if current.len() != std::mem::size_of::<SizeType>() {
-            return Err(ErrorCode::Fail);
+    if keys.is_some() {
+        let mut cas_keys = Vec::with_capacity(unresolved.len());
+        let mut cas_vals = Vec::with_capacity(unresolved.len());
+        for (idx, &row) in unresolved.iter().enumerate() {
+            let candidate = first_reserved + (idx as SizeType) * stride;
+            ids[row] = candidate;
+            cas_keys.push(item_keys[row].clone());
+            cas_vals.push(encode_mapping(candidate, row));
         }
-        let mut hb = [0u8; std::mem::size_of::<SizeType>()];
-        hb.copy_from_slice(&current);
-        let hi = SizeType::from_le_bytes(hb) as i64;
-        if hi < base64 - 1 || hi >= limit64 - 1 {
-            return Err(ErrorCode::Fail);
-        }
-        let first = hi + 1;
-        let pad = (worker64 + stride64 - ((first - base64).rem_euclid(stride64))) % stride64;
-        if pad >= limit64 - first || (need - 1) > (limit64 - 1 - first - pad) / stride64 {
-            return Err(ErrorCode::KeyOverFlow);
-        }
-        let last = (first + pad + (need - 1) * stride64) as SizeType;
-        let cas = db
-            .compare_and_swap("vm:0", &last.to_le_bytes(), false, &current, INSERT_ID_TIMEOUT)
+        let not_exist = vec![true; unresolved.len()];
+        let empty_prev = vec![Vec::new(); unresolved.len()];
+        let cas_results = db
+            .multi_compare_and_swap(
+                &cas_keys,
+                &cas_vals,
+                &not_exist,
+                &empty_prev,
+                INSERT_ID_TIMEOUT,
+            )
             .map_err(receipt_io_error)?;
-        if cas.swapped {
-            next_vid = Some((first + pad) as SizeType);
-            break;
-        }
-        if cas.actual_not_exist {
+        if cas_results.len() != unresolved.len() {
             return Err(ErrorCode::Fail);
         }
-        current = cas.actual_value;
-    }
-
-    let first_reserved = next_vid.ok_or(ErrorCode::Fail)?;
-    for (idx, &row) in unresolved.iter().enumerate() {
-        let candidate = first_reserved + (idx as SizeType) * stride;
-        ids[row] = candidate;
-        if keys.is_none() {
-            continue;
-        }
-        let desired = encode_mapping(candidate, row);
-        let cas = db
-            .compare_and_swap(&item_keys[row], &desired, true, &[], INSERT_ID_TIMEOUT)
-            .map_err(receipt_io_error)?;
-        if !cas.swapped {
-            if cas.actual_not_exist {
-                return Err(ErrorCode::Fail);
+        for (&row, cas) in unresolved.iter().zip(cas_results) {
+            if !cas.swapped {
+                if cas.actual_not_exist {
+                    return Err(ErrorCode::Fail);
+                }
+                ids[row] = decode_mapping(&cas.actual_value, row)?;
             }
-            ids[row] = decode_mapping(&cas.actual_value, row)?;
+        }
+    } else {
+        for (idx, &row) in unresolved.iter().enumerate() {
+            ids[row] = first_reserved + (idx as SizeType) * stride;
         }
     }
 
-    Ok(ids)
+    Ok((ids, Some(observed_last)))
 }
 
 /// Deletes expired item and request receipts matching the same caller prefix.

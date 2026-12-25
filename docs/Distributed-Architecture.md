@@ -78,8 +78,11 @@ and [`AnnService/DistributedCluster/`](../AnnService/DistributedCluster/mod.rs).
 5. **External Gateway & Deterministic Fault-Injection Plane**:
    `distributed dispatcher`, `distributed worker`, and `distributed kv-server`
    expose structured HTTP/JSON endpoints (`/v1/search`, `/v1/insert`,
-   `/v1/delete`, `/v1/status`, `/v1/admin/reconfigure`, `/v1/fault/*`) alongside
-   in-process `FaultController` + `FaultStorage` (`AnnService/Core/SPANN/Distributed/FaultInjection.rs`).
+   `/v1/delete`, `/v1/status`, `/v1/admin/reconfigure`, `/v1/fault/*`) over
+   persistent HTTP/1.1 Keep-Alive connections (`TCP_NODELAY`, pooled upstream
+   forwarding, lock-free cached roster checks, and least-inflight load
+   balancing) alongside in-process `FaultController` + `FaultStorage`
+   (`AnnService/Core/SPANN/Distributed/FaultInjection.rs`).
 
 **Storage and rollout boundary.** This protocol requires linearizable single-key
 CAS, complete prefix scans and a shared control namespace. Upgrade all readers
@@ -172,22 +175,22 @@ Client (`request_id`, `vectors`) ──► Dispatcher ──► Coordinating Wor
       ┌─────────────────────────────────────────────────┘
       ▼
 [1] CAS `insert/request/<id>` Pending (count, dimension, type, SHA-256 of client values)
-    `resolve_insert_vids`: Batch `multi_get_str("insert/item/*")`
-    + Single contiguous CAS on `vm:0` + `CAS("insert/item/<k>", (vid, digest64, width32))`
+    `resolve_insert_vids_with_coalescer`: Batch `multi_get_str("insert/item/*")`
+    + Coalesced contiguous CAS on `vm:0` + Parallel `multi_compare_and_swap("insert/item/*")`
       │
       ▼
 [2] `advance_count_to` (Monotonic CAS on `vc:0` & `vm:0`)
-    + `ensure_insert_versions` (`CAS` materializing `v:0:<vid>`) + RNG Head Selection
+    + `ensure_insert_versions` (Parallel `CAS` materializing `v:0:<vid>`) + Parallel RNG Head Selection
       │
       ├─────────────────────────────┬─────────────────────────────────┐
-      ▼ (Local Owned Heads)         ▼ (Remote Owned Heads)            │
+      ▼ (Local Owned Heads)         ▼ (Remote Owned Heads, Overlapped)│
 [3a] Local `batch_append_ex`  [3b] `InsertDelivery` Chunked RPC       │
-     ├─ Live head: `multi_merge`    │                                 │
-     └─ Retired head (`I1`):        ▼                                 │
-        Sync RNG reroute      Receiver `BatchAppendWAL::put` (`I6`)   │
-                                    │                                 │
-                                    ├─ WAL failure: reject, no Apply  │
-                                    ├─ Apply under owner lock         │
+     ├─ Live head: single-pass      │                                 │
+     │  `multi_merge_dedup`         ▼                                 │
+     │  (1 aggregated ticket +      Receiver `BatchAppendWAL::put` (`I6`)
+     │   parallel `commit_postings`)│
+     └─ Retired head (`I1`):        ├─ WAL failure: reject, no Apply  │
+        Sync RNG reroute            ├─ Apply under owner lock         │
                                     ├─ Retired/unseen head (`I1/I4`): │
                                     │  Sync RNG reroute               │
                                     └─ Delete WAL iff all succeeded   │

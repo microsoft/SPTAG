@@ -240,6 +240,33 @@ pub trait KeyValueIO: Send + Sync {
         Err(crate::Core::definition_list::ErrorCode::Undefined)
     }
 
+    fn multi_compare_and_swap(
+        &self,
+        keys: &[String],
+        values: &[Vec<u8>],
+        previous_not_exist: &[bool],
+        previous_values: &[Vec<u8>],
+        timeout: Duration,
+    ) -> SptagResult<Vec<CasResult>> {
+        if keys.len() != values.len()
+            || keys.len() != previous_not_exist.len()
+            || keys.len() != previous_values.len()
+        {
+            return Err(crate::Core::definition_list::ErrorCode::Undefined);
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for i in 0..keys.len() {
+            out.push(self.compare_and_swap(
+                &keys[i],
+                &values[i],
+                previous_not_exist[i],
+                &previous_values[i],
+                timeout,
+            )?);
+        }
+        Ok(out)
+    }
+
     /// Atomic single-key compare-and-swap on an integer posting key (`key`).
     /// If `value` is empty and `previous_not_exist == false`, backends supporting delete-on-empty
     /// or posting overwrite atomically replace/clear `key` iff current bytes match `previous_value`.
@@ -268,6 +295,35 @@ pub trait KeyValueIO: Send + Sync {
         control.compare_and_swap(record, next, expected.is_none(), expected.unwrap_or_default(), timeout)
     }
 
+    fn commit_postings(
+        &self,
+        control: &dyn KeyValueIO,
+        _heads: &[SizeType],
+        records: &[String],
+        expected: &[Option<Vec<u8>>],
+        next: &[Vec<u8>],
+        timeout: Duration,
+    ) -> SptagResult<Vec<CasResult>> {
+        if records.len() != expected.len() || records.len() != next.len() {
+            return Err(crate::Core::definition_list::ErrorCode::Undefined);
+        }
+        let mut not_exist = Vec::with_capacity(expected.len());
+        let mut prev_vals = Vec::with_capacity(expected.len());
+        for exp in expected {
+            match exp {
+                Some(bytes) => {
+                    not_exist.push(false);
+                    prev_vals.push(bytes.clone());
+                }
+                None => {
+                    not_exist.push(true);
+                    prev_vals.push(Vec::new());
+                }
+            }
+        }
+        control.multi_compare_and_swap(records, next, &not_exist, &prev_vals, timeout)
+    }
+
     /// Appends `value` bytes to posting `key` and returns new byte length.
     fn merge(&self, key: SizeType, value: &[u8], timeout: Duration) -> SptagResult<usize>;
 
@@ -283,6 +339,59 @@ pub trait KeyValueIO: Send + Sync {
             .zip(values.iter())
             .map(|(&k, v)| self.merge(k, v, timeout))
             .collect()
+    }
+
+    fn multi_merge_dedup(
+        &self,
+        keys: &[SizeType],
+        values: &[Vec<u8>],
+        record_stride: usize,
+        timeout: Duration,
+    ) -> SptagResult<Vec<usize>> {
+        if keys.len() != values.len() || record_stride == 0 {
+            return Err(crate::Core::definition_list::ErrorCode::Undefined);
+        }
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let existing = self.multi_get(keys, timeout)?;
+        if existing.len() != keys.len() {
+            return Err(crate::Core::definition_list::ErrorCode::DiskIOFail);
+        }
+        let mut out_sizes = vec![0usize; keys.len()];
+        let mut active_pos = Vec::with_capacity(keys.len());
+        let mut active_keys = Vec::with_capacity(keys.len());
+        let mut active_vals = Vec::with_capacity(keys.len());
+        for (idx, ((&k, bytes), cur_opt)) in
+            keys.iter().zip(values.iter()).zip(existing.into_iter()).enumerate()
+        {
+            let cur = cur_opt.unwrap_or_default();
+            if cur.len() % record_stride != 0 || bytes.len() % record_stride != 0 {
+                return Err(crate::Core::definition_list::ErrorCode::DiskIOFail);
+            }
+            let mut seen: std::collections::HashSet<&[u8]> =
+                cur.chunks_exact(record_stride).collect();
+            let mut delta = Vec::new();
+            for entry in bytes.chunks_exact(record_stride) {
+                if seen.insert(entry) {
+                    delta.extend_from_slice(entry);
+                }
+            }
+            if delta.is_empty() {
+                out_sizes[idx] = cur.len();
+            } else {
+                active_pos.push(idx);
+                active_keys.push(k);
+                active_vals.push(delta);
+            }
+        }
+        if !active_keys.is_empty() {
+            let merged = self.multi_merge(&active_keys, &active_vals, timeout)?;
+            for (pos, sz) in active_pos.into_iter().zip(merged) {
+                out_sizes[pos] = sz;
+            }
+        }
+        Ok(out_sizes)
     }
 
     fn delete(&self, key: SizeType) -> SptagResult<()>;
@@ -541,4 +650,3 @@ pub fn load_mem_index_from_folder(folder: &Path) -> SptagResult<Arc<dyn VectorIn
         _ => Err(ErrorCode::FailedParseValue),
     }
 }
-

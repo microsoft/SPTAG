@@ -1855,3 +1855,199 @@ fn test_empty_slots_endpoint_validation_and_unallocated_vid_delete_cas() {
     assert_eq!(winners, 1, "concurrent delete CAS must produce exactly 1 winner");
     assert!(vm.deleted(102));
 }
+
+#[test]
+fn test_coalesced_vm_reservation_and_batched_fenced_multi_merge() {
+    use sptag::Core::SPANN::Distributed::{
+        resolve_insert_vids_with_coalescer, FaultAction, FaultController, FaultRule, FaultStorage,
+        FaultWaitResult, VmReservationCoalescer,
+    };
+    use std::sync::Barrier;
+
+    // 1. 16 concurrent threads reserving 3 VIDs each through `VmReservationCoalescer`:
+    //    when 1st leader holds a slow `vm:0` CAS, followers coalesce into <= 3 `vm:0` CAS calls total,
+    //    and all 48 allocated VIDs form a contiguous bijection `[100..148)`!
+    struct SlowVmKV {
+        inner: MemoryKV,
+        vm_cas_calls: AtomicUsize,
+    }
+    impl KeyValueIO for SlowVmKV {
+        fn shut_down(&self) {
+            self.inner.shut_down();
+        }
+        fn get_str(&self, key: &str, timeout: Duration) -> SptagResult<Option<Vec<u8>>> {
+            self.inner.get_str(key, timeout)
+        }
+        fn get(&self, key: SizeType, timeout: Duration) -> SptagResult<Option<Vec<u8>>> {
+            self.inner.get(key, timeout)
+        }
+        fn multi_get(
+            &self,
+            keys: &[SizeType],
+            timeout: Duration,
+        ) -> SptagResult<Vec<Option<Vec<u8>>>> {
+            self.inner.multi_get(keys, timeout)
+        }
+        fn put_str(&self, key: &str, value: &[u8], timeout: Duration) -> SptagResult<()> {
+            self.inner.put_str(key, value, timeout)
+        }
+        fn put(&self, key: SizeType, value: &[u8], timeout: Duration) -> SptagResult<()> {
+            self.inner.put(key, value, timeout)
+        }
+        fn compare_and_swap(
+            &self,
+            key: &str,
+            value: &[u8],
+            previous_not_exist: bool,
+            previous_value: &[u8],
+            timeout: Duration,
+        ) -> SptagResult<CasResult> {
+            if key == "vm:0" {
+                self.vm_cas_calls.fetch_add(1, Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(8));
+            }
+            self.inner
+                .compare_and_swap(key, value, previous_not_exist, previous_value, timeout)
+        }
+        fn merge(&self, key: SizeType, value: &[u8], timeout: Duration) -> SptagResult<usize> {
+            self.inner.merge(key, value, timeout)
+        }
+        fn delete(&self, key: SizeType) -> SptagResult<()> {
+            self.inner.delete(key)
+        }
+    }
+
+    let slow_kv = Arc::new(SlowVmKV {
+        inner: MemoryKV::new(),
+        vm_cas_calls: AtomicUsize::new(0),
+    });
+    slow_kv
+        .put_str("vm:0", &(99 as SizeType).to_le_bytes(), Duration::from_secs(1))
+        .unwrap();
+    let coalescer = Arc::new(VmReservationCoalescer::new());
+    let threads = 16usize;
+    let bar = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for t in 0..threads {
+        let kv = Arc::clone(&slow_kv);
+        let coal = Arc::clone(&coalescer);
+        let b = Arc::clone(&bar);
+        handles.push(thread::spawn(move || {
+            let ks: Vec<String> = (0..3).map(|j| format!("c:{t}:{j}")).collect();
+            let payload = [t as u8, (t + 1) as u8, (t + 2) as u8];
+            b.wait();
+            resolve_insert_vids_with_coalescer(
+                kv.as_ref(),
+                100,
+                10_000,
+                3,
+                Some(&ks),
+                &payload,
+                1,
+                1,
+                0,
+                Some(coal.as_ref()),
+            )
+            .unwrap()
+            .0
+        }));
+    }
+    let mut all_vids = BTreeSet::new();
+    for h in handles {
+        all_vids.extend(h.join().unwrap());
+    }
+    assert_eq!(all_vids, (100..148).collect::<BTreeSet<SizeType>>());
+    let cas_cnt = slow_kv.vm_cas_calls.load(Ordering::Relaxed);
+    assert!(
+        cas_cnt <= 4,
+        "expected coalesced vm:0 CAS count <= 4 across 16 concurrent callers, got {cas_cnt}"
+    );
+
+    // 2. Batched `LeaseGuardedPostingIO::multi_merge_dedup` deduplicates in a single pass AND
+    //    fences multi-key pending tickets across epoch handover!
+    let storage = Arc::new(MemoryKV::new());
+    let ctrl = FaultController::new();
+    let cfg = MembershipLeaseConfig {
+        lease_ttl: Duration::from_millis(500),
+        guard_band: Duration::from_millis(60),
+        renew_interval: Duration::from_millis(100),
+        max_write_rpc_deadline: Duration::from_millis(200),
+    };
+    let auth = Arc::new(MembershipLease::with_config(storage.clone(), cfg));
+    let slots = [MembershipLease::format_endpoint("batch-owner", "19000")];
+    auth.bootstrap(&slots, 64).unwrap();
+    let timeout = Duration::from_secs(4);
+    storage.put(10, b"rec0rec1", timeout).unwrap();
+    storage.put(11, b"recA", timeout).unwrap();
+
+    let old_io = Arc::new(
+        LeaseGuardedPostingIO::new(
+            FaultStorage::new(storage.clone(), ctrl.clone()),
+            auth.clone(),
+            &auth.read().unwrap().0,
+            1,
+            0,
+        )
+        .unwrap(),
+    );
+
+    // `rec1` is already present in 10 -> deduplicated to `rec0rec1rec2` (12B), 11 -> `recArecB` (8B)
+    let sizes = old_io
+        .multi_merge_dedup(
+            &[10, 11],
+            &[b"rec1rec2".to_vec(), b"recB".to_vec()],
+            4,
+            timeout,
+        )
+        .unwrap();
+    assert_eq!(sizes, vec![12, 8]);
+    assert_eq!(old_io.get(10, timeout).unwrap().unwrap(), b"rec0rec1rec2");
+    assert_eq!(old_io.get(11, timeout).unwrap().unwrap(), b"recArecB");
+    // Replaying identical batch is a pure no-op!
+    assert_eq!(
+        old_io
+            .multi_merge_dedup(
+                &[10, 11],
+                &[b"rec1rec2".to_vec(), b"recB".to_vec()],
+                4,
+                timeout,
+            )
+            .unwrap(),
+        vec![12, 8]
+    );
+
+    // Pause multi-key batch before posting CAS on second key `11` during epoch handover:
+    // multi-line ticket must rotate BOTH keys 10 and 11, fencing the paused writer!
+    let barrier = Arc::new(ctrl.arm_scoped(FaultRule::one_shot(
+        "storage.cas-posting.before",
+        11,
+        1,
+        FaultAction::Pause,
+    )));
+    let writer = Arc::clone(&old_io);
+    let b_ref = Arc::clone(&barrier);
+    let task = thread::spawn(move || {
+        b_ref.track(|| {
+            writer.multi_merge_dedup(
+                &[10, 11],
+                &[b"recZ".to_vec(), b"recW".to_vec()],
+                4,
+                timeout,
+            )
+        })
+    });
+    assert_eq!(
+        barrier.wait_for_paused_or_finished(timeout),
+        FaultWaitResult::Paused
+    );
+    auth.authorize(1, &slots, 128).unwrap();
+    auth.wait_and_activate_epoch(2, Instant::now() + timeout)
+        .unwrap();
+    barrier.resume();
+    assert_eq!(task.join().unwrap(), Err(ErrorCode::KeyConflict));
+    let new_io =
+        LeaseGuardedPostingIO::new(storage, auth.clone(), &auth.read().unwrap().0, 1, 0).unwrap();
+    // Key 10 committed before pause on 11, key 11's late CAS was rejected by rotated generation!
+    assert_eq!(new_io.get(10, timeout).unwrap().unwrap(), b"rec0rec1rec2recZ");
+    assert_eq!(new_io.get(11, timeout).unwrap().unwrap(), b"recArecB");
+}

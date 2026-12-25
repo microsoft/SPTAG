@@ -18,7 +18,7 @@ use crate::DistributedCluster::kv_server::{run_kv_server, KvServerConfig};
 use crate::Server::search_service::{SearchService, ServiceContext, ServiceSettings};
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -388,68 +388,420 @@ fn connect_control_io(pd: &str, prefix: &str) -> Result<Arc<TikvIo>, String> {
     Ok(Arc::new(root_io))
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
-    let mut buf = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 4096];
-    let mut header_end = None;
-    while header_end.is_none() && buf.len() < 32 * 1024 * 1024 {
-        let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk)).await
-        else {
-            return None;
-        };
-        if n == 0 {
-            return None;
+struct FramedHttpStream {
+    stream: TcpStream,
+    buf: Vec<u8>,
+    pos: usize,
+    keep_alive: bool,
+    should_close: bool,
+}
+
+impl FramedHttpStream {
+    fn new(stream: TcpStream) -> Self {
+        let _ = stream.set_nodelay(true);
+        Self {
+            stream,
+            buf: Vec::with_capacity(8192),
+            pos: 0,
+            keep_alive: true,
+            should_close: false,
         }
-        buf.extend_from_slice(&chunk[..n]);
-        header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
     }
-    let hdr_end = header_end?;
-    let hdr_str = std::str::from_utf8(&buf[..hdr_end]).ok()?;
-    let mut lines = hdr_str.lines();
-    let req_line = lines.next()?;
-    let mut parts = req_line.split_ascii_whitespace();
-    let method = parts.next()?.to_ascii_uppercase();
-    let path = parts.next()?.to_string();
-    let mut content_len = 0usize;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
+
+    async fn connect(endpoint: &str) -> Result<Self, &'static str> {
+        let stream = TcpStream::connect(endpoint)
+            .await
+            .map_err(|_| "unavailable")?;
+        Ok(Self::new(stream))
+    }
+
+    fn is_reusable_alive(&self) -> bool {
+        if self.pos < self.buf.len() || self.should_close {
+            return false;
+        }
+        matches!(
+            self.stream.try_read(&mut [0u8; 1]),
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+        )
+    }
+
+    fn compact_buffer(&mut self) {
+        if self.pos > 0 {
+            if self.pos >= self.buf.len() {
+                self.buf.clear();
+            } else {
+                self.buf.drain(..self.pos);
+            }
+            self.pos = 0;
+        }
+    }
+
+    async fn write_raw_frame(&mut self, head: &str, body: &[u8]) -> Result<(), ()> {
+        let mut out = Vec::with_capacity(head.len() + body.len());
+        out.extend_from_slice(head.as_bytes());
+        out.extend_from_slice(body);
+        self.stream.write_all(&out).await.map_err(|_| ())
+    }
+
+    async fn read_request(&mut self, stop: &AtomicBool) -> Option<(String, String, Vec<u8>)> {
+        self.compact_buffer();
+        let mut idle_ticks = 0u32;
+        let hdr_end = loop {
+            if let Some(p) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break p + 4;
+            }
+            if self.buf.len() >= 64 * 1024 || stop.load(Ordering::Acquire) {
+                return None;
+            }
+            if self.buf.is_empty() {
+                match tokio::time::timeout(
+                    Duration::from_millis(200),
+                    self.stream.read_buf(&mut self.buf),
+                )
+                .await
+                {
+                    Ok(Ok(0)) | Ok(Err(_)) => return None,
+                    Ok(Ok(_)) => {}
+                    Err(_) => {
+                        idle_ticks += 1;
+                        if idle_ticks >= 300 || stop.load(Ordering::Acquire) {
+                            return None;
+                        }
+                    }
+                }
+            } else {
+                let Ok(Ok(n)) = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    self.stream.read_buf(&mut self.buf),
+                )
+                .await
+                else {
+                    return None;
+                };
+                if n == 0 {
+                    return None;
+                }
+            }
+        };
+
+        let hdr_str = std::str::from_utf8(&self.buf[..hdr_end]).ok()?;
+        let mut lines = hdr_str.split("\r\n");
+        let req_line = lines.next()?;
+        let mut parts = req_line.split_ascii_whitespace();
+        let method = parts.next()?.to_ascii_uppercase();
+        let path = parts.next()?.to_string();
+        let version = parts.next().unwrap_or("HTTP/1.1");
+        let mut keep_alive = version.eq_ignore_ascii_case("HTTP/1.1");
+        let mut content_len: Option<usize> = None;
+
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            let (k, v) = line.split_once(':')?;
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                if content_len.is_some() {
+                    return None;
+                }
+                content_len = Some(val.parse().ok()?);
+            } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                return None;
+            } else if key.eq_ignore_ascii_case("connection") {
+                let lower = val.to_ascii_lowercase();
+                if lower.contains("close") {
+                    keep_alive = false;
+                } else if lower.contains("keep-alive") {
+                    keep_alive = true;
+                }
             }
         }
-    }
-    while buf.len() < hdr_end + content_len {
-        let Ok(Ok(n)) =
-            tokio::time::timeout(Duration::from_secs(30), stream.read(&mut chunk)).await
-        else {
+
+        let body_len = content_len.unwrap_or(0);
+        if body_len > 64 * 1024 * 1024 {
             return None;
-        };
-        if n == 0 {
-            break;
         }
-        buf.extend_from_slice(&chunk[..n]);
+        let frame_end = hdr_end + body_len;
+        if self.buf.len() < frame_end {
+            self.buf.reserve(frame_end - self.buf.len());
+            while self.buf.len() < frame_end {
+                let Ok(Ok(n)) = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    self.stream.read_buf(&mut self.buf),
+                )
+                .await
+                else {
+                    return None;
+                };
+                if n == 0 {
+                    return None;
+                }
+            }
+        }
+
+        let body = self.buf[hdr_end..frame_end].to_vec();
+        self.pos = frame_end;
+        self.keep_alive = keep_alive;
+        self.should_close = !keep_alive;
+        Some((method, path, body))
     }
-    let body_end = (hdr_end + content_len).min(buf.len());
-    Some((method, path, buf[hdr_end..body_end].to_vec()))
+
+    async fn read_response(&mut self) -> Result<(u16, Vec<u8>, bool), &'static str> {
+        self.compact_buffer();
+        let hdr_end = loop {
+            if let Some(p) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break p + 4;
+            }
+            if self.buf.len() >= 64 * 1024 {
+                return Err("protocol_error");
+            }
+            let was_empty = self.buf.is_empty();
+            let n = self
+                .stream
+                .read_buf(&mut self.buf)
+                .await
+                .map_err(|_| "unavailable")?;
+            if n == 0 {
+                return Err(if was_empty {
+                    "unavailable"
+                } else {
+                    "protocol_error"
+                });
+            }
+        };
+
+        let hdr_str =
+            std::str::from_utf8(&self.buf[..hdr_end - 4]).map_err(|_| "protocol_error")?;
+        let mut lines = hdr_str.split("\r\n");
+        let mut status_parts = lines
+            .next()
+            .ok_or("protocol_error")?
+            .split_ascii_whitespace();
+        let proto = status_parts.next().ok_or("protocol_error")?;
+        if !matches!(proto, "HTTP/1.0" | "HTTP/1.1") {
+            return Err("protocol_error");
+        }
+        let code_str = status_parts.next().ok_or("protocol_error")?;
+        if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("protocol_error");
+        }
+        let code: u16 = code_str.parse().map_err(|_| "protocol_error")?;
+        let mut peer_ka = proto == "HTTP/1.1";
+        let mut length: Option<usize> = None;
+
+        for header in lines {
+            let (name, value) = header.split_once(':').ok_or("protocol_error")?;
+            if name.eq_ignore_ascii_case("content-length") {
+                if length.is_some() {
+                    return Err("protocol_error");
+                }
+                length = Some(value.trim().parse().map_err(|_| "protocol_error")?);
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                return Err("protocol_error");
+            } else if name.eq_ignore_ascii_case("connection") {
+                let lower = value.trim().to_ascii_lowercase();
+                if lower.contains("close") {
+                    peer_ka = false;
+                } else if lower.contains("keep-alive") {
+                    peer_ka = true;
+                }
+            }
+        }
+
+        let content_len = length.ok_or("protocol_error")?;
+        if content_len > 64 * 1024 * 1024 {
+            return Err("protocol_error");
+        }
+        let frame_end = hdr_end + content_len;
+        if self.buf.len() < frame_end {
+            self.buf.reserve(frame_end - self.buf.len());
+            while self.buf.len() < frame_end {
+                let n = self
+                    .stream
+                    .read_buf(&mut self.buf)
+                    .await
+                    .map_err(|_| "protocol_error")?;
+                if n == 0 {
+                    return Err("protocol_error");
+                }
+            }
+        }
+
+        let body = self.buf[hdr_end..frame_end].to_vec();
+        self.pos = frame_end;
+        Ok((code, body, peer_ka && self.pos == self.buf.len()))
+    }
 }
 
 async fn write_http_response(
-    stream: &mut TcpStream,
+    conn: &mut FramedHttpStream,
     status_line: &str,
     content_type: &str,
     body: &str,
 ) {
-    let resp = format!(
-        "{status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    let conn_hdr = if conn.keep_alive {
+        "keep-alive"
+    } else {
+        "close"
+    };
+    let head = format!(
+        "{status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
         body.len()
     );
-    let _ = stream.write_all(resp.as_bytes()).await;
-    let _ = stream.shutdown().await;
+    if conn.write_raw_frame(&head, body.as_bytes()).await.is_err() {
+        conn.should_close = true;
+        return;
+    }
+    if !conn.keep_alive {
+        conn.should_close = true;
+        let _ = conn.stream.shutdown().await;
+    }
 }
 
-async fn write_http_json(stream: &mut TcpStream, status_line: &str, val: &serde_json::Value) {
+async fn write_http_json(
+    conn: &mut FramedHttpStream,
+    status_line: &str,
+    val: &serde_json::Value,
+) {
     let body = serde_json::to_string(val).unwrap_or_else(|_| "{}".to_string()) + "\n";
-    write_http_response(stream, status_line, "application/json", &body).await;
+    write_http_response(conn, status_line, "application/json", &body).await;
+}
+
+#[derive(Default)]
+struct UpstreamHttpPool {
+    idle: parking_lot::Mutex<HashMap<String, Vec<FramedHttpStream>>>,
+    inflight: dashmap::DashMap<String, Arc<AtomicUsize>>,
+}
+
+impl UpstreamHttpPool {
+    fn inflight_count(&self, endpoint: &str) -> usize {
+        self.inflight
+            .get(endpoint)
+            .map(|c| c.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    fn enter_inflight(&self, endpoint: &str) -> Arc<AtomicUsize> {
+        if let Some(c) = self.inflight.get(endpoint) {
+            let arc = Arc::clone(c.value());
+            arc.fetch_add(1, Ordering::Relaxed);
+            return arc;
+        }
+        let arc = Arc::clone(
+            self.inflight
+                .entry(endpoint.to_string())
+                .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
+                .value(),
+        );
+        arc.fetch_add(1, Ordering::Relaxed);
+        arc
+    }
+
+    fn select_least_loaded(
+        &self,
+        active: &[(usize, String)],
+        rr_cursor: &AtomicUsize,
+        count: usize,
+    ) -> Vec<(usize, String)> {
+        if active.is_empty() || count == 0 {
+            return Vec::new();
+        }
+        let n = active.len();
+        let start = rr_cursor.fetch_add(1, Ordering::Relaxed) % n;
+        if n == 1 {
+            return vec![active[0].clone()];
+        }
+        let mut ranked: Vec<(usize, usize, usize)> = (0..n)
+            .map(|i| {
+                let idx = (start + i) % n;
+                (self.inflight_count(&active[idx].1), i, idx)
+            })
+            .collect();
+        ranked.sort_unstable_by_key(|&(load, rr_order, _)| (load, rr_order));
+        ranked
+            .into_iter()
+            .take(count.min(n))
+            .map(|(_, _, idx)| active[idx].clone())
+            .collect()
+    }
+
+    fn checkout(&self, endpoint: &str) -> Option<FramedHttpStream> {
+        let mut guard = self.idle.lock();
+        let list = guard.get_mut(endpoint)?;
+        while let Some(conn) = list.pop() {
+            if conn.is_reusable_alive() {
+                return Some(conn);
+            }
+        }
+        None
+    }
+
+    fn checkin(&self, endpoint: &str, mut conn: FramedHttpStream) {
+        conn.compact_buffer();
+        if !conn.buf.is_empty() || conn.should_close {
+            return;
+        }
+        let mut guard = self.idle.lock();
+        let list = guard.entry(endpoint.to_string()).or_default();
+        if list.len() < 128 {
+            list.push(conn);
+        }
+    }
+
+    async fn post_json(
+        &self,
+        endpoint: &str,
+        path: &str,
+        payload: &serde_json::Value,
+        timeout: Duration,
+    ) -> Result<(u16, serde_json::Value), &'static str> {
+        let body = serde_json::to_vec(payload).map_err(|_| "encode_error")?;
+        let req_head = format!(
+            "POST {path} HTTP/1.1\r\nHost: {endpoint}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+            body.len()
+        );
+
+        let counter = self.enter_inflight(endpoint);
+        struct InflightGuard(Arc<AtomicUsize>);
+        impl Drop for InflightGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let _ig = InflightGuard(counter);
+
+        let fut = async {
+            let mut conn = match self.checkout(endpoint) {
+                Some(c) => c,
+                None => FramedHttpStream::connect(endpoint).await?,
+            };
+            conn.write_raw_frame(&req_head, &body)
+                .await
+                .map_err(|_| "unavailable")?;
+            let (code, resp_body, peer_ka) = conn.read_response().await?;
+            let reply: serde_json::Value =
+                serde_json::from_slice(&resp_body).map_err(|_| "protocol_error")?;
+            if !valid_worker_reply(path, payload, code, &reply) {
+                return Err("protocol_error");
+            }
+            if peer_ka {
+                self.checkin(endpoint, conn);
+            }
+            Ok((code, reply))
+        };
+
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(res) => res,
+            Err(_) => Err("timeout"),
+        }
+    }
+}
+
+fn http_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(4, 16))
+        .unwrap_or(8)
 }
 
 fn worker_status(code: u16) -> &'static str {
@@ -531,6 +883,7 @@ fn valid_worker_reply(
     }
 }
 
+#[cfg(test)]
 fn decode_worker_reply(
     bytes: &[u8],
     path: &str,
@@ -567,44 +920,6 @@ fn decode_worker_reply(
     valid_worker_reply(path, payload, code, &reply).then_some((code, reply))
 }
 
-async fn http_post_json(
-    endpoint: &str,
-    path: &str,
-    payload: &serde_json::Value,
-    timeout: Duration,
-) -> Result<(u16, serde_json::Value), &'static str> {
-    let body = serde_json::to_vec(payload).map_err(|_| "encode_error")?;
-    let req_bytes = format!(
-        "POST {path} HTTP/1.1\r\nHost: {endpoint}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-
-    let fut = async {
-        let mut stream = TcpStream::connect(endpoint)
-            .await
-            .map_err(|_| "unavailable")?;
-        stream
-            .write_all(req_bytes.as_bytes())
-            .await
-            .map_err(|_| "unavailable")?;
-        stream.write_all(&body).await.map_err(|_| "unavailable")?;
-        let mut resp_buf = Vec::with_capacity(4096);
-        stream
-            .read_to_end(&mut resp_buf)
-            .await
-            .map_err(|_| "unavailable")?;
-        if resp_buf.is_empty() {
-            return Err("unavailable");
-        }
-        decode_worker_reply(&resp_buf, path, payload).ok_or("protocol_error")
-    };
-
-    match tokio::time::timeout(timeout, fut).await {
-        Ok(res) => res,
-        Err(_) => Err("timeout"),
-    }
-}
-
 async fn http_get_json(
     endpoint: &str,
     path: &str,
@@ -617,6 +932,7 @@ async fn http_get_json(
         let mut stream = TcpStream::connect(endpoint)
             .await
             .map_err(|_| "unavailable")?;
+        let _ = stream.set_nodelay(true);
         stream
             .write_all(req_bytes.as_bytes())
             .await
@@ -1373,12 +1689,13 @@ pub fn run_with_stop_signal(
             }
 
             let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(4)
+                .worker_threads(http_worker_threads())
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?;
             let http_stop = Arc::new(AtomicBool::new(false));
             let rr_cursor = Arc::new(AtomicUsize::new(0));
+            let upstream_pool = Arc::new(UpstreamHttpPool::default());
             let default_timeout = Duration::from_millis(request_timeout_ms.max(100));
 
             if let Some(ref haddr) = http_addr {
@@ -1389,11 +1706,12 @@ pub fn run_with_stop_signal(
                 let auth_ref = Arc::clone(&auth);
                 let whttp_ref = Arc::clone(&worker_http_table);
                 let rr_ref = Arc::clone(&rr_cursor);
+                let pool_ref = Arc::clone(&upstream_pool);
                 let stop_ref = Arc::clone(&http_stop);
 
                 rt.spawn(async move {
                     while !stop_ref.load(Ordering::Acquire) {
-                        let Ok(Ok((mut stream, _))) =
+                        let Ok(Ok((raw_stream, _))) =
                             tokio::time::timeout(Duration::from_millis(100), listener.accept())
                                 .await
                         else {
@@ -1403,20 +1721,37 @@ pub fn run_with_stop_signal(
                         let auth_c = Arc::clone(&auth_ref);
                         let whttp = Arc::clone(&whttp_ref);
                         let rr = Arc::clone(&rr_ref);
+                        let pool = Arc::clone(&pool_ref);
+                        let conn_stop = Arc::clone(&stop_ref);
 
                         tokio::spawn(async move {
-                            let Some((method, path, body)) = read_http_request(&mut stream).await
-                            else {
-                                return;
-                            };
+                            let mut stream = FramedHttpStream::new(raw_stream);
+                            while !conn_stop.load(Ordering::Acquire) && !stream.should_close {
+                                let Some((method, path, body)) =
+                                    stream.read_request(&conn_stop).await
+                                else {
+                                    break;
+                                };
 
-                            // Reconcile ring before routing external requests so fresh epoch activations are visible.
-                            let authoritative = d.refresh_authority();
-                            if !authoritative && matches!(path.as_str(), "/v1/insert" | "/v1/delete") {
-                                write_http_json(&mut stream, "HTTP/1.1 503 Service Unavailable",
-                                    &serde_json::json!({"status":"error","code":"storage_error","outcome":"rejected"})).await;
-                                return;
-                            }
+                                async {
+                                    let authoritative = if matches!(path.as_str(), "/healthz" | "/") {
+                                        let d_chk = Arc::clone(&d);
+                                        tokio::task::spawn_blocking(move || d_chk.refresh_authority())
+                                            .await
+                                            .unwrap_or(false)
+                                    } else if let Some(ok) = d.cached_authority_state() {
+                                        ok
+                                    } else {
+                                        let d_chk = Arc::clone(&d);
+                                        tokio::task::spawn_blocking(move || d_chk.ensure_authority())
+                                            .await
+                                            .unwrap_or(false)
+                                    };
+                                    if !authoritative && matches!(path.as_str(), "/v1/insert" | "/v1/delete") {
+                                        write_http_json(&mut stream, "HTTP/1.1 503 Service Unavailable",
+                                            &serde_json::json!({"status":"error","code":"storage_error","outcome":"rejected"})).await;
+                                        return;
+                                    }
 
                             let active_worker_slots = || -> Vec<(usize, String)> {
                                 let eps = whttp.read().clone();
@@ -1633,20 +1968,12 @@ pub fn run_with_stop_signal(
                                             }
                                         } else {
                                             let active = active_worker_slots();
-                                            if active.is_empty() {
-                                                Vec::new()
+                                            let count = if req.allow_failover {
+                                                active.len()
                                             } else {
-                                                let start =
-                                                    rr.fetch_add(1, Ordering::Relaxed) % active.len();
-                                                let count = if req.allow_failover {
-                                                    active.len()
-                                                } else {
-                                                    1
-                                                };
-                                                (0..count)
-                                                    .map(|i| active[(start + i) % active.len()].clone())
-                                                    .collect()
-                                            }
+                                                1
+                                            };
+                                            pool.select_least_loaded(&active, &rr, count)
                                         };
 
                                     if candidates.is_empty() {
@@ -1671,13 +1998,14 @@ pub fn run_with_stop_signal(
                                         if attempt_idx > 0 {
                                             degraded_failover = true;
                                         }
-                                        match http_post_json(
-                                            ep,
-                                            "/v1/search",
-                                            &forward_payload,
-                                            per_try_timeout,
-                                        )
-                                        .await
+                                        match pool
+                                            .post_json(
+                                                ep,
+                                                "/v1/search",
+                                                &forward_payload,
+                                                per_try_timeout,
+                                            )
+                                            .await
                                         {
                                             Ok((200, mut val)) => {
                                                 val["routed_worker"] = serde_json::json!(widx);
@@ -1701,6 +2029,9 @@ pub fn run_with_stop_signal(
                                                     .and_then(|c| c.as_str())
                                                     .unwrap_or("")
                                                     .to_string();
+                                                if err_code == "lease_fenced" {
+                                                    d.mark_reconcile_needed();
+                                                }
                                                 last_status = worker_status(code);
                                                 last_body = val;
                                                 if code == 400
@@ -1712,6 +2043,7 @@ pub fn run_with_stop_signal(
                                                 }
                                             }
                                             Err(net_code) => {
+                                                d.mark_reconcile_needed();
                                                 last_status = gateway_status(net_code);
                                                 last_body = serde_json::json!({
                                                     "status": "error",
@@ -1756,21 +2088,13 @@ pub fn run_with_stop_signal(
                                             }
                                         } else {
                                             let active = active_worker_slots();
-                                            if active.is_empty() {
-                                                Vec::new()
+                                            // Unkeyed inserts must never be automatically replayed.
+                                            let count = if req.allow_failover && idempotent_safe {
+                                                active.len()
                                             } else {
-                                                let start =
-                                                    rr.fetch_add(1, Ordering::Relaxed) % active.len();
-                                                // Unkeyed inserts must never be automatically replayed.
-                                                let count = if req.allow_failover && idempotent_safe {
-                                                    active.len()
-                                                } else {
-                                                    1
-                                                };
-                                                (0..count)
-                                                    .map(|i| active[(start + i) % active.len()].clone())
-                                                    .collect()
-                                            }
+                                                1
+                                            };
+                                            pool.select_least_loaded(&active, &rr, count)
                                         };
 
                                     if candidates.is_empty() {
@@ -1793,13 +2117,14 @@ pub fn run_with_stop_signal(
                                     let mut uncertain = false;
 
                                     for (attempt_idx, (widx, ep)) in candidates.iter().enumerate() {
-                                        match http_post_json(
-                                            ep,
-                                            "/v1/insert",
-                                            &forward_payload,
-                                            per_try_timeout,
-                                        )
-                                        .await
+                                        match pool
+                                            .post_json(
+                                                ep,
+                                                "/v1/insert",
+                                                &forward_payload,
+                                                per_try_timeout,
+                                            )
+                                            .await
                                         {
                                             Ok((200, mut val)) => {
                                                 val["routed_worker"] = serde_json::json!(widx);
@@ -1817,6 +2142,9 @@ pub fn run_with_stop_signal(
                                             }
                                             Ok((code, mut val)) => {
                                                 val["routed_worker"] = serde_json::json!(widx);
+                                                if val["code"] == "lease_fenced" {
+                                                    d.mark_reconcile_needed();
+                                                }
                                                 // A later preflight rejection cannot resolve a lost ACK.
                                                 uncertain |= val["outcome"] == "unknown";
                                                 if uncertain && val["outcome"] == "rejected" {
@@ -1833,6 +2161,7 @@ pub fn run_with_stop_signal(
                                                 }
                                             }
                                             Err(net_code) => {
+                                                d.mark_reconcile_needed();
                                                 uncertain = true;
                                                 last_status = gateway_status(net_code);
                                                 last_body = serde_json::json!({
@@ -1867,10 +2196,10 @@ pub fn run_with_stop_signal(
                                         whttp.read().get(target).filter(|s| !s.is_empty()).cloned()
                                     } else {
                                         let active = active_worker_slots();
-                                        (!active.is_empty()).then(|| {
-                                            let start = rr.fetch_add(1, Ordering::Relaxed) % active.len();
-                                            active[start].1.clone()
-                                        })
+                                        pool.select_least_loaded(&active, &rr, 1)
+                                            .into_iter()
+                                            .next()
+                                            .map(|(_, ep)| ep)
                                     };
                                     let Some(ep) = endpoint else {
                                         write_http_json(
@@ -1882,14 +2211,19 @@ pub fn run_with_stop_signal(
                                         return;
                                     };
                                     let payload = serde_json::json!({"vid": req.vid});
-                                    match http_post_json(&ep, "/v1/delete", &payload, default_timeout)
+                                    match pool
+                                        .post_json(&ep, "/v1/delete", &payload, default_timeout)
                                         .await
                                     {
                                         Ok((code, val)) => {
+                                            if val["code"] == "lease_fenced" {
+                                                d.mark_reconcile_needed();
+                                            }
                                             write_http_json(&mut stream, worker_status(code), &val)
                                                 .await;
                                         }
                                         Err(c) => {
+                                            d.mark_reconcile_needed();
                                             write_http_json(
                                                 &mut stream,
                                                 gateway_status(c),
@@ -1907,6 +2241,9 @@ pub fn run_with_stop_signal(
                                     )
                                     .await;
                                 }
+                            }
+                                }
+                                .await;
                             }
                         });
                     }
@@ -2036,7 +2373,7 @@ pub fn run_with_stop_signal(
             }
 
             let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(4)
+                .worker_threads(http_worker_threads())
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?;
@@ -2083,7 +2420,7 @@ pub fn run_with_stop_signal(
 
                 rt.spawn(async move {
                     while !stop_ref.load(Ordering::Acquire) {
-                        let Ok(Ok((mut stream, _))) =
+                        let Ok(Ok((raw_stream, _))) =
                             tokio::time::timeout(Duration::from_millis(100), listener.accept())
                                 .await
                         else {
@@ -2092,14 +2429,19 @@ pub fn run_with_stop_signal(
                         let w = Arc::clone(&w_ref);
                         let h = Arc::clone(&h_ref);
                         let inflight = Arc::clone(&inflight_ref);
+                        let conn_stop = Arc::clone(&stop_ref);
 
                         tokio::spawn(async move {
-                            let Some((method, path, body)) = read_http_request(&mut stream).await
-                            else {
-                                return;
-                            };
+                            let mut stream = FramedHttpStream::new(raw_stream);
+                            while !conn_stop.load(Ordering::Acquire) && !stream.should_close {
+                                let Some((method, path, body)) =
+                                    stream.read_request(&conn_stop).await
+                                else {
+                                    break;
+                                };
 
-                            match (method.as_str(), path.as_str()) {
+                                async {
+                                    match (method.as_str(), path.as_str()) {
                                 ("GET", "/healthz") | ("GET", "/") => {
                                     if !w.has_healthy_grant() {
                                         let w_chk = Arc::clone(&w);
@@ -2168,6 +2510,7 @@ pub fn run_with_stop_signal(
                                             }
                                             FaultAction::Timeout => {
                                                 tokio::time::sleep(Duration::from_secs(10)).await;
+                                                stream.should_close = true;
                                                 return;
                                             }
                                             _ => {
@@ -2227,6 +2570,7 @@ pub fn run_with_stop_signal(
                                         .is_some()
                                     {
                                         tokio::time::sleep(Duration::from_secs(10)).await;
+                                        stream.should_close = true;
                                         return;
                                     }
 
@@ -2321,6 +2665,7 @@ pub fn run_with_stop_signal(
                                         .is_some()
                                     {
                                         tokio::time::sleep(Duration::from_secs(15)).await;
+                                        stream.should_close = true;
                                         return;
                                     }
 
@@ -2583,6 +2928,9 @@ pub fn run_with_stop_signal(
                                     )
                                     .await;
                                 }
+                                    }
+                                }
+                                .await;
                             }
                         });
                     }

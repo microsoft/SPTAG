@@ -1676,6 +1676,65 @@ impl CoreState {
         first_err
     }
 
+    async fn multi_cas_prefixed(
+        self: &Arc<Self>,
+        prefixed_keys: Vec<Vec<u8>>,
+        values: &[Vec<u8>],
+        previous_not_exist: &[bool],
+        previous_values: &[Vec<u8>],
+        timeout: Duration,
+    ) -> SptagResult<Vec<CasResult>> {
+        let n = prefixed_keys.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if n == 1 {
+            return Ok(vec![
+                self.raw_cas_prefixed(
+                    &prefixed_keys[0],
+                    &values[0],
+                    previous_not_exist[0],
+                    &previous_values[0],
+                    timeout,
+                )
+                .await?,
+            ]);
+        }
+
+        let mut join_set = JoinSet::new();
+        for (idx, pkey) in prefixed_keys.into_iter().enumerate() {
+            let state = Arc::clone(self);
+            let val = values[idx].clone();
+            let not_exist = previous_not_exist[idx];
+            let prev = if not_exist {
+                Vec::new()
+            } else {
+                previous_values[idx].clone()
+            };
+            join_set.spawn(async move {
+                let res = state
+                    .raw_cas_prefixed(&pkey, &val, not_exist, &prev, timeout)
+                    .await?;
+                Ok::<(usize, CasResult), ErrorCode>((idx, res))
+            });
+        }
+
+        let mut out: Vec<Option<CasResult>> = vec![None; n];
+        let mut first_err = Ok(());
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok(Ok((idx, cas))) => out[idx] = Some(cas),
+                Ok(Err(e)) if first_err.is_ok() => first_err = Err(e),
+                Err(_) if first_err.is_ok() => first_err = Err(ErrorCode::Fail),
+                _ => {}
+            }
+        }
+        first_err?;
+        out.into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or(ErrorCode::Fail)
+    }
+
     // ---- Multi-Chunk Posting async helpers ----
 
     async fn put_chunk_and_count_async(
@@ -2483,6 +2542,39 @@ impl KeyValueIO for TikvIo {
             value,
             previous_not_exist,
             previous_value,
+            timeout,
+        ))
+    }
+
+    fn multi_compare_and_swap(
+        &self,
+        keys: &[String],
+        values: &[Vec<u8>],
+        previous_not_exist: &[bool],
+        previous_values: &[Vec<u8>],
+        timeout: Duration,
+    ) -> SptagResult<Vec<CasResult>> {
+        if keys.len() != values.len()
+            || keys.len() != previous_not_exist.len()
+            || keys.len() != previous_values.len()
+        {
+            return Err(ErrorCode::Undefined);
+        }
+        if !self.available() {
+            return Err(ErrorCode::Fail);
+        }
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let prefixed: Vec<Vec<u8>> = keys
+            .iter()
+            .map(|k| self.core.make_prefixed_key(k.as_bytes()))
+            .collect();
+        self.block_on(self.core.multi_cas_prefixed(
+            prefixed,
+            values,
+            previous_not_exist,
+            previous_values,
             timeout,
         ))
     }

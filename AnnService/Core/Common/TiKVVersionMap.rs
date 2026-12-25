@@ -273,11 +273,17 @@ impl TikvVersionMap {
             if values.len() != keys.len() {
                 return Err(ErrorCode::DiskIOFail);
             }
-            for (((&vid, key), raw_opt), slot_ver) in chunk
+            let mut to_materialize: Vec<(SizeType, String, Vec<usize>)> = Vec::new();
+            let mut mat_index: std::collections::HashMap<SizeType, usize> =
+                std::collections::HashMap::new();
+            let mut revive_list: Vec<(usize, SizeType)> = Vec::new();
+
+            for (pos, (((&vid, key), raw_opt), slot_ver)) in chunk
                 .iter()
                 .zip(keys.iter())
                 .zip(values.into_iter())
                 .zip(dst.iter_mut())
+                .enumerate()
             {
                 match raw_opt {
                     Some(raw) => {
@@ -287,47 +293,96 @@ impl TikvVersionMap {
                         } else if fail_if_deleted {
                             return Err(ErrorCode::VectorNotFound);
                         } else {
-                            self.try_set_version(vid, default_ver)?;
-                            *slot_ver = default_ver;
+                            revive_list.push((pos, vid));
                         }
                     }
                     None if vid < initial && layer_def != VERSION_DELETED => {
                         *slot_ver = layer_def;
                     }
                     None => {
-                        let _lock = self.version_mutex(vid).lock();
-                        let cas = self
-                            .db
-                            .compare_and_swap(
-                                key,
-                                std::slice::from_ref(&default_ver),
-                                true,
-                                &[],
-                                MAX_TIMEOUT,
-                            )
-                            .map_err(|_| ErrorCode::DiskIOFail)?;
-                        if cas.swapped {
-                            *slot_ver = default_ver;
+                        if let Some(&idx) = mat_index.get(&vid) {
+                            to_materialize[idx].2.push(pos);
                         } else {
-                            if cas.actual_not_exist {
-                                return Err(ErrorCode::DiskIOFail);
+                            let idx = to_materialize.len();
+                            mat_index.insert(vid, idx);
+                            to_materialize.push((vid, key.clone(), vec![pos]));
+                        }
+                    }
+                }
+            }
+
+            if !to_materialize.is_empty() {
+                let mut stripe_ids: Vec<usize> = to_materialize
+                    .iter()
+                    .map(|&(vid, _, _)| (vid as u64 as usize) % WRITE_STRIPES)
+                    .collect();
+                stripe_ids.sort_unstable();
+                stripe_ids.dedup();
+                let guards: Vec<_> = stripe_ids
+                    .iter()
+                    .map(|&sid| self.write_stripes[sid].lock())
+                    .collect();
+
+                let cas_keys: Vec<String> =
+                    to_materialize.iter().map(|(_, k, _)| k.clone()).collect();
+                let cas_vals: Vec<Vec<u8>> = vec![vec![default_ver]; cas_keys.len()];
+                let not_exist = vec![true; cas_keys.len()];
+                let empty_prev = vec![Vec::new(); cas_keys.len()];
+
+                let cas_res = self
+                    .db
+                    .multi_compare_and_swap(
+                        &cas_keys,
+                        &cas_vals,
+                        &not_exist,
+                        &empty_prev,
+                        MAX_TIMEOUT,
+                    )
+                    .map_err(|_| ErrorCode::DiskIOFail);
+                drop(guards);
+                let cas_vec = cas_res?;
+                if cas_vec.len() != to_materialize.len() {
+                    return Err(ErrorCode::DiskIOFail);
+                }
+
+                for ((vid, _, positions), cas) in to_materialize.into_iter().zip(cas_vec) {
+                    if cas.swapped {
+                        for p in positions {
+                            dst[p] = default_ver;
+                        }
+                    } else {
+                        if cas.actual_not_exist {
+                            return Err(ErrorCode::DiskIOFail);
+                        }
+                        let actual = self.decode_stored_byte(&cas.actual_value)?;
+                        if actual != VERSION_DELETED {
+                            for p in positions {
+                                dst[p] = actual;
                             }
-                            let actual = self.decode_stored_byte(&cas.actual_value)?;
-                            if actual != VERSION_DELETED {
-                                *slot_ver = actual;
-                            } else if fail_if_deleted {
-                                return Err(ErrorCode::VectorNotFound);
-                            } else {
-                                drop(_lock);
-                                self.try_set_version(vid, default_ver)?;
-                                *slot_ver = default_ver;
+                        } else if fail_if_deleted {
+                            return Err(ErrorCode::VectorNotFound);
+                        } else {
+                            for p in positions {
+                                revive_list.push((p, vid));
                             }
                         }
                     }
                 }
             }
+
+            for (pos, vid) in revive_list {
+                self.try_set_version(vid, default_ver)?;
+                dst[pos] = default_ver;
+            }
         }
         Ok(out)
+    }
+
+    #[inline]
+    pub(crate) fn observe_max_vid(&self, max_vid: SizeType) {
+        if max_vid >= 0 && max_vid < SizeType::MAX {
+            self.max_vid.fetch_max(max_vid as i64, Ordering::Release);
+        }
     }
 
     fn read_size(&self, key: &str) -> SptagResult<SizeType> {
@@ -401,7 +456,13 @@ impl TikvVersionMap {
     /// Monotonically advances both local and TiKV `vc:{layer}` / `vm:{layer}` watermarks to at
     /// least `min_count` via atomic CAS, so concurrent distributed workers never roll `vc:0` backward.
     pub fn advance_count_to(&self, min_count: SizeType) -> SptagResult<()> {
+        if min_count <= self.count() {
+            return Ok(());
+        }
         let _guard = self.metadata_lock.lock();
+        if min_count <= self.count() {
+            return Ok(());
+        }
         self.persist_count(self.count().max(min_count), false)
     }
 
@@ -412,8 +473,15 @@ impl TikvVersionMap {
 
     // Called under metadata_lock. Reserve before publishing, and only then update the local view.
     fn persist_count(&self, count: SizeType, initialize: bool) -> SptagResult<()> {
-        let mut max_vid =
-            self.advance_monotonic_size_key(&self.max_vid_key(), count - 1, -1, initialize)?;
+        let known_max = self.max_vid.load(Ordering::Acquire);
+        let mut max_vid = if !initialize
+            && known_max >= (count - 1) as i64
+            && known_max < SizeType::MAX as i64
+        {
+            known_max as SizeType
+        } else {
+            self.advance_monotonic_size_key(&self.max_vid_key(), count - 1, -1, initialize)?
+        };
         let published = self.advance_monotonic_size_key(&self.count_key(), count, 0, initialize)?;
         if published - 1 > max_vid {
             // A concurrent publisher may have advanced both keys between our reads.
