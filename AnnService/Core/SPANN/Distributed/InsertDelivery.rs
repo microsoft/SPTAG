@@ -15,6 +15,46 @@ pub trait BatchRemoteSender: Sync {
         target_node_index: i32,
         items: &mut Vec<RemoteAppendRequest>,
     ) -> SptagResult<()>;
+
+    fn send_multi_batch_remote_append(
+        &self,
+        targets: &mut BTreeMap<i32, Vec<RemoteAppendRequest>>,
+    ) -> SptagResult<()> {
+        let non_empty: Vec<i32> = targets
+            .iter()
+            .filter_map(|(&k, v)| (!v.is_empty()).then_some(k))
+            .collect();
+        if non_empty.is_empty() {
+            return Ok(());
+        }
+        if non_empty.len() == 1 {
+            let k = non_empty[0];
+            return self.send_batch_remote_append(k, targets.get_mut(&k).unwrap());
+        }
+        let mut entries: Vec<(i32, &mut Vec<RemoteAppendRequest>)> = targets
+            .iter_mut()
+            .filter_map(|(&k, v)| (!v.is_empty()).then_some((k, v)))
+            .collect();
+        let max_workers = entries.len().min(16);
+        let work_queue = Mutex::new(entries.drain(..).collect::<std::collections::VecDeque<_>>());
+        let first_err: Mutex<SptagResult<()>> = Mutex::new(Ok(()));
+        thread::scope(|s| {
+            for _ in 0..max_workers {
+                s.spawn(|| loop {
+                    let Some((node_idx, items)) = work_queue.lock().pop_front() else {
+                        break;
+                    };
+                    if let Err(e) = self.send_batch_remote_append(node_idx, items) {
+                        let mut g = first_err.lock();
+                        if g.is_ok() {
+                            *g = Err(e);
+                        }
+                    }
+                });
+            }
+        });
+        first_err.into_inner()
+    }
 }
 
 #[derive(Default)]
@@ -35,32 +75,13 @@ impl InsertDelivery {
         self.requests.lock().values().map(|v| v.len()).sum()
     }
 
-    /// Flushes all pending chunks to peers in parallel; confirmed chunks are removed
-    /// by `send_batch_remote_append` while unconfirmed chunks remain for retry.
+    /// Flushes all pending chunks to peers concurrently without spawning per-peer OS threads;
+    /// confirmed chunks are removed while unconfirmed chunks remain for retry.
     pub fn flush<W: BatchRemoteSender>(&self, worker: &W) -> SptagResult<()> {
         let mut guard = self.requests.lock();
         if guard.values().all(|v| v.is_empty()) {
             return Ok(());
         }
-        let mut first_err = Ok(());
-        thread::scope(|s| {
-            let mut handles = Vec::new();
-            for (&node_idx, items) in guard.iter_mut() {
-                if !items.is_empty() {
-                    handles.push(s.spawn(move || worker.send_batch_remote_append(node_idx, items)));
-                }
-            }
-            for h in handles {
-                match h.join() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) if first_err.is_ok() => first_err = Err(e),
-                    Err(_) if first_err.is_ok() => {
-                        first_err = Err(crate::Core::ErrorCode::Fail);
-                    }
-                    _ => {}
-                }
-            }
-        });
-        first_err
+        worker.send_multi_batch_remote_append(&mut guard)
     }
 }

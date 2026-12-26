@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 struct PeerTable {
     node_addrs: Vec<(String, String)>,
     peer_connections: Vec<ConnectionID>,
+    peer_backoff_until: Vec<Option<Instant>>,
 }
 
 /// Shared networking infrastructure owned via `Arc<NetworkCore>` by `WorkerNode` and `DispatcherNode`.
@@ -75,6 +76,7 @@ impl NetworkCore {
             peers: Mutex::new(PeerTable {
                 node_addrs,
                 peer_connections: vec![INVALID_CONNECTION_ID; n],
+                peer_backoff_until: vec![None; n],
             }),
             server: RwLock::new(None),
             client: RwLock::new(None),
@@ -86,9 +88,12 @@ impl NetworkCore {
         server_handlers: Arc<PacketHandlerMap>,
         client_handlers: Arc<PacketHandlerMap>,
     ) -> SptagResult<u16> {
+        let io_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 16))
+            .unwrap_or(4);
         let client = SocketClient::with_connect_timeout(
             client_handlers,
-            4,
+            io_threads,
             30,
             Duration::from_millis(800),
         )?;
@@ -96,7 +101,7 @@ impl NetworkCore {
             let g = self.peers.lock();
             g.node_addrs[self.local_node_index as usize].clone()
         };
-        let server = SocketServer::new(&host, &port, server_handlers, 4)?;
+        let server = SocketServer::new(&host, &port, server_handlers, io_threads)?;
         let bound_port = server.bound_port();
         if port == "0" {
             let mut g = self.peers.lock();
@@ -170,17 +175,22 @@ impl NetworkCore {
         if g.peer_connections.len() < addr_len {
             g.peer_connections.resize(addr_len, INVALID_CONNECTION_ID);
         }
+        if g.peer_backoff_until.len() < addr_len {
+            g.peer_backoff_until.resize(addr_len, None);
+        }
         for (i, ep) in slot_endpoints.iter().enumerate() {
             let node_idx = i + 1;
             if ep.is_empty() {
                 g.node_addrs[node_idx] = (String::new(), String::new());
                 g.peer_connections[node_idx] = INVALID_CONNECTION_ID;
+                g.peer_backoff_until[node_idx] = None;
                 continue;
             }
             if let Some(parsed) = MembershipLease::parse_endpoint(ep) {
                 if g.node_addrs[node_idx] != parsed {
                     g.node_addrs[node_idx] = parsed;
                     g.peer_connections[node_idx] = INVALID_CONNECTION_ID;
+                    g.peer_backoff_until[node_idx] = None;
                 }
             }
         }
@@ -216,6 +226,7 @@ impl NetworkCore {
                 let mut g = self.peers.lock();
                 if (node_index as usize) < g.peer_connections.len() {
                     g.peer_connections[node_index as usize] = cid;
+                    g.peer_backoff_until[node_index as usize] = None;
                 }
                 return true;
             }
@@ -224,53 +235,152 @@ impl NetworkCore {
                 delay = (delay * 2).min(1000);
             }
         }
+        let mut g = self.peers.lock();
+        if let Some(slot) = g.peer_backoff_until.get_mut(node_index as usize) {
+            *slot = Some(Instant::now() + Duration::from_millis(250));
+        }
         false
     }
 
     pub fn try_connect_missing_peers(&self) -> bool {
-        let n = self.num_nodes();
-        let mut all_connected = true;
-        for i in 0..n {
-            if i == self.local_node_index {
-                continue;
+        let num_workers = self.num_worker_nodes();
+        // Above 32 workers, workers maintain only the control link to Dispatcher (`node 0`)
+        // proactively and open peer-to-peer data links lazily on demand, avoiding O(N^2)
+        // (~1,000,000 at 1,000 nodes) idle full-mesh sockets and heartbeat tasks.
+        if self.local_node_index > 0 && num_workers > 32 {
+            if self.existing_peer_connection(0) != INVALID_CONNECTION_ID {
+                return true;
             }
-            let skip_or_connected = {
-                let g = self.peers.lock();
+            return self.try_get_peer_connection(0) != INVALID_CONNECTION_ID;
+        }
+
+        let ring = self.hash_ring();
+        let has_ring = !ring.is_empty();
+        let n = self.num_nodes();
+        let now = Instant::now();
+        let mut to_dial = Vec::new();
+        let mut cooling_down = false;
+
+        {
+            let g = self.peers.lock();
+            for i in 0..n {
+                if i == self.local_node_index {
+                    continue;
+                }
+                if i > 0 && has_ring && !ring.has_node(i) {
+                    continue;
+                }
                 let idx = i as usize;
                 if idx >= g.node_addrs.len()
                     || g.node_addrs[idx].0.is_empty()
                     || g.node_addrs[idx].1.is_empty()
                 {
-                    true
-                } else {
-                    g.peer_connections.get(idx).copied().unwrap_or(INVALID_CONNECTION_ID)
-                        != INVALID_CONNECTION_ID
+                    continue;
                 }
-            };
-            if !skip_or_connected && !self.connect_to_peer(i, 1, 0) {
-                all_connected = false;
+                let cid = g
+                    .peer_connections
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(INVALID_CONNECTION_ID);
+                if cid != INVALID_CONNECTION_ID {
+                    if let Some(ref cli) = *self.client.read() {
+                        if cli.connection_manager().get_connection(cid).is_some() {
+                            continue;
+                        }
+                    }
+                }
+                if g.peer_backoff_until
+                    .get(idx)
+                    .and_then(|&t| t)
+                    .is_some_and(|until| now < until)
+                {
+                    cooling_down = true;
+                    continue;
+                }
+                to_dial.push(i);
             }
         }
-        all_connected
+
+        if to_dial.is_empty() {
+            return !cooling_down;
+        }
+        if to_dial.len() == 1 {
+            return self.connect_to_peer(to_dial[0], 1, 0) && !cooling_down;
+        }
+
+        let workers = to_dial.len().min(16);
+        let q = Mutex::new(to_dial.into_iter().collect::< std::collections::VecDeque<_>>());
+        let all_ok = AtomicBool::new(!cooling_down);
+        thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    let Some(peer) = q.lock().pop_front() else {
+                        break;
+                    };
+                    if !self.connect_to_peer(peer, 1, 0) {
+                        all_ok.store(false, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        all_ok.load(Ordering::Relaxed)
     }
 }
 
 impl PeerNetwork for NetworkCore {
-    fn get_peer_connection(&self, node_index: i32) -> ConnectionID {
+    fn existing_peer_connection(&self, node_index: i32) -> ConnectionID {
+        if node_index < 0 {
+            return INVALID_CONNECTION_ID;
+        }
+        let g = self.peers.lock();
+        if let Some(&cid) = g.peer_connections.get(node_index as usize) {
+            if cid != INVALID_CONNECTION_ID {
+                if let Some(ref cli) = *self.client.read() {
+                    if cli.connection_manager().get_connection(cid).is_some() {
+                        return cid;
+                    }
+                }
+            }
+        }
+        INVALID_CONNECTION_ID
+    }
+
+    fn try_get_peer_connection(&self, node_index: i32) -> ConnectionID {
+        let existing = self.existing_peer_connection(node_index);
+        if existing != INVALID_CONNECTION_ID {
+            return existing;
+        }
         if node_index < 0 {
             return INVALID_CONNECTION_ID;
         }
         {
             let g = self.peers.lock();
-            if let Some(&cid) = g.peer_connections.get(node_index as usize) {
-                if cid != INVALID_CONNECTION_ID {
-                    if let Some(ref cli) = *self.client.read() {
-                        if cli.connection_manager().get_connection(cid).is_some() {
-                            return cid;
-                        }
-                    }
-                }
+            if g.peer_backoff_until
+                .get(node_index as usize)
+                .and_then(|&t| t)
+                .is_some_and(|until| Instant::now() < until)
+            {
+                return INVALID_CONNECTION_ID;
             }
+        }
+        if self.connect_to_peer(node_index, 1, 0) {
+            let g = self.peers.lock();
+            return g
+                .peer_connections
+                .get(node_index as usize)
+                .copied()
+                .unwrap_or(INVALID_CONNECTION_ID);
+        }
+        INVALID_CONNECTION_ID
+    }
+
+    fn get_peer_connection(&self, node_index: i32) -> ConnectionID {
+        let existing = self.existing_peer_connection(node_index);
+        if existing != INVALID_CONNECTION_ID {
+            return existing;
+        }
+        if node_index < 0 {
+            return INVALID_CONNECTION_ID;
         }
         if self.connect_to_peer(node_index, 3, 50) {
             let g = self.peers.lock();
@@ -290,6 +400,9 @@ impl PeerNetwork for NetworkCore {
         let mut g = self.peers.lock();
         if let Some(slot) = g.peer_connections.get_mut(node_index as usize) {
             *slot = INVALID_CONNECTION_ID;
+        }
+        if let Some(bslot) = g.peer_backoff_until.get_mut(node_index as usize) {
+            *bslot = None;
         }
     }
 
@@ -419,20 +532,26 @@ impl DispatcherInner {
         true
     }
 
-    fn broadcast_ring_update(&self) {
+    fn send_ring_update_to(&self, targets: &[i32]) {
+        if targets.is_empty() {
+            return;
+        }
         let ring = self.core.hash_ring();
         let ver = self.current_ring_version.load(Ordering::Acquire);
+        if ver == 0 {
+            return;
+        }
         let msg = RingUpdateMsg {
             ring_version: ver,
             vnode_count: ring.vnode_count(),
             node_indices: ring.nodes().iter().copied().collect(),
         };
         let body = msg.encode();
-        for &node_idx in ring.nodes() {
+        for &node_idx in targets {
             if node_idx == self.core.local_node_index() {
                 continue;
             }
-            let cid = self.core.get_peer_connection(node_idx);
+            let cid = self.core.try_get_peer_connection(node_idx);
             if cid == INVALID_CONNECTION_ID {
                 continue;
             }
@@ -448,6 +567,11 @@ impl DispatcherInner {
             };
             self.core.send_packet(cid, pkt, None);
         }
+    }
+
+    fn broadcast_ring_update(&self) {
+        let targets: Vec<i32> = self.core.hash_ring().nodes().iter().copied().collect();
+        self.send_ring_update_to(&targets);
     }
 
     fn retry_unacked_ring_updates(&self) {
@@ -466,32 +590,7 @@ impl DispatcherInner {
                 })
                 .collect()
         };
-        if unacked.is_empty() {
-            return;
-        }
-        let msg = RingUpdateMsg {
-            ring_version: ver,
-            vnode_count: ring.vnode_count(),
-            node_indices: ring.nodes().iter().copied().collect(),
-        };
-        let body = msg.encode();
-        for node_idx in unacked {
-            let cid = self.core.get_peer_connection(node_idx);
-            if cid == INVALID_CONNECTION_ID {
-                continue;
-            }
-            let pkt = Packet {
-                header: PacketHeader::new(
-                    PacketType::RingUpdate,
-                    PacketProcessStatus::Ok,
-                    body.len() as u32,
-                    INVALID_CONNECTION_ID,
-                    0,
-                ),
-                body: body.clone(),
-            };
-            self.core.send_packet(cid, pkt, None);
-        }
+        self.send_ring_update_to(&unacked);
     }
 
     fn handle_node_register(&self, msg: NodeRegisterMsg) {
@@ -515,7 +614,9 @@ impl DispatcherInner {
         }
         self.worker_acked_version.lock().remove(&msg.node_index);
         self.core.invalidate_peer_connection(msg.node_index);
-        self.broadcast_ring_update();
+        if self.core.hash_ring().has_node(msg.node_index) {
+            self.send_ring_update_to(&[msg.node_index]);
+        }
     }
 
     fn handle_ring_update_ack(&self, msg: RingUpdateAckMsg) {
@@ -652,13 +753,13 @@ impl DispatcherNode {
             .spawn(move || {
                 let mut delay_ms = 100u64;
                 while !stop.load(Ordering::Acquire) {
-                    let all_conn = inner.core.try_connect_missing_peers();
                     let has_auth = if let Some(auth) = inner.authority.read().clone() {
                         inner.reconcile(&auth);
                         true
                     } else {
                         false
                     };
+                    let all_conn = inner.core.try_connect_missing_peers();
                     if inner.current_ring_version.load(Ordering::Acquire) > 0 {
                         inner.retry_unacked_ring_updates();
                     }
@@ -884,10 +985,7 @@ impl WorkerInner {
     }
 
     fn handle_ring_update(&self, msg: RingUpdateMsg) {
-        let mut new_ring = ConsistentHashRing::new(msg.vnode_count);
-        for idx in msg.node_indices {
-            new_ring.add_node(idx);
-        }
+        let new_ring = ConsistentHashRing::from_nodes(msg.vnode_count, msg.node_indices);
         let pinned_epoch = self.bound_epoch.load(Ordering::Acquire);
         if pinned_epoch != 0 {
             let pinned = self.core.hash_ring();
@@ -1115,12 +1213,12 @@ impl WorkerNode {
             .spawn(move || {
                 let mut delay_ms = 100u64;
                 while !stop.load(Ordering::Acquire) {
-                    let all_conn = inner.core.try_connect_missing_peers();
                     let ring_ready = inner.dispatcher_view_received.load(Ordering::Acquire)
                         && inner.core.hash_ring().node_count() > 0;
                     if !ring_ready {
                         inner.send_node_register();
                     }
+                    let all_conn = inner.core.try_connect_missing_peers();
                     if inner.remote_ops.headsync_backlog_len() > 0 {
                         inner.remote_ops.drain_headsync_backlog(64);
                     }
@@ -1651,6 +1749,20 @@ impl BatchRemoteSender for WorkerNode {
         items: &mut Vec<RemoteAppendRequest>,
     ) -> SptagResult<()> {
         WorkerNode::send_batch_remote_append(self, target_node_index, items)
+    }
+
+    fn send_multi_batch_remote_append(
+        &self,
+        targets: &mut BTreeMap<i32, Vec<RemoteAppendRequest>>,
+    ) -> SptagResult<()> {
+        let Some(sample_head) = targets
+            .values()
+            .find_map(|v| v.first().map(|r| r.head_id))
+        else {
+            return Ok(());
+        };
+        let res = self.inner.remote_ops.send_multi_batch_remote_append(targets);
+        self.resolve_failed_route(sample_head, res)
     }
 }
 

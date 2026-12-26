@@ -29,6 +29,7 @@ pub mod fenced_posting;
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
 const MIN_RPC_BUDGET: Duration = Duration::from_millis(100);
+pub const MAX_ROSTER_SLOTS: usize = 65_536;
 
 #[derive(Debug, Clone, Copy)]
 pub struct MembershipLeaseConfig {
@@ -146,7 +147,7 @@ impl MembershipLease {
     }
 
     pub fn valid_slots(slots: &[String], vnodes: u32) -> bool {
-        if slots.is_empty() || slots.len() > 4096 || vnodes == 0 || vnodes > 65536 {
+        if slots.is_empty() || slots.len() > MAX_ROSTER_SLOTS || vnodes == 0 || vnodes > 65536 {
             return false;
         }
         let mut seen = BTreeSet::new();
@@ -165,13 +166,15 @@ impl MembershipLease {
     }
 
     pub fn build_ring(roster: &Roster) -> Arc<ConsistentHashRing> {
-        let mut ring = ConsistentHashRing::new(roster.vnodes as i32);
-        for (i, slot) in roster.slots.iter().enumerate() {
-            if Self::parse_endpoint(slot).is_some() {
-                ring.add_node((i + 1) as i32);
-            }
-        }
-        Arc::new(ring)
+        let active_nodes = roster
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| Self::parse_endpoint(slot).map(|_| (i + 1) as i32));
+        Arc::new(ConsistentHashRing::from_nodes(
+            roster.vnodes as i32,
+            active_nodes,
+        ))
     }
 
     pub fn read(&self) -> SptagResult<(Roster, Vec<u8>)> {
@@ -194,7 +197,7 @@ impl MembershipLease {
         let active_u8: u8 = it.next().ok_or(ErrorCode::Fail)?.parse().map_err(|_| ErrorCode::Fail)?;
         let vnodes: u32 = it.next().ok_or(ErrorCode::Fail)?.parse().map_err(|_| ErrorCode::Fail)?;
         let n: usize = it.next().ok_or(ErrorCode::Fail)?.parse().map_err(|_| ErrorCode::Fail)?;
-        if epoch == 0 || n > 4096 {
+        if epoch == 0 || n > MAX_ROSTER_SLOTS {
             return Err(ErrorCode::Fail);
         }
         let mut slots = Vec::with_capacity(n);
@@ -203,7 +206,7 @@ impl MembershipLease {
             slots.push(if tok == "-" { String::new() } else { tok.to_string() });
         }
         let prev_n: usize = it.next().ok_or(ErrorCode::Fail)?.parse().map_err(|_| ErrorCode::Fail)?;
-        if prev_n > 4096 {
+        if prev_n > MAX_ROSTER_SLOTS {
             return Err(ErrorCode::Fail);
         }
         let mut prev_slots = Vec::with_capacity(prev_n);
@@ -386,6 +389,34 @@ impl MembershipLease {
         Self::decode_lease(&raw, slot).ok_or(ErrorCode::Fail)
     }
 
+    pub fn read_slot_leases_batch(
+        &self,
+        epoch: u32,
+        slots: &[u32],
+    ) -> SptagResult<Vec<Option<SlotLease>>> {
+        if slots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(slots.len());
+        for chunk in slots.chunks(1024) {
+            let keys: Vec<String> = chunk.iter().map(|&s| Self::lease_key(epoch, s)).collect();
+            let raws = self.db.multi_get_str(&keys, CONTROL_TIMEOUT)?;
+            if raws.len() != chunk.len() {
+                return Err(ErrorCode::DiskIOFail);
+            }
+            for (&slot, raw_opt) in chunk.iter().zip(raws) {
+                match raw_opt {
+                    None => out.push(None),
+                    Some(bytes) => {
+                        let parsed = Self::decode_lease(&bytes, slot).ok_or(ErrorCode::Fail)?;
+                        out.push(Some(parsed));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn wait_and_activate_epoch(&self, target_epoch: u32, deadline: Instant) -> SptagResult<()> {
         self.activate(target_epoch, deadline, false)
     }
@@ -441,49 +472,57 @@ impl MembershipLease {
 
             let mut all_safe = true;
             let now = Instant::now();
-            for w in &mut watched {
-                if w.safe {
-                    continue;
-                }
-                match self.read_slot_lease(target_epoch - 1, w.slot) {
-                    Ok(lease) if lease.surrendered => {
-                        w.safe = true;
-                    }
-                    Err(ErrorCode::KeyNotFound) => {
-                        if !w.initialized {
-                            w.initialized = true;
-                            w.last_seq = 0;
-                            w.quiet_since = now;
-                            all_safe = false;
-                        } else if now.duration_since(w.quiet_since) >= expiry_wait {
-                            if let Some(ep) = r.prev_slots.get((w.slot - 1) as usize) {
-                                if !ep.is_empty() {
-                                    self.surrender_slot_lease(target_epoch - 1, w.slot, ep)?;
+            let pending_indices: Vec<usize> = watched
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, w)| (!w.safe).then_some(idx))
+                .collect();
+            if !pending_indices.is_empty() {
+                let pending_slots: Vec<u32> =
+                    pending_indices.iter().map(|&idx| watched[idx].slot).collect();
+                let batch_leases =
+                    self.read_slot_leases_batch(target_epoch - 1, &pending_slots)?;
+                for (idx, lease_opt) in pending_indices.into_iter().zip(batch_leases) {
+                    let w = &mut watched[idx];
+                    match lease_opt {
+                        Some(lease) if lease.surrendered => {
+                            w.safe = true;
+                        }
+                        None => {
+                            if !w.initialized {
+                                w.initialized = true;
+                                w.last_seq = 0;
+                                w.quiet_since = now;
+                                all_safe = false;
+                            } else if now.duration_since(w.quiet_since) >= expiry_wait {
+                                if let Some(ep) = r.prev_slots.get((w.slot - 1) as usize) {
+                                    if !ep.is_empty() {
+                                        self.surrender_slot_lease(target_epoch - 1, w.slot, ep)?;
+                                    }
                                 }
+                                w.safe = true;
+                            } else {
+                                all_safe = false;
                             }
-                            w.safe = true;
-                        } else {
-                            all_safe = false;
+                        }
+                        Some(lease) => {
+                            if !w.initialized || lease.seq != w.last_seq {
+                                w.initialized = true;
+                                w.last_seq = lease.seq;
+                                w.quiet_since = now;
+                                all_safe = false;
+                            } else if now.duration_since(w.quiet_since) >= expiry_wait {
+                                self.surrender_slot_lease(
+                                    target_epoch - 1,
+                                    w.slot,
+                                    &lease.endpoint,
+                                )?;
+                                w.safe = true;
+                            } else {
+                                all_safe = false;
+                            }
                         }
                     }
-                    Ok(lease) => {
-                        if !w.initialized || lease.seq != w.last_seq {
-                            w.initialized = true;
-                            w.last_seq = lease.seq;
-                            w.quiet_since = now;
-                            all_safe = false;
-                        } else if now.duration_since(w.quiet_since) >= expiry_wait {
-                            self.surrender_slot_lease(
-                                target_epoch - 1,
-                                w.slot,
-                                &lease.endpoint,
-                            )?;
-                            w.safe = true;
-                        } else {
-                            all_safe = false;
-                        }
-                    }
-                    Err(e) => return Err(e),
                 }
             }
 

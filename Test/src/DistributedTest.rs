@@ -2222,4 +2222,79 @@ fn test_unified_sharded_fenced_postings_and_sharded_version_map() {
     assert!(!svm.delete(51));
 }
 
+#[test]
+fn test_thousand_node_roster_ring_and_headsync_batch_scale() {
+    let db = Arc::new(MemoryKV::new());
+    let cfg = MembershipLeaseConfig {
+        lease_ttl: Duration::from_millis(200),
+        guard_band: Duration::from_millis(40),
+        renew_interval: Duration::from_millis(50),
+        max_write_rpc_deadline: Duration::from_millis(100),
+    };
+    let auth = Arc::new(MembershipLease::with_config(db.clone(), cfg));
+
+    // 1. 1,024-node roster bootstrap, ring parity (`from_nodes` vs `add_node`), and batched handover.
+    let slots_1024: Vec<String> = (1..=1024)
+        .map(|i| MembershipLease::format_endpoint(&format!("10.0.{}.{}", i / 256, i % 256), "28804"))
+        .collect();
+    assert!(MembershipLease::valid_slots(&slots_1024, 64));
+    auth.bootstrap(&slots_1024, 64).unwrap();
+    let (r1, _) = auth.read().unwrap();
+    assert_eq!(r1.slots.len(), 1024);
+
+    let fast_ring = MembershipLease::build_ring(&r1);
+    assert_eq!(fast_ring.node_count(), 1024);
+
+    // Verify `from_nodes` produces identical owners to incremental `add_node` + `remove_node`.
+    let mut inc_ring = ConsistentHashRing::new(64);
+    for n in 1..=32 {
+        inc_ring.add_node(n);
+    }
+    let batch_ring = ConsistentHashRing::from_nodes(64, 1..=32);
+    for hid in 0..2000 {
+        assert_eq!(inc_ring.get_owner(hid), batch_ring.get_owner(hid));
+    }
+    inc_ring.remove_node(17);
+    let batch_minus = ConsistentHashRing::from_nodes(64, (1..=32).filter(|&x| x != 17));
+    for hid in 0..2000 {
+        assert_eq!(inc_ring.get_owner(hid), batch_minus.get_owner(hid));
+    }
+
+    // Surrender 1,020 slots and leave 4 missing to expire via batched `read_slot_leases_batch` handover!
+    for slot in 1..=1020u32 {
+        auth.surrender_slot_lease(1, slot, &slots_1024[(slot - 1) as usize])
+            .unwrap();
+    }
+    let mut slots_1025 = slots_1024.clone();
+    slots_1025.push(MembershipLease::format_endpoint("10.0.9.1", "28804"));
+    auth.authorize(1, &slots_1025, 64).unwrap();
+    auth.wait_and_activate_epoch(2, Instant::now() + Duration::from_secs(3))
+        .unwrap();
+    let (r2, _) = auth.read().unwrap();
+    assert!(r2.active && r2.epoch == 2 && r2.slots.len() == 1025);
+    assert_eq!(
+        auth.read_slot_leases_batch(1, &[1, 512, 1024]).unwrap().len(),
+        3
+    );
+
+    // 2. 1,024-shard `HeadSyncLog::read_base_cut` and `catch_up` via batched `multi_get_str`.
+    let hs = HeadSyncLog::new(db.clone(), 0, 500);
+    let mut evt = vec![HeadSyncEntry {
+        op: HeadSyncOp::Add,
+        head_vid: 42,
+        head_vector: vec![7u8; 16],
+        layer: 0,
+        shard: 777,
+        event_id: "scale1k-evt-1".to_string(),
+    }];
+    assert_eq!(hs.append(777, &mut evt), 1);
+    let (cut, entries) = hs.read_base_cut(1024).unwrap();
+    assert_eq!(cut.len(), 1024);
+    assert_eq!(cut.get(&777), Some(&1));
+    assert_eq!(cut.get(&0), Some(&0));
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].entry.head_vid, 42);
+}
+
+
 

@@ -1093,6 +1093,17 @@ impl Tikv for StoreTikvSvc {
     ) -> Result<Response<kvrpcpb::RawCoprocessorResponse>, Status> {
         Err(Status::unimplemented("raw_coprocessor unused"))
     }
+
+    type BatchCommandsStream = tokio_stream::wrappers::UnboundedReceiverStream<
+        Result<sptag::Core::SPANN::kvproto::tikvpb::BatchCommandsResponse, Status>,
+    >;
+
+    async fn batch_commands(
+        &self,
+        _req: Request<tonic::Streaming<sptag::Core::SPANN::kvproto::tikvpb::BatchCommandsRequest>>,
+    ) -> Result<Response<Self::BatchCommandsStream>, Status> {
+        Err(Status::unimplemented("mini mock uses unary fallback"))
+    }
 }
 
 struct Running3RegionTikvCluster {

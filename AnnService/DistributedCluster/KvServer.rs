@@ -354,6 +354,7 @@ impl Pd for PdService {
     }
 }
 
+#[derive(Clone)]
 struct TikvService {
     state: Arc<SharedKvState>,
 }
@@ -684,6 +685,123 @@ impl Tikv for TikvService {
         _req: Request<kvrpcpb::RawCoprocessorRequest>,
     ) -> Result<Response<kvrpcpb::RawCoprocessorResponse>, Status> {
         Err(Status::unimplemented("raw_coprocessor not supported"))
+    }
+
+    type BatchCommandsStream = tokio_stream::wrappers::UnboundedReceiverStream<
+        Result<crate::Core::SPANN::kvproto::tikvpb::BatchCommandsResponse, Status>,
+    >;
+
+    async fn batch_commands(
+        &self,
+        req: Request<tonic::Streaming<crate::Core::SPANN::kvproto::tikvpb::BatchCommandsRequest>>,
+    ) -> Result<Response<Self::BatchCommandsStream>, Status> {
+        use crate::Core::SPANN::kvproto::tikvpb::{
+            batch_commands_request::request::Cmd as ReqCmd,
+            batch_commands_response::{response::Cmd as RespCmd, Response as SubResp},
+            BatchCommandsEmptyResponse, BatchCommandsResponse,
+        };
+        let mut stream = req.into_inner();
+        let svc = self.clone();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok(Some(batch_req)) = stream.message().await {
+                let mut responses = Vec::with_capacity(batch_req.requests.len());
+                let mut out_ids = Vec::with_capacity(batch_req.request_ids.len());
+                for (sub_req, req_id) in batch_req
+                    .requests
+                    .into_iter()
+                    .zip(batch_req.request_ids.into_iter())
+                {
+                    let resp_cmd = match sub_req.cmd {
+                        Some(ReqCmd::RawGet(r)) => match svc.raw_get(Request::new(r)).await {
+                            Ok(v) => Some(RespCmd::RawGet(v.into_inner())),
+                            Err(st) => {
+                                let _ = tx.send(Err(st));
+                                return;
+                            }
+                        },
+                        Some(ReqCmd::RawBatchGet(r)) => {
+                            match svc.raw_batch_get(Request::new(r)).await {
+                                Ok(v) => Some(RespCmd::RawBatchGet(v.into_inner())),
+                                Err(st) => {
+                                    let _ = tx.send(Err(st));
+                                    return;
+                                }
+                            }
+                        }
+                        Some(ReqCmd::RawPut(r)) => match svc.raw_put(Request::new(r)).await {
+                            Ok(v) => Some(RespCmd::RawPut(v.into_inner())),
+                            Err(st) => {
+                                let _ = tx.send(Err(st));
+                                return;
+                            }
+                        },
+                        Some(ReqCmd::RawBatchPut(r)) => {
+                            match svc.raw_batch_put(Request::new(r)).await {
+                                Ok(v) => Some(RespCmd::RawBatchPut(v.into_inner())),
+                                Err(st) => {
+                                    let _ = tx.send(Err(st));
+                                    return;
+                                }
+                            }
+                        }
+                        Some(ReqCmd::RawDelete(r)) => match svc.raw_delete(Request::new(r)).await {
+                            Ok(v) => Some(RespCmd::RawDelete(v.into_inner())),
+                            Err(st) => {
+                                let _ = tx.send(Err(st));
+                                return;
+                            }
+                        },
+                        Some(ReqCmd::RawBatchDelete(r)) => {
+                            match svc.raw_batch_delete(Request::new(r)).await {
+                                Ok(v) => Some(RespCmd::RawBatchDelete(v.into_inner())),
+                                Err(st) => {
+                                    let _ = tx.send(Err(st));
+                                    return;
+                                }
+                            }
+                        }
+                        Some(ReqCmd::RawScan(r)) => match svc.raw_scan(Request::new(r)).await {
+                            Ok(v) => Some(RespCmd::RawScan(v.into_inner())),
+                            Err(st) => {
+                                let _ = tx.send(Err(st));
+                                return;
+                            }
+                        },
+                        Some(ReqCmd::RawDeleteRange(r)) => {
+                            match svc.raw_delete_range(Request::new(r)).await {
+                                Ok(v) => Some(RespCmd::RawDeleteRange(v.into_inner())),
+                                Err(st) => {
+                                    let _ = tx.send(Err(st));
+                                    return;
+                                }
+                            }
+                        }
+                        Some(ReqCmd::Empty(e)) => Some(RespCmd::Empty(BatchCommandsEmptyResponse {
+                            test_id: e.test_id,
+                        })),
+                        _ => None,
+                    };
+                    responses.push(SubResp { cmd: resp_cmd });
+                    out_ids.push(req_id);
+                }
+                if tx
+                    .send(Ok(BatchCommandsResponse {
+                        responses,
+                        request_ids: out_ids,
+                        transport_layer_load: 0,
+                        tikv_send_time_ns: 0,
+                        graceful_reconnect: false,
+                    }))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Ok(Response::new(
+            tokio_stream::wrappers::UnboundedReceiverStream::new(rx),
+        ))
     }
 }
 

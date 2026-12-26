@@ -512,7 +512,7 @@ impl SocketServer {
             #[cfg(unix)]
             let _ = socket.set_reuseaddr(true);
             socket.bind(bind_addr).map_err(|_| ErrorCode::Fail)?;
-            let lis = socket.listen(1024).map_err(|_| ErrorCode::Fail)?;
+            let lis = socket.listen(4096).map_err(|_| ErrorCode::Fail)?;
             let laddr = lis.local_addr().map_err(|_| ErrorCode::Fail)?;
             (lis, laddr)
         };

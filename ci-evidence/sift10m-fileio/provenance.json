@@ -1,11 +1,11 @@
 {
   "schema_version": 2,
   "comparison_mode": "same-host-base-vs-pr",
-  "recorded_at_utc": "2026-12-26T03:57:23Z",
+  "recorded_at_utc": "2026-12-26T09:59:38Z",
   "base_commit": "a405288ce5ffbb9fbfd38d29746c4acc5d3793eb",
   "base_source_tree_sha256": "35adbfe0a1782ae9b31fd305cbf56338174e233b327799e0f77b0911e25ae41f",
-  "base_binary_sha256": "8f85f6b6f57b45c0494857719cdeeab74ed3d4cf3d2e56d3829f4c7b31a203cd",
-  "source_tree_sha256": "081cabe91ab118f2f8f2fcb0ceb2961c032c79cbf0bdd753f2fdfb7218c7b6f3",
+  "base_binary_sha256": "222d8f50b6a931c280c1bd0fcda1212df46774cf655f3a5b881bae950eca58b5",
+  "source_tree_sha256": "4efabe39aa5b160ee8f210fb71957182e85eec03ee949953bd8ab7fd6d964a34",
   "engine_paths": [
     "AnnService",
     "Cargo.toml",
@@ -27,8 +27,8 @@
     "logical_cpus": 128,
     "ram_gib": 125.5
   },
-  "binary_sha256": "c16d7ce43fa45603145cf086a3620b66c7820a2f7e017ae359d2ddcf5c9ae77d",
-  "count_checker_sha256": "ee997fdc7ca68f415a590b62756d0888f903549b978c02af957b80e85479ff5b",
+  "binary_sha256": "1c2f07200236554f2d76c084c57e19a4d9805ce44ac3ad628cf94f6f9ed30d92",
+  "count_checker_sha256": "ead4eba128d3897ed4ff7be96b1912079c5cabc792ad1d7bf7b8c4e1f014920e",
   "input_checksums": {
     "native_base_sha256": "3f92342f582ebe3aa50751be105791e11894c4caac5b9d3321999457c56b054d",
     "native_queries_sha256": "eca755831fc9a8004e14886df48b81109a8ed3bfc6b632509c93c0460a30d552",

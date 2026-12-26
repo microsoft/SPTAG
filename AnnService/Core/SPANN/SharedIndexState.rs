@@ -1095,15 +1095,15 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
         if local_id < 0 {
             return None;
         }
-        let top = self.top_index.read().clone()?;
-        top.get_sample_bytes(local_id)
+        let top_guard = self.top_index.load();
+        top_guard.as_ref()?.get_sample_bytes(local_id)
     }
 
     fn contain_sample_in_layer(&self, vid: SizeType, layer: usize) -> bool {
         if vid < 0 {
             return false;
         }
-        let searchers = self.extra_searchers.read();
+        let searchers = self.extra_searchers.load();
         if layer < searchers.len() {
             return searchers[layer].contain_sample(vid);
         }
@@ -1112,7 +1112,7 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
             return false;
         };
         self.top_index
-            .read()
+            .load()
             .as_ref()
             .is_some_and(|top| top.contain_sample(local_id))
     }

@@ -634,11 +634,11 @@ impl FramedHttpStream {
     }
 }
 
-async fn write_http_response(
+async fn write_http_bytes(
     conn: &mut FramedHttpStream,
     status_line: &str,
     content_type: &str,
-    body: &str,
+    body: &[u8],
 ) {
     let conn_hdr = if conn.keep_alive {
         "keep-alive"
@@ -649,7 +649,7 @@ async fn write_http_response(
         "{status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
         body.len()
     );
-    if conn.write_raw_frame(&head, body.as_bytes()).await.is_err() {
+    if conn.write_raw_frame(&head, body).await.is_err() {
         conn.should_close = true;
         return;
     }
@@ -659,13 +659,23 @@ async fn write_http_response(
     }
 }
 
-async fn write_http_json(
+async fn write_http_response(
     conn: &mut FramedHttpStream,
     status_line: &str,
-    val: &serde_json::Value,
+    content_type: &str,
+    body: &str,
 ) {
-    let body = serde_json::to_string(val).unwrap_or_else(|_| "{}".to_string()) + "\n";
-    write_http_response(conn, status_line, "application/json", &body).await;
+    write_http_bytes(conn, status_line, content_type, body.as_bytes()).await;
+}
+
+async fn write_http_json<T: serde::Serialize + ?Sized>(
+    conn: &mut FramedHttpStream,
+    status_line: &str,
+    val: &T,
+) {
+    let mut body = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
+    body.push(b'\n');
+    write_http_bytes(conn, status_line, "application/json", &body).await;
 }
 
 #[derive(Default)]
@@ -705,33 +715,92 @@ struct ForwardDeletePayload {
     vid: SizeType,
 }
 
-impl UpstreamHttpPool {
-    fn inflight_count(&self, endpoint: &str) -> usize {
-        self.inflight
-            .get(endpoint)
-            .map(|c| c.load(Ordering::Relaxed))
-            .unwrap_or(0)
-    }
+#[derive(Clone)]
+struct ActiveWorkerSlot {
+    slot_idx: usize,
+    endpoint: String,
+    inflight: Arc<AtomicUsize>,
+}
 
-    fn enter_inflight(&self, endpoint: &str) -> Arc<AtomicUsize> {
+struct CachedActiveWorkers {
+    ring_epoch: u32,
+    http_gen: u64,
+    slots: Arc<Vec<ActiveWorkerSlot>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SearchHitWire {
+    vid: SizeType,
+    dist: f32,
+}
+
+#[derive(serde::Serialize)]
+struct WorkerSearchOkWire<'a> {
+    status: &'static str,
+    worker: i32,
+    results: &'a [SearchHitWire],
+}
+
+#[derive(serde::Deserialize)]
+struct UpstreamSearchOkWire {
+    status: String,
+    #[serde(default)]
+    worker: Option<i32>,
+    results: Vec<SearchHitWire>,
+    #[serde(default)]
+    code: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct DispatcherSearchOkWire {
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker: Option<i32>,
+    results: Vec<SearchHitWire>,
+    routed_worker: usize,
+    epoch: u32,
+    failover: bool,
+}
+
+#[derive(serde::Serialize)]
+struct WorkerInsertOkWire<'a> {
+    status: &'static str,
+    outcome: &'static str,
+    worker: i32,
+    grant_epoch: u32,
+    vids: &'a [SizeType],
+}
+
+#[derive(serde::Serialize)]
+struct WorkerDeleteOkWire {
+    status: &'static str,
+    outcome: &'static str,
+    vid: SizeType,
+}
+
+impl UpstreamHttpPool {
+    fn counter_for(&self, endpoint: &str) -> Arc<AtomicUsize> {
         if let Some(c) = self.inflight.get(endpoint) {
-            let arc = Arc::clone(c.value());
-            arc.fetch_add(1, Ordering::Relaxed);
-            return arc;
+            return Arc::clone(c.value());
         }
-        let arc = Arc::clone(
+        Arc::clone(
             self.inflight
                 .entry(endpoint.to_string())
                 .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
                 .value(),
-        );
+        )
+    }
+
+    fn enter_inflight(&self, endpoint: &str) -> Arc<AtomicUsize> {
+        let arc = self.counter_for(endpoint);
         arc.fetch_add(1, Ordering::Relaxed);
         arc
     }
 
-    fn select_least_loaded(
+    /// O(1) bounded Power-of-K least-inflight selection scaling cleanly from 2 to 10,000+ workers.
+    fn select_least_loaded_slots(
         &self,
-        active: &[(usize, String)],
+        active: &[ActiveWorkerSlot],
         rr_cursor: &AtomicUsize,
         count: usize,
     ) -> Vec<(usize, String)> {
@@ -739,21 +808,45 @@ impl UpstreamHttpPool {
             return Vec::new();
         }
         let n = active.len();
+        let take_n = count.min(n);
         let start = rr_cursor.fetch_add(1, Ordering::Relaxed) % n;
         if n == 1 {
-            return vec![active[0].clone()];
+            return vec![(active[0].slot_idx, active[0].endpoint.clone())];
         }
-        let mut ranked: Vec<(usize, usize, usize)> = (0..n)
+        let sample_k = if n <= 16 {
+            n
+        } else {
+            (take_n.saturating_mul(2)).max(8).min(n)
+        };
+        if take_n == 1 {
+            let mut best_idx = start;
+            let mut best_load = active[start].inflight.load(Ordering::Relaxed);
+            if best_load > 0 {
+                for i in 1..sample_k {
+                    let idx = (start + i) % n;
+                    let load = active[idx].inflight.load(Ordering::Relaxed);
+                    if load < best_load {
+                        best_load = load;
+                        best_idx = idx;
+                        if load == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            return vec![(active[best_idx].slot_idx, active[best_idx].endpoint.clone())];
+        }
+        let mut ranked: Vec<(usize, usize, usize)> = (0..sample_k)
             .map(|i| {
                 let idx = (start + i) % n;
-                (self.inflight_count(&active[idx].1), i, idx)
+                (active[idx].inflight.load(Ordering::Relaxed), i, idx)
             })
             .collect();
         ranked.sort_unstable_by_key(|&(load, rr_order, _)| (load, rr_order));
         ranked
             .into_iter()
-            .take(count.min(n))
-            .map(|(_, _, idx)| active[idx].clone())
+            .take(take_n)
+            .map(|(_, _, idx)| (active[idx].slot_idx, active[idx].endpoint.clone()))
             .collect()
     }
 
@@ -828,6 +921,76 @@ impl UpstreamHttpPool {
                 self.checkin(endpoint, conn);
             }
             Ok((code, reply))
+        };
+
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(res) => res,
+            Err(_) => Err("timeout"),
+        }
+    }
+
+    async fn post_search_fast(
+        &self,
+        endpoint: &str,
+        body: &[u8],
+        k: usize,
+        timeout: Duration,
+    ) -> Result<Result<UpstreamSearchOkWire, (u16, serde_json::Value)>, &'static str> {
+        let req_head = format!(
+            "POST /v1/search HTTP/1.1\r\nHost: {endpoint}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+            body.len()
+        );
+        let counter = self.enter_inflight(endpoint);
+        struct InflightGuard(Arc<AtomicUsize>);
+        impl Drop for InflightGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let _ig = InflightGuard(counter);
+
+        let fut = async {
+            let mut conn = match self.checkout(endpoint) {
+                Some(c) => c,
+                None => FramedHttpStream::connect(endpoint).await?,
+            };
+            conn.write_raw_frame(&req_head, body)
+                .await
+                .map_err(|_| "unavailable")?;
+            let (code, resp_body, peer_ka) = conn.read_response().await?;
+            if code == 200 {
+                let parsed: UpstreamSearchOkWire =
+                    serde_json::from_slice(&resp_body).map_err(|_| "protocol_error")?;
+                if parsed.status != "ok"
+                    || parsed.code.is_some()
+                    || parsed.results.len() > k
+                    || !parsed
+                        .results
+                        .iter()
+                        .all(|h| h.vid >= 0 && h.dist.is_finite())
+                {
+                    return Err("protocol_error");
+                }
+                if peer_ka {
+                    self.checkin(endpoint, conn);
+                }
+                Ok(Ok(parsed))
+            } else {
+                let reply: serde_json::Value =
+                    serde_json::from_slice(&resp_body).map_err(|_| "protocol_error")?;
+                if !valid_worker_reply_expect(
+                    "/v1/search",
+                    ReplyExpect::Search { k: k as u64 },
+                    code,
+                    &reply,
+                ) {
+                    return Err("protocol_error");
+                }
+                if peer_ka {
+                    self.checkin(endpoint, conn);
+                }
+                Ok(Err((code, reply)))
+            }
         };
 
         match tokio::time::timeout(timeout, fut).await {
@@ -1628,7 +1791,17 @@ pub fn run_with_stop_signal(
                     let (r, _) = auth
                         .read()
                         .map_err(|e| format!("Failed reading roster: {e:?}"))?;
-                    let mut slot_json = Vec::new();
+                    let non_empty_slots: Vec<u32> = r
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, ep)| (!ep.is_empty()).then_some((i + 1) as u32))
+                        .collect();
+                    let batch_leases = auth
+                        .read_slot_leases_batch(r.epoch, &non_empty_slots)
+                        .unwrap_or_else(|_| vec![None; non_empty_slots.len()]);
+                    let mut lease_iter = batch_leases.into_iter();
+                    let mut slot_json = Vec::with_capacity(r.slots.len());
                     for (i, ep) in r.slots.iter().enumerate() {
                         let slot_no = (i + 1) as u32;
                         let lease_info = if ep.is_empty() {
@@ -1638,14 +1811,14 @@ pub fn run_with_stop_signal(
                                 "lease": null,
                             })
                         } else {
-                            match auth.read_slot_lease(r.epoch, slot_no) {
-                                Ok(l) => serde_json::json!({
+                            match lease_iter.next().flatten() {
+                                Some(l) => serde_json::json!({
                                     "slot": slot_no,
                                     "endpoint": ep,
                                     "seq": l.seq,
                                     "surrendered": l.surrendered,
                                 }),
-                                Err(_) => serde_json::json!({
+                                None => serde_json::json!({
                                     "slot": slot_no,
                                     "endpoint": ep,
                                     "lease": null,
@@ -1743,6 +1916,12 @@ pub fn run_with_stop_signal(
                 None => Vec::new(),
             };
             let worker_http_table = Arc::new(parking_lot::RwLock::new(initial_http_eps));
+            let worker_http_gen = Arc::new(std::sync::atomic::AtomicU64::new(1));
+            let active_cache = Arc::new(parking_lot::RwLock::new(CachedActiveWorkers {
+                ring_epoch: 0,
+                http_gen: 0,
+                slots: Arc::new(Vec::new()),
+            }));
 
             let db = connect_control_io(&pd, &prefix)?;
             let cfg = MembershipLeaseConfig {
@@ -1784,6 +1963,8 @@ pub fn run_with_stop_signal(
                 let d_ref = Arc::clone(&disp);
                 let auth_ref = Arc::clone(&auth);
                 let whttp_ref = Arc::clone(&worker_http_table);
+                let wgen_ref = Arc::clone(&worker_http_gen);
+                let acache_ref = Arc::clone(&active_cache);
                 let rr_ref = Arc::clone(&rr_cursor);
                 let pool_ref = Arc::clone(&upstream_pool);
                 let stop_ref = Arc::clone(&http_stop);
@@ -1799,6 +1980,8 @@ pub fn run_with_stop_signal(
                         let d = Arc::clone(&d_ref);
                         let auth_c = Arc::clone(&auth_ref);
                         let whttp = Arc::clone(&whttp_ref);
+                        let wgen = Arc::clone(&wgen_ref);
+                        let acache = Arc::clone(&acache_ref);
                         let rr = Arc::clone(&rr_ref);
                         let pool = Arc::clone(&pool_ref);
                         let conn_stop = Arc::clone(&stop_ref);
@@ -1832,16 +2015,34 @@ pub fn run_with_stop_signal(
                                         return;
                                     }
 
-                            let active_worker_slots = || -> Vec<(usize, String)> {
-                                let eps = whttp.read().clone();
-                                let ring = d.hash_ring();
-                                let mut out = Vec::new();
-                                for (idx, ep) in eps.into_iter().enumerate() {
-                                    if !ep.is_empty() && ring.has_node((idx + 1) as i32) {
-                                        out.push((idx, ep));
+                            let active_worker_slots = || -> Arc<Vec<ActiveWorkerSlot>> {
+                                let cur_ep = d.current_ring_version();
+                                let cur_gen = wgen.load(Ordering::Acquire);
+                                {
+                                    let cg = acache.read();
+                                    if cg.ring_epoch == cur_ep && cg.http_gen == cur_gen && cur_gen != 0 {
+                                        return Arc::clone(&cg.slots);
                                     }
                                 }
-                                out
+                                let eps = whttp.read();
+                                let ring = d.hash_ring();
+                                let mut built = Vec::with_capacity(eps.len());
+                                for (idx, ep) in eps.iter().enumerate() {
+                                    if !ep.is_empty() && ring.has_node((idx + 1) as i32) {
+                                        built.push(ActiveWorkerSlot {
+                                            slot_idx: idx,
+                                            endpoint: ep.clone(),
+                                            inflight: pool.counter_for(ep),
+                                        });
+                                    }
+                                }
+                                drop(eps);
+                                let arc_slots = Arc::new(built);
+                                let mut wg = acache.write();
+                                wg.ring_epoch = cur_ep;
+                                wg.http_gen = cur_gen;
+                                wg.slots = Arc::clone(&arc_slots);
+                                arc_slots
                             };
 
                             match (method.as_str(), path.as_str()) {
@@ -1973,32 +2174,66 @@ pub fn run_with_stop_signal(
                                         return;
                                     }
                                     let target_ep = req.expected_epoch + 1;
-                                    for (slot, ep) in eps_snap.iter().enumerate().filter(|(_, s)| !s.is_empty()) {
-                                        loop {
-                                            if Instant::now() >= deadline {
-                                                write_http_json(&mut stream, "HTTP/1.1 503 Service Unavailable",
-                                                    &serde_json::json!({"status":"error","code":"unavailable","epoch":target_ep,"slot":slot})).await;
+                                    // Probe all active target workers concurrently (bounded at 128 in-flight)
+                                    // so 1,000-worker epoch reconfigurations converge in a single parallel wave.
+                                    let probe_sem = Arc::new(tokio::sync::Semaphore::new(128));
+                                    let mut probe_set = tokio::task::JoinSet::new();
+                                    for (slot, ep) in eps_snap
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, s)| !s.is_empty())
+                                        .map(|(i, s)| (i, s.clone()))
+                                    {
+                                        let sem_c = Arc::clone(&probe_sem);
+                                        probe_set.spawn(async move {
+                                            loop {
+                                                if Instant::now() >= deadline {
+                                                    return Err(slot);
+                                                }
+                                                let _permit = sem_c.acquire().await.ok();
+                                                let ok = matches!(
+                                                    http_get_json(
+                                                        &ep,
+                                                        "/healthz",
+                                                        Duration::from_millis(400),
+                                                    )
+                                                    .await,
+                                                    Ok((200, ref j))
+                                                        if j.get("grant_epoch").and_then(|v| v.as_u64())
+                                                            == Some(target_ep as u64)
+                                                            && j["worker_index"].as_u64()
+                                                                == Some(slot as u64)
+                                                );
+                                                drop(_permit);
+                                                if ok {
+                                                    return Ok(());
+                                                }
+                                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                            }
+                                        });
+                                    }
+                                    while let Some(joined) = probe_set.join_next().await {
+                                        match joined {
+                                            Ok(Ok(())) => {}
+                                            Ok(Err(failed_slot)) => {
+                                                probe_set.abort_all();
+                                                write_http_json(
+                                                    &mut stream,
+                                                    "HTTP/1.1 503 Service Unavailable",
+                                                    &serde_json::json!({"status":"error","code":"unavailable","epoch":target_ep,"slot":failed_slot}),
+                                                )
+                                                .await;
                                                 return;
                                             }
-                                            match http_get_json(
-                                                ep,
-                                                "/healthz",
-                                                Duration::from_millis(400),
-                                            )
-                                            .await
-                                            {
-                                                Ok((200, j))
-                                                    if j.get("grant_epoch")
-                                                        .and_then(|v| v.as_u64())
-                                                        == Some(target_ep as u64)
-                                                        && j["worker_index"].as_u64() == Some(slot as u64) =>
-                                                {
-                                                    break;
-                                                }
-                                                _ => {
-                                                    tokio::time::sleep(Duration::from_millis(50))
-                                                        .await;
-                                                }
+                                            Err(_) => {
+                                                probe_set.abort_all();
+                                                write_http_json(
+                                                    &mut stream,
+                                                    "HTTP/1.1 503 Service Unavailable",
+                                                    &serde_json::json!({"status":"error","code":"unavailable","epoch":target_ep}),
+                                                )
+                                                .await;
+                                                return;
                                             }
                                         }
                                     }
@@ -2008,6 +2243,7 @@ pub fn run_with_stop_signal(
                                         return;
                                     }
                                     *whttp.write() = eps_snap;
+                                    wgen.fetch_add(1, Ordering::AcqRel);
                                     write_http_json(
                                         &mut stream,
                                         "HTTP/1.1 200 OK",
@@ -2040,7 +2276,7 @@ pub fn run_with_stop_signal(
 
                                     let candidates: Vec<(usize, String)> =
                                         if let Some(tw) = req.target_worker {
-                                            let eps = whttp.read().clone();
+                                            let eps = whttp.read();
                                             match eps.get(tw).filter(|s| !s.is_empty()) {
                                                 Some(ep) => vec![(tw, ep.clone())],
                                                 None => Vec::new(),
@@ -2048,11 +2284,11 @@ pub fn run_with_stop_signal(
                                         } else {
                                             let active = active_worker_slots();
                                             let count = if req.allow_failover {
-                                                active.len()
+                                                active.len().min(4)
                                             } else {
                                                 1
                                             };
-                                            pool.select_least_loaded(&active, &rr, count)
+                                            pool.select_least_loaded_slots(&active, &rr, count)
                                         };
 
                                     if candidates.is_empty() {
@@ -2077,7 +2313,6 @@ pub fn run_with_stop_signal(
                                         .await;
                                         return;
                                     };
-                                    let expect = ReplyExpect::Search { k: req.k as u64 };
                                     let mut last_status = "HTTP/1.1 503 Service Unavailable";
                                     let mut last_body = serde_json::json!({"status": "error", "code": "unavailable"});
                                     let mut degraded_failover = false;
@@ -2087,30 +2322,32 @@ pub fn run_with_stop_signal(
                                             degraded_failover = true;
                                         }
                                         match pool
-                                            .post_raw_json(
+                                            .post_search_fast(
                                                 ep,
-                                                "/v1/search",
                                                 &forward_bytes,
-                                                expect,
+                                                req.k,
                                                 per_try_timeout,
                                             )
                                             .await
                                         {
-                                            Ok((200, mut val)) => {
-                                                val["routed_worker"] = serde_json::json!(widx);
-                                                val["epoch"] =
-                                                    serde_json::json!(d.current_ring_version());
-                                                val["failover"] =
-                                                    serde_json::json!(degraded_failover);
+                                            Ok(Ok(ok_wire)) => {
+                                                let out = DispatcherSearchOkWire {
+                                                    status: "ok",
+                                                    worker: ok_wire.worker,
+                                                    results: ok_wire.results,
+                                                    routed_worker: *widx,
+                                                    epoch: d.current_ring_version(),
+                                                    failover: degraded_failover,
+                                                };
                                                 write_http_json(
                                                     &mut stream,
                                                     "HTTP/1.1 200 OK",
-                                                    &val,
+                                                    &out,
                                                 )
                                                 .await;
                                                 return;
                                             }
-                                            Ok((code, mut val)) => {
+                                            Ok(Err((code, mut val))) => {
                                                 val["routed_worker"] = serde_json::json!(widx);
                                                 // Storage / dimension errors affect shared backend or caller input; do not mask them!
                                                 let err_code = val
@@ -2170,7 +2407,7 @@ pub fn run_with_stop_signal(
 
                                     let candidates: Vec<(usize, String)> =
                                         if let Some(tw) = req.target_worker {
-                                            let eps = whttp.read().clone();
+                                            let eps = whttp.read();
                                             match eps.get(tw).filter(|s| !s.is_empty()) {
                                                 Some(ep) => vec![(tw, ep.clone())],
                                                 None => Vec::new(),
@@ -2179,11 +2416,11 @@ pub fn run_with_stop_signal(
                                             let active = active_worker_slots();
                                             // Unkeyed inserts must never be automatically replayed.
                                             let count = if req.allow_failover && idempotent_safe {
-                                                active.len()
+                                                active.len().min(4)
                                             } else {
                                                 1
                                             };
-                                            pool.select_least_loaded(&active, &rr, count)
+                                            pool.select_least_loaded_slots(&active, &rr, count)
                                         };
 
                                     if candidates.is_empty() {
@@ -2297,7 +2534,7 @@ pub fn run_with_stop_signal(
                                         whttp.read().get(target).filter(|s| !s.is_empty()).cloned()
                                     } else {
                                         let active = active_worker_slots();
-                                        pool.select_least_loaded(&active, &rr, 1)
+                                        pool.select_least_loaded_slots(&active, &rr, 1)
                                             .into_iter()
                                             .next()
                                             .map(|(_, ep)| ep)
@@ -2696,20 +2933,18 @@ pub fn run_with_stop_signal(
 
                                     match res {
                                         Ok(hits) => {
-                                            let items: Vec<serde_json::Value> = hits
+                                            let items: Vec<SearchHitWire> = hits
                                                 .into_iter()
-                                                .map(|(vid, dist)| {
-                                                    serde_json::json!({"vid": vid, "dist": dist})
-                                                })
+                                                .map(|(vid, dist)| SearchHitWire { vid, dist })
                                                 .collect();
                                             write_http_json(
                                                 &mut stream,
                                                 "HTTP/1.1 200 OK",
-                                                &serde_json::json!({
-                                                    "status": "ok",
-                                                    "worker": worker_index,
-                                                    "results": items,
-                                                }),
+                                                &WorkerSearchOkWire {
+                                                    status: "ok",
+                                                    worker: worker_index,
+                                                    results: &items,
+                                                },
                                             )
                                             .await;
                                         }
@@ -2794,13 +3029,13 @@ pub fn run_with_stop_signal(
                                             write_http_json(
                                                 &mut stream,
                                                 "HTTP/1.1 200 OK",
-                                                &serde_json::json!({
-                                                    "status": "ok",
-                                                    "outcome": "committed",
-                                                    "worker": worker_index,
-                                                    "grant_epoch": w.grant_epoch(),
-                                                    "vids": vids,
-                                                }),
+                                                &WorkerInsertOkWire {
+                                                    status: "ok",
+                                                    outcome: "committed",
+                                                    worker: worker_index,
+                                                    grant_epoch: w.grant_epoch(),
+                                                    vids: &vids,
+                                                },
                                             )
                                             .await;
                                         }
@@ -2867,7 +3102,11 @@ pub fn run_with_stop_signal(
                                             write_http_json(
                                                 &mut stream,
                                                 "HTTP/1.1 200 OK",
-                                                &serde_json::json!({"status": "ok", "outcome": "committed", "vid": vid}),
+                                                &WorkerDeleteOkWire {
+                                                    status: "ok",
+                                                    outcome: "committed",
+                                                    vid,
+                                                },
                                             )
                                             .await;
                                         }

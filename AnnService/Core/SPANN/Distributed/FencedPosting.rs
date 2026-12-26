@@ -77,7 +77,14 @@ impl MembershipLease {
 
     pub(super) fn fence_pending(&self, epoch: u32) -> SptagResult<()> {
         let prefix = format!("{PENDING}{epoch}/");
-        for (ticket, bytes) in self.db.scan_prefix(&prefix, 0, CONTROL_TIMEOUT)? {
+        let tickets = self.db.scan_prefix(&prefix, 0, CONTROL_TIMEOUT)?;
+        if tickets.is_empty() {
+            return Ok(());
+        }
+        let mut ticket_names = Vec::with_capacity(tickets.len());
+        let mut unique_keys = Vec::new();
+        let mut seen_keys = std::collections::HashSet::new();
+        for (ticket, bytes) in tickets {
             let text = std::str::from_utf8(&bytes).map_err(|_| ErrorCode::DiskIOFail)?;
             let mut any_key = false;
             for key in text.split('\n').filter(|s| !s.is_empty()) {
@@ -85,22 +92,46 @@ impl MembershipLease {
                 if !is_valid_posting_record_key(key) {
                     return Err(ErrorCode::DiskIOFail);
                 }
-                let raw = self.db.get_str(key, CONTROL_TIMEOUT)?;
-                let (tag, payload) = decode(raw.as_deref())?;
-                // A failed comparison means another commit already invalidated the
-                // previous generation. Neither tombstones nor cold markers are erased.
-                self.db.compare_and_swap(
-                    key,
-                    &encode(tag, payload),
-                    raw.is_none(),
-                    raw.as_deref().unwrap_or_default(),
-                    CONTROL_TIMEOUT,
-                )?;
+                if seen_keys.insert(key.to_string()) {
+                    unique_keys.push(key.to_string());
+                }
             }
             if !any_key {
                 return Err(ErrorCode::DiskIOFail);
             }
-            self.db.delete_str(&ticket, CONTROL_TIMEOUT)?;
+            ticket_names.push(ticket);
+        }
+
+        for chunk in unique_keys.chunks(1024) {
+            let raws = self.db.multi_get_str(chunk, CONTROL_TIMEOUT)?;
+            if raws.len() != chunk.len() {
+                return Err(ErrorCode::DiskIOFail);
+            }
+            let mut next_vals = Vec::with_capacity(chunk.len());
+            let mut not_exist = Vec::with_capacity(chunk.len());
+            let mut prev_vals = Vec::with_capacity(chunk.len());
+            for raw in raws {
+                let (tag, payload) = decode(raw.as_deref())?;
+                next_vals.push(encode(tag, payload));
+                not_exist.push(raw.is_none());
+                prev_vals.push(raw.unwrap_or_default());
+            }
+            // A failed comparison means another commit already invalidated the
+            // previous generation. Neither tombstones nor cold markers are erased.
+            let cas_res = self.db.multi_compare_and_swap(
+                chunk,
+                &next_vals,
+                &not_exist,
+                &prev_vals,
+                CONTROL_TIMEOUT,
+            )?;
+            if cas_res.len() != chunk.len() {
+                return Err(ErrorCode::DiskIOFail);
+            }
+        }
+
+        for chunk in ticket_names.chunks(1024) {
+            self.db.multi_delete_str(chunk, CONTROL_TIMEOUT)?;
         }
         Ok(())
     }

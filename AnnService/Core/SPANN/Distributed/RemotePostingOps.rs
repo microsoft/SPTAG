@@ -12,17 +12,17 @@ use crate::Core::SPANN::Distributed::distributed_protocol::{
     RemoteAppendRequest, RemoteAppendResponse, RemoteAppendStatus, RemoteLockOp, RemoteLockRequest,
     RemoteLockResponse, RemoteLockStatus, RemoteMergeRequest,
 };
-use crate::Core::{ErrorCode, SizeType, SptagResult};
+use crate::Core::{ErrorCode, JobThreadPool, SizeType, SptagResult};
 use crate::Socket::{
     ConnectionID, Packet, PacketHeader, PacketProcessStatus, PacketType, ResourceID,
     INVALID_CONNECTION_ID,
 };
 use parking_lot::{Mutex, RwLock};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub type AppendCallback =
     Arc<dyn Fn(SizeType, Option<Vec<u8>>, i32, &[u8], u64) -> SptagResult<()> + Send + Sync>;
@@ -45,7 +45,7 @@ struct LayerCallbacks {
 }
 
 struct PendingPromise {
-    tx: mpsc::Sender<SptagResult<()>>,
+    notify: Box<dyn FnOnce(SptagResult<()>) + Send + 'static>,
     expected_batch_count: Option<u32>,
 }
 
@@ -68,6 +68,7 @@ pub struct RemotePostingOps {
     next_wal_batch_id: AtomicU64,
     wal_pending_items: AtomicUsize,
     wal_pending_cap: AtomicUsize,
+    recv_pool: JobThreadPool,
 
     pending_responses: Mutex<HashMap<ResourceID, PendingPromise>>,
     pending_locks: Mutex<HashMap<ResourceID, PendingLockPromise>>,
@@ -84,6 +85,9 @@ pub struct RemotePostingOps {
 
 impl RemotePostingOps {
     pub fn new() -> Arc<Self> {
+        let pool_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 16))
+            .unwrap_or(8);
         let ops = Arc::new(Self {
             net: RwLock::new(None),
             layers: RwLock::new(Vec::new()),
@@ -97,6 +101,7 @@ impl RemotePostingOps {
             next_wal_batch_id: AtomicU64::new(rand::random::<u64>().max(1)),
             wal_pending_items: AtomicUsize::new(0),
             wal_pending_cap: AtomicUsize::new(262_144),
+            recv_pool: JobThreadPool::new(pool_threads),
             pending_responses: Mutex::new(HashMap::new()),
             pending_locks: Mutex::new(HashMap::new()),
             headsync_backlog: Arc::new(Mutex::new(VecDeque::new())),
@@ -138,6 +143,7 @@ impl RemotePostingOps {
         if let Some(h) = self.retry_thread.lock().take() {
             let _ = h.join();
         }
+        self.recv_pool.shutdown();
     }
 
     pub fn set_network(&self, net: Weak<dyn PeerNetwork>) {
@@ -315,7 +321,9 @@ impl RemotePostingOps {
             self.pending_responses.lock().insert(
                 res_id,
                 PendingPromise {
-                    tx,
+                    notify: Box::new(move |r| {
+                        let _ = tx.send(r);
+                    }),
                     expected_batch_count: None,
                 },
             );
@@ -398,7 +406,9 @@ impl RemotePostingOps {
                 self.pending_responses.lock().insert(
                     res_id,
                     PendingPromise {
-                        tx,
+                        notify: Box::new(move |r| {
+                            let _ = tx.send(r);
+                        }),
                         expected_batch_count: Some(expected),
                     },
                 );
@@ -434,6 +444,188 @@ impl RemotePostingOps {
                 return Err(ErrorCode::Fail);
             }
             items.drain(..take_n);
+        }
+
+        Ok(())
+    }
+
+    /// Pipelines chunked `BatchRemoteAppendRequest` across up to 1,000+ target peers concurrently
+    /// on a single completion channel without spawning per-peer OS threads; confirmed chunks are
+    /// drained from `targets` in place while unconfirmed chunks remain for retry.
+    pub fn send_multi_batch_remote_append(
+        &self,
+        targets: &mut BTreeMap<i32, Vec<RemoteAppendRequest>>,
+    ) -> SptagResult<()> {
+        let mut active_nodes: Vec<i32> = targets
+            .iter()
+            .filter_map(|(&node, v)| (!v.is_empty()).then_some(node))
+            .collect();
+        if active_nodes.is_empty() {
+            return Ok(());
+        }
+        if active_nodes.len() == 1 {
+            let n = active_nodes[0];
+            return self.send_batch_remote_append(n, targets.get_mut(&n).unwrap());
+        }
+        let Some(net) = self.net() else {
+            return Err(ErrorCode::Fail);
+        };
+        let cur_epoch = self.grant_epoch();
+        for node in &active_nodes {
+            for item in targets.get_mut(node).unwrap().iter_mut() {
+                if item.grant_epoch == 0 {
+                    item.grant_epoch = cur_epoch;
+                }
+                if item.grant_epoch != cur_epoch {
+                    return Err(ErrorCode::KeyConflict);
+                }
+            }
+        }
+
+        let chunk_sz = self.rpc_chunk_size();
+        let retries = self.rpc_retry();
+        let timeout = self.rpc_timeout();
+
+        while !active_nodes.is_empty() {
+            let mut failed_nodes: Vec<i32> = Vec::new();
+            let mut remaining_for_attempt = active_nodes.clone();
+
+            for attempt in 0..retries {
+                if remaining_for_attempt.is_empty() {
+                    break;
+                }
+                // Dial any disconnected peers in parallel using at most 16 helper threads.
+                let mut need_dial = Vec::new();
+                let mut conn_map: HashMap<i32, ConnectionID> =
+                    HashMap::with_capacity(remaining_for_attempt.len());
+                for &node in &remaining_for_attempt {
+                    let cid = net.existing_peer_connection(node);
+                    if cid != INVALID_CONNECTION_ID {
+                        conn_map.insert(node, cid);
+                    } else {
+                        need_dial.push(node);
+                    }
+                }
+                if !need_dial.is_empty() {
+                    let dial_workers = need_dial.len().min(16);
+                    if dial_workers <= 1 {
+                        for node in need_dial {
+                            let cid = net.get_peer_connection(node);
+                            if cid != INVALID_CONNECTION_ID {
+                                conn_map.insert(node, cid);
+                            }
+                        }
+                    } else {
+                        let q = Mutex::new(need_dial.into_iter().collect::<VecDeque<_>>());
+                        let out = Mutex::new(Vec::new());
+                        let net_ref = &net;
+                        thread::scope(|s| {
+                            for _ in 0..dial_workers {
+                                s.spawn(|| loop {
+                                    let Some(node) = q.lock().pop_front() else {
+                                        break;
+                                    };
+                                    let cid = net_ref.get_peer_connection(node);
+                                    if cid != INVALID_CONNECTION_ID {
+                                        out.lock().push((node, cid));
+                                    }
+                                });
+                            }
+                        });
+                        for (node, cid) in out.into_inner() {
+                            conn_map.insert(node, cid);
+                        }
+                    }
+                }
+
+                let (tx, rx) = mpsc::channel::<(i32, SptagResult<()>)>();
+                let mut sent_meta: HashMap<i32, (ResourceID, usize)> = HashMap::new();
+                let mut next_attempt_nodes: Vec<i32> = Vec::new();
+
+                for &node in &remaining_for_attempt {
+                    let Some(&cid) = conn_map.get(&node) else {
+                        next_attempt_nodes.push(node);
+                        continue;
+                    };
+                    let items = targets.get(&node).unwrap();
+                    let take_n = chunk_sz.min(items.len());
+                    let batch_req = BatchRemoteAppendRequest {
+                        items: items[..take_n].to_vec(),
+                    };
+                    let expected = batch_req.items.len() as u32;
+                    let body = batch_req.encode();
+                    let res_id = self.alloc_res_id();
+                    let tx_c = tx.clone();
+                    self.pending_responses.lock().insert(
+                        res_id,
+                        PendingPromise {
+                            notify: Box::new(move |r| {
+                                let _ = tx_c.send((node, r));
+                            }),
+                            expected_batch_count: Some(expected),
+                        },
+                    );
+                    let pkt = Packet {
+                        header: PacketHeader::new(
+                            PacketType::BatchAppendRequest,
+                            PacketProcessStatus::Ok,
+                            body.len() as u32,
+                            INVALID_CONNECTION_ID,
+                            res_id,
+                        ),
+                        body,
+                    };
+                    net.send_packet(cid, pkt, None);
+                    sent_meta.insert(node, (res_id, take_n));
+                }
+                drop(tx);
+
+                let deadline = Instant::now() + timeout;
+                let mut pending_replies = sent_meta.len();
+                while pending_replies > 0 {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    match rx.recv_timeout(deadline - now) {
+                        Ok((node, Ok(()))) => {
+                            if let Some((_, take_n)) = sent_meta.remove(&node) {
+                                targets.get_mut(&node).unwrap().drain(..take_n);
+                            }
+                            pending_replies -= 1;
+                        }
+                        Ok((node, Err(_))) => {
+                            sent_meta.remove(&node);
+                            net.invalidate_peer_connection(node);
+                            next_attempt_nodes.push(node);
+                            pending_replies -= 1;
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                // Clean up any timed-out promises in `sent_meta`
+                if !sent_meta.is_empty() {
+                    let mut pg = self.pending_responses.lock();
+                    for (node, (res_id, _)) in sent_meta {
+                        pg.remove(&res_id);
+                        net.invalidate_peer_connection(node);
+                        next_attempt_nodes.push(node);
+                    }
+                }
+
+                remaining_for_attempt = next_attempt_nodes;
+                if !remaining_for_attempt.is_empty() && attempt + 1 < retries {
+                    thread::sleep(Duration::from_millis(50 * (attempt as u64 + 1)));
+                }
+            }
+
+            if !remaining_for_attempt.is_empty() {
+                failed_nodes.extend(remaining_for_attempt);
+                return Err(ErrorCode::Fail);
+            }
+            let _ = failed_nodes;
+            active_nodes.retain(|&node| !targets.get(&node).unwrap().is_empty());
         }
 
         Ok(())
@@ -503,8 +695,14 @@ impl RemotePostingOps {
         };
         let local = net.local_node_index();
         let num_nodes = net.num_nodes();
+        let large_cluster = num_nodes > 64;
         for node_idx in 1..num_nodes {
             if node_idx == local {
+                continue;
+            }
+            if large_cluster && net.existing_peer_connection(node_idx) == INVALID_CONNECTION_ID {
+                // At 100..1000+ node scale, peers without an active data connection reconcile
+                // durable `HeadSyncLog` shards directly from TiKV without full-mesh socket fanout.
                 continue;
             }
             self.send_one_head_sync(node_idx, entries.to_vec(), false);
@@ -526,7 +724,7 @@ impl RemotePostingOps {
         let Some(body) = HeadSyncEntry::encode_batch(&entries) else {
             return;
         };
-        let conn_id = net.get_peer_connection(node_index);
+        let conn_id = net.try_get_peer_connection(node_index);
         if conn_id == INVALID_CONNECTION_ID {
             if !is_retry {
                 let mut q = self.headsync_backlog.lock();
@@ -737,15 +935,11 @@ impl RemotePostingOps {
             self.send_batch_append_response(conn_id, req_conn_hdr, res_id, 0, total.max(1) as u32);
             return;
         }
-        if let Err(e) = thread::Builder::new().spawn(move || {
+        self.recv_pool.spawn(move || {
             let (succ, fail) = ops.apply_logged_batch(&batch_req, &packet.body);
             ops.wal_pending_items.fetch_sub(total, Ordering::AcqRel);
             ops.send_batch_append_response(conn_id, req_conn_hdr, res_id, succ, fail);
-        }) {
-            tracing::error!(?e, "receiver admission failed");
-            self.wal_pending_items.fetch_sub(total, Ordering::AcqRel);
-            self.send_batch_append_response(conn_id, req_conn_hdr, res_id, 0, total as u32);
-        }
+        });
     }
 
     fn apply_logged_batch(&self, batch: &BatchRemoteAppendRequest, raw: &[u8]) -> (u32, u32) {
@@ -865,15 +1059,15 @@ impl RemotePostingOps {
         if p.expected_batch_count.is_some()
             || packet.header.process_status != PacketProcessStatus::Ok
         {
-            let _ = p.tx.send(Err(ErrorCode::Fail));
+            (p.notify)(Err(ErrorCode::Fail));
             return;
         }
         match RemoteAppendResponse::decode(&packet.body) {
             Some(resp) if resp.status == RemoteAppendStatus::Success => {
-                let _ = p.tx.send(Ok(()));
+                (p.notify)(Ok(()));
             }
             _ => {
-                let _ = p.tx.send(Err(ErrorCode::Fail));
+                (p.notify)(Err(ErrorCode::Fail));
             }
         }
     }
@@ -884,19 +1078,19 @@ impl RemotePostingOps {
             return;
         };
         let Some(expected) = p.expected_batch_count else {
-            let _ = p.tx.send(Err(ErrorCode::Fail));
+            (p.notify)(Err(ErrorCode::Fail));
             return;
         };
         if packet.header.process_status != PacketProcessStatus::Ok {
-            let _ = p.tx.send(Err(ErrorCode::Fail));
+            (p.notify)(Err(ErrorCode::Fail));
             return;
         }
         match BatchRemoteAppendResponse::decode(&packet.body) {
             Some(resp) if expected > 0 && resp.fail_count == 0 && resp.success_count == expected => {
-                let _ = p.tx.send(Ok(()));
+                (p.notify)(Ok(()));
             }
             _ => {
-                let _ = p.tx.send(Err(ErrorCode::Fail));
+                (p.notify)(Err(ErrorCode::Fail));
             }
         }
     }

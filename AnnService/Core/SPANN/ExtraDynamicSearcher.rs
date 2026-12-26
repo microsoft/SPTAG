@@ -7,7 +7,7 @@ use crate::Core::SPANN::stats::{IndexStats, SearchStats};
 use crate::Core::SPANN::iextra_searcher::{IExtraSearcher, SpannParentOps};
 use crate::Core::SPANN::extra_workspace::ExtraWorkSpace;
 use dashmap::DashMap;
-use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
+use parking_lot::{Condvar, Mutex, RwLock, RwLockWriteGuard};
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -358,6 +358,43 @@ unsafe fn scan_posting_fast_ip_tikv_avx512(
     }
 }
 
+struct AppendBatchWaiter {
+    pairs: Mutex<Vec<(SizeType, Vec<u8>)>>,
+    disable_split: bool,
+    done: Mutex<Option<bool>>, // Some(true) = committed in combined wave, Some(false) = fallback to individual
+    cv: Condvar,
+}
+
+impl AppendBatchWaiter {
+    fn finish(&self, committed: bool) {
+        *self.done.lock() = Some(committed);
+        self.cv.notify_all();
+    }
+}
+
+struct LocalAppendCoalescerState {
+    active_committers: usize,
+    waiters: std::collections::VecDeque<Arc<AppendBatchWaiter>>,
+}
+
+struct LocalAppendCoalescer {
+    state: Mutex<LocalAppendCoalescerState>,
+}
+
+impl LocalAppendCoalescer {
+    const MAX_INFLIGHT_COMMITTERS: usize = 6;
+    const MAX_COMBINED_HEADS: usize = 2560;
+
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(LocalAppendCoalescerState {
+                active_committers: 0,
+                waiters: std::collections::VecDeque::new(),
+            }),
+        }
+    }
+}
+
 struct DynamicSearcherInner<T: VectorElement> {
     layer: usize,
     parent: Arc<dyn SpannParentOps>,
@@ -370,6 +407,7 @@ struct DynamicSearcherInner<T: VectorElement> {
     local_version_map: Option<Arc<LocalVersionMap>>,
     is_distributed_vm: bool,
     vm_coalescer: VmReservationCoalescer,
+    local_append_coalescer: LocalAppendCoalescer,
     worker: RwLock<Option<Arc<WorkerNode>>>,
     remote_lease_table: Arc<RemoteLeaseTable>,
     head_sync_log: RwLock<Option<Arc<HeadSyncLog>>>,
@@ -381,6 +419,7 @@ struct DynamicSearcherInner<T: VectorElement> {
     routed_remote_heads: AtomicU64,
     posting_sizes: PostingSizeRecord,
     head_vectors: DashMap<SizeType, Vec<u8>>,
+    head_vectors_cached: AtomicUsize,
     rw_locks: FineGrainedRWLock,
     stats: IndexStats,
     wal: RwLock<Option<Arc<PersistentBuffer>>>,
@@ -664,6 +703,7 @@ impl<T: VectorElement> ExtraDynamicSearcher<T> {
             local_version_map,
             is_distributed_vm,
             vm_coalescer: VmReservationCoalescer::new(),
+            local_append_coalescer: LocalAppendCoalescer::new(),
             worker: RwLock::new(None),
             remote_lease_table: Arc::new(RemoteLeaseTable::new(
                 FineGrainedRWLock::BUCKET_COUNT,
@@ -678,6 +718,7 @@ impl<T: VectorElement> ExtraDynamicSearcher<T> {
             routed_remote_heads: AtomicU64::new(0),
             posting_sizes: PostingSizeRecord::new(),
             head_vectors: DashMap::new(),
+            head_vectors_cached: AtomicUsize::new(0),
             rw_locks: FineGrainedRWLock::new(),
             stats: IndexStats::default(),
             wal: RwLock::new(None),
@@ -2086,10 +2127,15 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 .parent
                 .top_index()
                 .is_some_and(|top| top.get_quantizer().is_some());
+        const MAX_CACHED_HEAD_VECTORS: usize = 2_500_000;
         if top_same_repr {
             if let Some(ref top_vec) = top_vec_opt {
                 if top_vec.len() == vec_data_size {
-                    self.head_vectors.insert(head_vid, top_vec.clone());
+                    if self.head_vectors_cached.load(Ordering::Relaxed) < MAX_CACHED_HEAD_VECTORS
+                        && self.head_vectors.insert(head_vid, top_vec.clone()).is_none()
+                    {
+                        self.head_vectors_cached.fetch_add(1, Ordering::Relaxed);
+                    }
                     return Some(top_vec.clone());
                 }
             }
@@ -2117,7 +2163,11 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             if let Some(f_slice) = f_opt {
                 let mut code = vec![0u8; vec_data_size];
                 q.quantize_vector(bytemuck::cast_slice(f_slice), &mut code, false);
-                self.head_vectors.insert(head_vid, code.clone());
+                if self.head_vectors_cached.load(Ordering::Relaxed) < MAX_CACHED_HEAD_VECTORS
+                    && self.head_vectors.insert(head_vid, code.clone()).is_none()
+                {
+                    self.head_vectors_cached.fetch_add(1, Ordering::Relaxed);
+                }
                 return Some(code);
             }
         }
@@ -2831,13 +2881,14 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                     return Err(ErrorCode::Fail);
                 }
                 let total_rec = (payload.len() / vec_info_size) as i32;
-                let hvec = self.get_head_stored_vector(hid);
+                // Non-fenced remote batch appends (`fencing_token == 0`) never inspect `head_vec`
+                // on the receiver; skip sender-side vector retrieval/RaBitQ quantization & wire bytes.
                 self.enqueue_remote_append(
                     owner_node,
                     hid,
                     total_rec,
                     payload.clone(),
-                    hvec,
+                    None,
                     delivery,
                 );
                 self.routed_remote_heads.fetch_add(1, Ordering::Relaxed);
@@ -2960,19 +3011,176 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             Ok(missing_sync_heads)
         };
 
+        let try_coalesced_local_write = || -> Option<SptagResult<Vec<SizeType>>> {
+            if self.worker.read().is_none()
+                || !sync_head_miss
+                || vec_info_size == 0
+                || crate::Core::SPANN::Distributed::global_faults().is_armed()
+            {
+                return None;
+            }
+            for &hid in &local_ids {
+                if !self.parent.contain_sample_in_layer(hid, self.layer + 1)
+                    || self
+                        .remote_lease_table
+                        .is_locked(FineGrainedRWLock::slot_of(hid))
+                {
+                    return None;
+                }
+            }
+
+            let my_pairs: Vec<(SizeType, Vec<u8>)> = local_ids
+                .iter()
+                .filter_map(|&hid| head_appends.get(&hid).map(|p| (hid, p.clone())))
+                .collect();
+            let my_waiter = Arc::new(AppendBatchWaiter {
+                pairs: Mutex::new(my_pairs),
+                disable_split,
+                done: Mutex::new(None),
+                cv: Condvar::new(),
+            });
+
+            let become_committer = {
+                let mut g = self.local_append_coalescer.state.lock();
+                g.waiters.push_back(Arc::clone(&my_waiter));
+                if g.active_committers < LocalAppendCoalescer::MAX_INFLIGHT_COMMITTERS {
+                    g.active_committers += 1;
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if become_committer {
+                struct CommitterGuard<'a>(&'a LocalAppendCoalescer);
+                impl Drop for CommitterGuard<'_> {
+                    fn drop(&mut self) {
+                        let mut g = self.0.state.lock();
+                        g.active_committers = g.active_committers.saturating_sub(1);
+                    }
+                }
+                let _cg = CommitterGuard(&self.local_append_coalescer);
+
+                loop {
+                    let mut batch_waiters: Vec<Arc<AppendBatchWaiter>> = Vec::new();
+                    let mut combined_map: BTreeMap<SizeType, Vec<u8>> = BTreeMap::new();
+                    let mut any_split_enabled = false;
+                    {
+                        let mut g = self.local_append_coalescer.state.lock();
+                        while let Some(front) = g.waiters.front() {
+                            let front_len = front.pairs.lock().len();
+                            if !batch_waiters.is_empty()
+                                && combined_map.len() + front_len
+                                    > LocalAppendCoalescer::MAX_COMBINED_HEADS
+                            {
+                                break;
+                            }
+                            let w = g.waiters.pop_front().unwrap();
+                            any_split_enabled |= !w.disable_split;
+                            let pairs = std::mem::take(&mut *w.pairs.lock());
+                            for (hid, bytes) in pairs {
+                                combined_map.entry(hid).or_default().extend_from_slice(&bytes);
+                            }
+                            batch_waiters.push(w);
+                        }
+                    }
+                    if batch_waiters.is_empty() {
+                        break;
+                    }
+
+                    struct BatchWakeGuard {
+                        waiters: Vec<Arc<AppendBatchWaiter>>,
+                        committed: bool,
+                    }
+                    impl Drop for BatchWakeGuard {
+                        fn drop(&mut self) {
+                            for w in &self.waiters {
+                                w.finish(self.committed);
+                            }
+                        }
+                    }
+                    let mut wake_guard = BatchWakeGuard {
+                        waiters: batch_waiters,
+                        committed: false,
+                    };
+
+                    let keys: Vec<SizeType> = combined_map.keys().copied().collect();
+                    let guards = self.rw_locks.write_many_ordered(&keys);
+                    let valid_under_lock = keys.iter().all(|&hid| {
+                        self.parent.contain_sample_in_layer(hid, self.layer + 1)
+                            && !self
+                                .remote_lease_table
+                                .is_locked(FineGrainedRWLock::slot_of(hid))
+                            && self.is_remote_owned_head(hid).is_none()
+                    });
+                    if valid_under_lock {
+                        let values: Vec<Vec<u8>> = combined_map.into_values().collect();
+                        let db_ks = self.db_keys(&keys);
+                        let merge_res =
+                            self.db()
+                                .multi_merge_dedup(&db_ks, &values, vec_info_size, timeout);
+                        drop(guards);
+                        if let Ok(posting_sizes) = merge_res {
+                            for (&hid, &pbytes) in keys.iter().zip(posting_sizes.iter()) {
+                                IndexStats::hist_add(
+                                    &self.stats.append_posting_bytes,
+                                    pbytes as u64,
+                                );
+                                self.stats
+                                    .append_posting_bytes_total
+                                    .fetch_add(pbytes as u64, Ordering::Relaxed);
+                                self.stats
+                                    .append_rmw_sample_count
+                                    .fetch_add(1, Ordering::Relaxed);
+                                let pvecs = pbytes / vec_info_size;
+                                if pvecs > posting_limit && any_split_enabled {
+                                    self.stats
+                                        .append_triggered_split
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    self.split_async(hid, pvecs as i32);
+                                }
+                                self.total_append_count.fetch_add(1, Ordering::Relaxed);
+                                self.stats.append_task_num.fetch_add(1, Ordering::Relaxed);
+                            }
+                            wake_guard.committed = true;
+                        }
+                    } else {
+                        drop(guards);
+                    }
+                    drop(wake_guard);
+                }
+            }
+
+            let mut done_g = my_waiter.done.lock();
+            while done_g.is_none() {
+                my_waiter.cv.wait(&mut done_g);
+            }
+            if *done_g == Some(true) {
+                Some(Ok(Vec::new()))
+            } else {
+                None
+            }
+        };
+
         let missing_sync_heads = if let (Some(deliv), Some(w_ref)) =
             (delivery, worker_for_overlap.as_ref())
         {
             thread::scope(|s| {
                 let rem_handle = s.spawn(|| deliv.flush(w_ref.as_ref()));
-                let loc_res = local_write(ws);
+                let loc_res = match try_coalesced_local_write() {
+                    Some(r) => r,
+                    None => local_write(ws),
+                };
                 let rem_res = rem_handle.join().unwrap_or(Err(ErrorCode::Fail));
                 let missing = loc_res?;
                 rem_res?;
                 Ok::<Vec<SizeType>, ErrorCode>(missing)
             })?
         } else {
-            local_write(ws)?
+            match try_coalesced_local_write() {
+                Some(r) => r?,
+                None => local_write(ws)?,
+            }
         };
 
         // Synchronous fallback placement for retired/unreplicated heads during AddIndex / PeerBatch (`I1`, `I4`)

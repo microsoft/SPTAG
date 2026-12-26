@@ -22,6 +22,12 @@ use std::time::Duration;
 
 pub trait PeerNetwork: Send + Sync {
     fn get_peer_connection(&self, node_index: i32) -> ConnectionID;
+    fn try_get_peer_connection(&self, node_index: i32) -> ConnectionID {
+        self.get_peer_connection(node_index)
+    }
+    fn existing_peer_connection(&self, node_index: i32) -> ConnectionID {
+        self.try_get_peer_connection(node_index)
+    }
     fn invalidate_peer_connection(&self, node_index: i32);
     fn num_nodes(&self) -> i32;
     fn local_node_index(&self) -> i32;
@@ -196,7 +202,11 @@ impl DispatchCoordinator {
             if should_skip(i) {
                 continue;
             }
-            let conn_id = net.get_peer_connection(i);
+            let conn_id = if track_replies {
+                net.get_peer_connection(i)
+            } else {
+                net.try_get_peer_connection(i)
+            };
             if conn_id == INVALID_CONNECTION_ID {
                 if track_replies {
                     if let Some(st) = self.pending.lock().get(&dispatch_id).cloned() {

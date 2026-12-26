@@ -154,10 +154,15 @@ impl HeadSyncLog {
         &self,
         shards: i32,
     ) -> Option<(HeadSyncCursors, Vec<VersionedHeadSyncEntry>)> {
+        if shards <= 0 {
+            return Some((BTreeMap::new(), Vec::new()));
+        }
+        let shard_ids: Vec<i32> = (0..shards).collect();
+        let ver_keys: Vec<String> = shard_ids.iter().map(|&s| Self::make_version_key(s)).collect();
+        let versions = Self::read_counters_batch_with(&self.db, &ver_keys)?;
         let mut cut = BTreeMap::new();
         let mut entries = Vec::new();
-        for shard in 0..shards {
-            let version = self.read_counter(&Self::make_version_key(shard))?;
+        for (&shard, version) in shard_ids.iter().zip(versions) {
             if version > 0 {
                 let mut state = Vec::new();
                 if !self.read_snapshot(shard, version, &mut state, true) {
@@ -560,10 +565,7 @@ impl HeadSyncLog {
             .name(format!("sptag-hs-rec-{node_index}"))
             .spawn(move || {
                 loop {
-                    let shards_snap = state.lock().shards.clone();
-                    for s in shards_snap {
-                        Self::reconcile_shard_with(&db, node_index, &state, s);
-                    }
+                    Self::reconcile_all_shards_with(&db, node_index, &state);
                     let mut stop_g = stop_pair.0.lock();
                     if *stop_g {
                         break;
@@ -586,9 +588,42 @@ impl HeadSyncLog {
 
     /// Verify the local head image, not a previous process's durable cursor.
     pub fn catch_up(&self) -> SptagResult<()> {
-        let shards = self.replay_state.lock().shards.clone();
-        for shard in shards {
-            self.catch_up_shard(shard)?;
+        let shards: Vec<i32> = self
+            .replay_state
+            .lock()
+            .shards
+            .iter()
+            .copied()
+            .filter(|&s| s >= 0)
+            .collect();
+        if shards.is_empty() {
+            return Ok(());
+        }
+        let ver_keys: Vec<String> = shards.iter().map(|&s| Self::make_version_key(s)).collect();
+        let committed_vers =
+            Self::read_counters_batch_with(&self.db, &ver_keys).ok_or(ErrorCode::DiskIOFail)?;
+        Self::batch_confirm_local_floors_with(&self.db, self.node_index, &self.replay_state);
+        for (&shard, &committed) in shards.iter().zip(&committed_vers) {
+            let cur = self
+                .replay_state
+                .lock()
+                .applied
+                .get(&shard)
+                .copied()
+                .unwrap_or(0);
+            if cur < committed {
+                self.reconcile_shard(shard);
+            }
+            let after = self
+                .replay_state
+                .lock()
+                .applied
+                .get(&shard)
+                .copied()
+                .unwrap_or(0);
+            if after < committed {
+                return Err(ErrorCode::DiskIOFail);
+            }
         }
         Ok(())
     }
@@ -608,14 +643,15 @@ impl HeadSyncLog {
         if st.shards.is_empty() {
             return false;
         }
+        let ver_keys: Vec<String> = st.shards.iter().map(|&s| Self::make_version_key(s)).collect();
+        let Some(latest_vers) = Self::read_counters_batch_with(&self.db, &ver_keys) else {
+            return false;
+        };
         let mut cut = BTreeMap::new();
         let mut entries = Vec::new();
-        for &shard in &st.shards {
+        for (&shard, latest) in st.shards.iter().zip(latest_vers) {
             let v = *st.applied.get(&shard).unwrap_or(&0);
             cut.insert(shard, v);
-            let Some(latest) = self.read_counter(&Self::make_version_key(shard)) else {
-                return false;
-            };
             if v > latest {
                 return false;
             }
@@ -772,6 +808,144 @@ impl HeadSyncLog {
 
     fn checksum(bytes: &[u8]) -> u64 {
         (1u64 << 32) | (crc32fast::hash(bytes) as u64)
+    }
+
+    fn read_counters_batch_with(db: &Arc<dyn KeyValueIO>, keys: &[String]) -> Option<Vec<u64>> {
+        if keys.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(1024) {
+            match db.multi_get_str(chunk, HS_TIMEOUT) {
+                Ok(raws) => {
+                    if raws.len() != chunk.len() {
+                        return None;
+                    }
+                    for raw_opt in raws {
+                        match raw_opt {
+                            None => out.push(0),
+                            Some(raw) if raw.len() == 8 => {
+                                let mut b = [0u8; 8];
+                                b.copy_from_slice(&raw);
+                                out.push(u64::from_le_bytes(b));
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                Err(ErrorCode::Undefined) => {
+                    for k in chunk {
+                        let v = HeadSyncLogView { db, node_index: 0 }.read_counter(k)?;
+                        out.push(v);
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        Some(out)
+    }
+
+    fn batch_confirm_local_floors_with(
+        db: &Arc<dyn KeyValueIO>,
+        node_index: i32,
+        replay_state: &Mutex<ReconcileState>,
+    ) {
+        let unacked: Vec<(i32, u64)> = {
+            let st = replay_state.lock();
+            if st.apply.is_none() {
+                return;
+            }
+            st.shards
+                .iter()
+                .copied()
+                .filter(|&s| s >= 0 && !st.acknowledged.contains(&s))
+                .map(|s| (s, *st.applied.get(&s).unwrap_or(&0)))
+                .collect()
+        };
+        if unacked.is_empty() {
+            return;
+        }
+        let cursor_keys: Vec<String> = unacked
+            .iter()
+            .map(|&(s, _)| Self::make_cursor_key(node_index, s))
+            .collect();
+        let Some(reported_vers) = Self::read_counters_batch_with(db, &cursor_keys) else {
+            return;
+        };
+
+        let mut mismatch_keys = Vec::new();
+        let mut mismatch_vals = Vec::new();
+        let mut mismatch_shards = Vec::new();
+        let mut clean_shards = Vec::new();
+        for ((shard, cur), reported) in unacked.into_iter().zip(reported_vers) {
+            if reported == cur {
+                clean_shards.push(shard);
+            } else {
+                mismatch_keys.push(Self::make_cursor_key(node_index, shard));
+                mismatch_vals.push(cur.to_le_bytes().to_vec());
+                mismatch_shards.push(shard);
+            }
+        }
+        if !clean_shards.is_empty() {
+            let mut st = replay_state.lock();
+            for s in clean_shards {
+                st.acknowledged.insert(s);
+            }
+        }
+        for ((k_chunk, v_chunk), s_chunk) in mismatch_keys
+            .chunks(1024)
+            .zip(mismatch_vals.chunks(1024))
+            .zip(mismatch_shards.chunks(1024))
+        {
+            if let Ok(flags) = db.multi_put_str(k_chunk, v_chunk, HS_TIMEOUT) {
+                if flags.len() == s_chunk.len() {
+                    let mut st = replay_state.lock();
+                    for (&s, &ok) in s_chunk.iter().zip(&flags) {
+                        if ok {
+                            st.acknowledged.insert(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn reconcile_all_shards_with(
+        db: &Arc<dyn KeyValueIO>,
+        node_index: i32,
+        replay_state: &Mutex<ReconcileState>,
+    ) {
+        Self::batch_confirm_local_floors_with(db, node_index, replay_state);
+        let shards_and_cursors: Vec<(i32, u64)> = {
+            let st = replay_state.lock();
+            if st.apply.is_none() || st.shards.is_empty() {
+                return;
+            }
+            st.shards
+                .iter()
+                .copied()
+                .filter(|&s| s >= 0)
+                .map(|s| (s, *st.applied.get(&s).unwrap_or(&0)))
+                .collect()
+        };
+        if shards_and_cursors.is_empty() {
+            return;
+        }
+        let ver_keys: Vec<String> = shards_and_cursors
+            .iter()
+            .map(|&(s, _)| Self::make_version_key(s))
+            .collect();
+        let Some(latest_vers) = Self::read_counters_batch_with(db, &ver_keys) else {
+            for (s, _) in shards_and_cursors {
+                Self::reconcile_shard_with(db, node_index, replay_state, s);
+            }
+            return;
+        };
+        for ((shard, cur), latest) in shards_and_cursors.into_iter().zip(latest_vers) {
+            if latest > cur || !replay_state.lock().acknowledged.contains(&shard) {
+                Self::reconcile_shard_with(db, node_index, replay_state, shard);
+            }
+        }
     }
 
     fn read_counter(&self, key: &str) -> Option<u64> {

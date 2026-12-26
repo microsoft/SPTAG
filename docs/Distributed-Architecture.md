@@ -93,7 +93,14 @@ reads resolve `membership/v2/posting/<layer>/<key>` alongside the cold base; whe
 fenced record layout (`s/<hex>/p/<layer>/<head>` and `s/<hex>/v:<layer>:<vid:010>`)
 with zero-copy streaming reads and zero dual-key fallback amplification.
 Direct raw reads can be stale. Writes add ticket, roster and generation RPCs;
-the fenced record stores the full posting. The epoch fence covers posting mutations.
+the fenced record stores the full posting. The epoch fence covers posting mutations,
+with same-worker concurrent appends coalesced via `LocalAppendCoalescer` and
+multi-region RawKV reads/writes multiplexed per TiKV store over bidirectional
+gRPC `BatchCommands` streams (with automatic unary fallback). For 1,000-node
+clusters, ring lookups use a contiguous sorted `ConsistentHashRing`, peer links
+above 32 workers connect lazily on demand with pipelined zero-thread-spawn
+`send_multi_batch_remote_append`, and epoch handover / `HeadSyncLog` cursors /
+gateway routing use batched `multi_get_str` and bounded Power-of-K selection.
 Version keys, request receipts and topology use separate protocols; RawKV does
 not give an atomic transaction across them. A failed batch can be partly visible.
 

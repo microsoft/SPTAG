@@ -21,4 +21,60 @@ service Tikv {
     rpc RawCompareAndSwap(kvrpcpb.RawCASRequest) returns (kvrpcpb.RawCASResponse) {}
     rpc RawScan(kvrpcpb.RawScanRequest) returns (kvrpcpb.RawScanResponse) {}
     rpc RawCoprocessor(kvrpcpb.RawCoprocessorRequest) returns (kvrpcpb.RawCoprocessorResponse) {}
+
+    // Multiplexed bidirectional streaming RawKV batching (wire-compatible with upstream pingcap/kvproto).
+    rpc BatchCommands(stream BatchCommandsRequest) returns (stream BatchCommandsResponse) {}
+}
+
+message BatchCommandsRequest {
+    repeated Request requests = 1;
+    repeated uint64 request_ids = 2;
+    uint64 client_send_time_ns = 3;
+
+    message Request {
+        oneof cmd {
+            kvrpcpb.RawGetRequest RawGet = 13;
+            kvrpcpb.RawBatchGetRequest RawBatchGet = 14;
+            kvrpcpb.RawPutRequest RawPut = 15;
+            kvrpcpb.RawBatchPutRequest RawBatchPut = 16;
+            kvrpcpb.RawDeleteRequest RawDelete = 17;
+            kvrpcpb.RawBatchDeleteRequest RawBatchDelete = 18;
+            kvrpcpb.RawScanRequest RawScan = 19;
+            kvrpcpb.RawDeleteRangeRequest RawDeleteRange = 20;
+            kvrpcpb.RawCoprocessorRequest RawCoprocessor = 34;
+            BatchCommandsEmptyRequest Empty = 255;
+        }
+    }
+}
+
+message BatchCommandsResponse {
+    repeated Response responses = 1;
+    repeated uint64 request_ids = 2;
+    uint64 transport_layer_load = 3;
+    uint64 tikv_send_time_ns = 5;
+    bool graceful_reconnect = 6;
+
+    message Response {
+        oneof cmd {
+            kvrpcpb.RawGetResponse RawGet = 13;
+            kvrpcpb.RawBatchGetResponse RawBatchGet = 14;
+            kvrpcpb.RawPutResponse RawPut = 15;
+            kvrpcpb.RawBatchPutResponse RawBatchPut = 16;
+            kvrpcpb.RawDeleteResponse RawDelete = 17;
+            kvrpcpb.RawBatchDeleteResponse RawBatchDelete = 18;
+            kvrpcpb.RawScanResponse RawScan = 19;
+            kvrpcpb.RawDeleteRangeResponse RawDeleteRange = 20;
+            kvrpcpb.RawCoprocessorResponse RawCoprocessor = 34;
+            BatchCommandsEmptyResponse Empty = 255;
+        }
+    }
+}
+
+message BatchCommandsEmptyRequest {
+    uint64 test_id = 1;
+    uint64 delay_time = 2;
+}
+
+message BatchCommandsEmptyResponse {
+    uint64 test_id = 1;
 }
