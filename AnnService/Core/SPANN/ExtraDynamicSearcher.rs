@@ -638,7 +638,11 @@ impl<T: VectorElement> ExtraDynamicSearcher<T> {
             Option<Arc<LocalVersionMap>>,
             bool,
         ) = if opts.storage == Storage::TIKVIO && opts.distributed_version_map {
-            let tvm = Arc::new(TikvVersionMap::new(Arc::clone(&resolved_db), layer as i32));
+            let tvm = Arc::new(TikvVersionMap::with_sharding(
+                Arc::clone(&resolved_db),
+                layer as i32,
+                opts.tikv_hash_shard_keys,
+            ));
             (Arc::clone(&tvm) as Arc<dyn IVersionMap>, Some(tvm), None, true)
         } else {
             let lvm = Arc::new(LocalVersionMap::new());
@@ -2179,15 +2183,26 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         let opts = self.parent.options_ref();
         let max_replicas = opts.replica_count.max(1) as usize;
         let is_bg_reassign = check_head_id >= 0 && raw_assign_vec.is_none();
+        let is_fg_insert = check_head_id < 0;
         let cand_num = if is_bg_reassign && max_replicas >= 8 {
             (opts.internal_result_num.max(1) as usize)
                 .min(64)
                 .max(max_replicas)
+        } else if is_fg_insert && opts.insert_internal_result_num > 0 {
+            (opts.insert_internal_result_num as usize).max(max_replicas)
+        } else if is_fg_insert && opts.internal_result_num > 64 {
+            (max_replicas.saturating_mul(4))
+                .max(64)
+                .min(opts.internal_result_num as usize)
         } else {
             opts.internal_result_num.max(1) as usize
         };
         let mc_override = if is_bg_reassign && max_replicas >= 8 {
             opts.max_check.min(1024)
+        } else if is_fg_insert && opts.insert_max_check > 0 {
+            opts.insert_max_check
+        } else if is_fg_insert && opts.max_check > 8192 {
+            4096
         } else {
             0
         };
@@ -5433,10 +5448,13 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             active_iterator_layer,
             ref mut iterator_layer_states,
             ref mut tikv_candidates,
+            ref pending_head_candidates,
+            ref mut prefetched_head_versions,
             version_read_policy,
             ..
         } = *ws;
         tikv_candidates.clear();
+        prefetched_head_versions.clear();
 
         let mut active_deduper_opt = active_iterator_layer
             .and_then(|idx| iterator_layer_states.get_mut(idx))
@@ -5656,24 +5674,48 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
             let mut live = Vec::with_capacity(fetch_count);
             let window_step = (fetch_count * 2).max(32);
             let mut cursor = 0usize;
+            let mut head_prefetched = pending_head_candidates.is_empty();
             while cursor < tikv_candidates.len() && live.len() < fetch_count {
                 let rem = &mut tikv_candidates[cursor..];
                 let wlen = rem.len().min(window_step);
-                if rem.len() > wlen {
+                let has_more = rem.len() > wlen;
+                if has_more {
                     rem.select_nth_unstable_by(wlen - 1, cmp_cand);
                 }
                 let window = &mut rem[..wlen];
                 window.sort_unstable_by(cmp_cand);
+                let head_cutoff = if has_more {
+                    window.last().map(|c| c.2).unwrap_or(f32::MAX)
+                } else {
+                    f32::MAX
+                };
                 for batch in window.chunks(fetch_count.max(16)) {
                     if live.len() == fetch_count {
                         break;
                     }
-                    let candidate_vids: Vec<_> = batch.iter().map(|c| c.0).collect();
+                    let mut candidate_vids: Vec<_> = batch.iter().map(|c| c.0).collect();
+                    let batch_n = candidate_vids.len();
+                    if !head_prefetched {
+                        let known_limit = self
+                            .inner
+                            .tikv_vm
+                            .as_ref()
+                            .map_or(SizeType::MAX, |vm| vm.count());
+                        for h in pending_head_candidates {
+                            if h.vid >= 0 && h.vid < known_limit && h.dist <= head_cutoff {
+                                candidate_vids.push(h.vid);
+                            }
+                        }
+                        head_prefetched = true;
+                    }
                     let vm_start = Instant::now();
                     let versions = self.inner.checked_versions(&candidate_vids, version_read_policy)?;
                     vm_us += vm_start.elapsed().as_secs_f64() * 1_000_000.0;
                     vm_check_count += candidate_vids.len() as i32;
-                    for (&(vid, entry_ver, dist), current) in batch.iter().zip(versions) {
+                    for (&hvid, &hver) in candidate_vids[batch_n..].iter().zip(&versions[batch_n..]) {
+                        prefetched_head_versions.push((hvid, hver));
+                    }
+                    for (&(vid, entry_ver, dist), &current) in batch.iter().zip(&versions[..batch_n]) {
                         if current == VERSION_DELETED
                             || (defer_dedup
                                 && entry_ver.is_some_and(|v| v != current || dedup.check_and_set(vid)))
@@ -5688,6 +5730,27 @@ impl<T: VectorElement> IExtraSearcher for ExtraDynamicSearcher<T> {
                     }
                 }
                 cursor += wlen;
+            }
+            if !head_prefetched {
+                let known_limit = self
+                    .inner
+                    .tikv_vm
+                    .as_ref()
+                    .map_or(SizeType::MAX, |vm| vm.count());
+                let extra_vids: Vec<_> = pending_head_candidates
+                    .iter()
+                    .filter(|h| h.vid >= 0 && h.vid < known_limit)
+                    .map(|h| h.vid)
+                    .collect();
+                if !extra_vids.is_empty() {
+                    let vm_start = Instant::now();
+                    let versions = self.inner.checked_versions(&extra_vids, version_read_policy)?;
+                    vm_us += vm_start.elapsed().as_secs_f64() * 1_000_000.0;
+                    vm_check_count += extra_vids.len() as i32;
+                    for (hvid, hver) in extra_vids.into_iter().zip(versions) {
+                        prefetched_head_versions.push((hvid, hver));
+                    }
+                }
             }
             query_results.reset();
             for (vid, dist) in live {

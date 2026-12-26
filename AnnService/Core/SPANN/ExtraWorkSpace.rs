@@ -66,6 +66,8 @@ pub struct ExtraWorkSpace {
     pub iterator_head_initialized: bool,
     pub iterator_layer_states: Vec<IteratorLayerState>,
     pub tikv_candidates: Vec<(SizeType, Option<u8>, f32)>,
+    pub pending_head_candidates: Vec<BasicResult>,
+    pub prefetched_head_versions: Vec<(SizeType, u8)>,
     pub filter_func: Option<Arc<dyn Fn(&[u8]) -> bool + Send + Sync>>,
     pub callback: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -90,6 +92,8 @@ impl Default for ExtraWorkSpace {
             iterator_head_initialized: false,
             iterator_layer_states: Vec::new(),
             tikv_candidates: Vec::new(),
+            pending_head_candidates: Vec::new(),
+            prefetched_head_versions: Vec::new(),
             filter_func: None,
             callback: None,
         }

@@ -2100,3 +2100,126 @@ fn test_concurrent_fenced_read_postings_and_rejoin_metadata_sync() {
     assert!(vm_rejoiner.max_vid() >= 249);
 }
 
+#[test]
+fn test_unified_sharded_fenced_postings_and_sharded_version_map() {
+    use sptag::Core::Common::TikvVersionMap;
+    use sptag::Core::SPANN::Distributed::{
+        encode_fenced_live_posting, fenced_posting_sharded_key, unified_posting_mode_key,
+        FaultAction, FaultController, FaultRule, FaultStorage, FaultWaitResult,
+        UNIFIED_SHARDED_V1,
+    };
+    use sptag::Core::{IVersionMap, VERSION_DELETED, VERSION_UNINIT};
+
+    let storage = Arc::new(MemoryKV::new());
+    let ctrl = FaultController::new();
+    let timeout = Duration::from_secs(4);
+
+    // Enable unified sharded mode for layer 0 and pre-populate initial fenced LIVE postings.
+    storage
+        .put_str(&unified_posting_mode_key(0), UNIFIED_SHARDED_V1, timeout)
+        .unwrap();
+    storage
+        .put_str(
+            &fenced_posting_sharded_key(0, 100),
+            &encode_fenced_live_posting(b"p100_a"),
+            timeout,
+        )
+        .unwrap();
+    storage
+        .put_str(
+            &fenced_posting_sharded_key(0, 101),
+            &encode_fenced_live_posting(b"p101_a"),
+            timeout,
+        )
+        .unwrap();
+
+    let cfg = MembershipLeaseConfig {
+        lease_ttl: Duration::from_millis(500),
+        guard_band: Duration::from_millis(60),
+        renew_interval: Duration::from_millis(100),
+        max_write_rpc_deadline: Duration::from_millis(200),
+    };
+    let auth = Arc::new(MembershipLease::with_config(storage.clone(), cfg));
+    let slots = [MembershipLease::format_endpoint("unified-owner", "19020")];
+    auth.bootstrap(&slots, 64).unwrap();
+
+    // Arm persistent failures on integer cold `backing` reads (`get` / `multiget`) to prove
+    // unified mode executes ZERO dual-key cold fallback reads on reads, appends, or new heads!
+    ctrl.arm(FaultRule::persistent("storage.get.before", -1, FaultAction::Fail));
+    ctrl.arm(FaultRule::persistent(
+        "storage.multiget.before",
+        -1,
+        FaultAction::Fail,
+    ));
+
+    let fstore = FaultStorage::new(storage.clone(), ctrl.clone());
+    let old_io = Arc::new(
+        LeaseGuardedPostingIO::new(fstore.clone(), auth.clone(), &auth.read().unwrap().0, 1, 0)
+            .unwrap(),
+    );
+
+    let mut bufs = Vec::new();
+    let mut lens = Vec::new();
+    let mut seen = Vec::new();
+    old_io
+        .multi_get_streaming(&[100, 101, 102], &mut bufs, &mut lens, timeout, &mut |i, b| {
+            seen.push((i, b.to_vec()));
+        })
+        .unwrap();
+    assert_eq!(lens, vec![Some(6), Some(6), None]);
+    assert_eq!(seen, vec![(0, b"p100_a".to_vec()), (1, b"p101_a".to_vec())]);
+
+    // Append to existing sharded key 100 AND brand-new head 102 without touching `backing.get`!
+    let sizes = old_io
+        .multi_merge_dedup(
+            &[100, 102],
+            &[b"p100_ap100_b".to_vec(), b"p102_a".to_vec()],
+            6,
+            timeout,
+        )
+        .unwrap();
+    assert_eq!(sizes, vec![12, 6]);
+    assert_eq!(old_io.get(100, timeout).unwrap().unwrap(), b"p100_ap100_b");
+    assert_eq!(old_io.get(102, timeout).unwrap().unwrap(), b"p102_a");
+
+    // Verify `fence_pending` rotates sharded `s/<hex>/p/0/<head>` keys across epoch handover!
+    let pause = Arc::new(ctrl.arm_scoped(FaultRule::one_shot(
+        "storage.cas-posting.before",
+        101,
+        1,
+        FaultAction::Pause,
+    )));
+    let w_io = Arc::clone(&old_io);
+    let p_ref = Arc::clone(&pause);
+    let writer = thread::spawn(move || p_ref.track(|| w_io.merge(101, b"p101_z", timeout)));
+    assert_eq!(
+        pause.wait_for_paused_or_finished(timeout),
+        FaultWaitResult::Paused
+    );
+    auth.authorize(1, &slots, 128).unwrap();
+    auth.wait_and_activate_epoch(2, Instant::now() + timeout)
+        .unwrap();
+    pause.resume();
+    assert_eq!(writer.join().unwrap(), Err(ErrorCode::KeyConflict));
+
+    let new_io =
+        LeaseGuardedPostingIO::new(fstore, auth.clone(), &auth.read().unwrap().0, 1, 0).unwrap();
+    assert_eq!(new_io.get(101, timeout).unwrap().unwrap(), b"p101_a");
+
+    // Verify hash-sharded `TikvVersionMap` preserves `v:0:` substring & full CAS semantics.
+    let svm = TikvVersionMap::with_sharding(storage.clone(), 0, true);
+    let k5 = svm.version_key(5);
+    assert!(k5.starts_with("s/") && k5.contains("/v:0:0000000005"), "key={k5}");
+    svm.initialize(50, 1024, 1024, None).unwrap();
+    svm.advance_count_to(53).unwrap();
+    let vers = svm.batch_get_versions(&[0, 49, 50, 51], sptag::Core::VersionReadPolicy::UseCache);
+    assert_eq!(
+        vers,
+        vec![VERSION_UNINIT, VERSION_UNINIT, VERSION_DELETED, VERSION_DELETED]
+    );
+    assert!(svm.delete(10));
+    assert!(!svm.delete(10));
+    assert!(!svm.delete(51));
+}
+
+

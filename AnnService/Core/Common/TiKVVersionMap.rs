@@ -18,15 +18,28 @@ const BATCH_CHUNK_SIZE: usize = 4096;
 const MAX_CAS_CONFLICTS: usize = 256;
 const MAX_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Deterministic 1-byte Murmur3/SplitMix finalizer bucket (`0x00..=0xff`) for uniform TiKV region sharding.
+#[inline]
+pub fn tikv_shard_bucket(id: SizeType) -> u8 {
+    let mut x = id as u32;
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x85eb_ca6b);
+    x ^= x >> 13;
+    x = x.wrapping_mul(0xc2b2_ae35);
+    x ^= x >> 16;
+    (x & 0xff) as u8
+}
+
 /// TiKV-backed distributed `IVersionMap` storing per-VID version bytes and a layer count key.
 ///
 /// Key schema (before `TikvIo`'s `{key_prefix}_` namespace prefix):
 /// - `vi:{layer}` -> initial count, `vc:{layer}` -> published count
 /// - `vm:{layer}` -> highest reserved VID (may be ahead of `vc - 1`)
-/// - `v:{layer}:{vid:010}` -> `u8` version byte for one VID
+/// - `v:{layer}:{vid:010}` (or `s/{bucket:02x}/v:{layer}:{vid:010}` when hash-sharded) -> `u8` version byte
 pub struct TikvVersionMap {
     db: Arc<dyn KeyValueIO>,
     layer: i32,
+    sharded_keys: bool,
     count: AtomicI64,
     max_vid: AtomicI64,
     initial_count: AtomicI64,
@@ -38,6 +51,10 @@ pub struct TikvVersionMap {
 
 impl TikvVersionMap {
     pub fn new(db: Arc<dyn KeyValueIO>, layer: i32) -> Self {
+        Self::with_sharding(db, layer, false)
+    }
+
+    pub fn with_sharding(db: Arc<dyn KeyValueIO>, layer: i32, sharded_keys: bool) -> Self {
         let mut stripes = Vec::with_capacity(WRITE_STRIPES);
         for _ in 0..WRITE_STRIPES {
             stripes.push(Mutex::new(()));
@@ -45,6 +62,7 @@ impl TikvVersionMap {
         Self {
             db,
             layer,
+            sharded_keys,
             count: AtomicI64::new(0),
             max_vid: AtomicI64::new(-1),
             initial_count: AtomicI64::new(-1),
@@ -54,6 +72,11 @@ impl TikvVersionMap {
             metadata_lock: Mutex::new(()),
             write_stripes: stripes.into_boxed_slice(),
         }
+    }
+
+    #[inline]
+    pub fn is_sharded(&self) -> bool {
+        self.sharded_keys
     }
 
     #[inline]
@@ -117,10 +140,14 @@ impl TikvVersionMap {
         format!("vc:{}", self.layer)
     }
 
-    /// Formats the per-VID version key `v:{layer}:{vid:010}` (minimum 10 zero-padded digits).
+    /// Formats the per-VID version key (`v:{layer}:{vid:010}` or `s/{bucket:02x}/v:{layer}:{vid:010}`).
     #[inline]
     pub fn version_key(&self, vid: SizeType) -> String {
-        format!("v:{}:{:010}", self.layer, vid)
+        if self.sharded_keys {
+            format!("s/{:02x}/v:{}:{:010}", tikv_shard_bucket(vid), self.layer, vid)
+        } else {
+            format!("v:{}:{:010}", self.layer, vid)
+        }
     }
 
     /// Missing-key default version for this layer (`DefaultVersionForLayer()` in `TiKVVersionMap.h`):

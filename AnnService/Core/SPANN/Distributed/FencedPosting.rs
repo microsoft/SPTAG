@@ -2,15 +2,53 @@
 //! validating the roster. Once the roster is staged, the controller can invalidate
 //! every outstanding compare operand, including an absent key, before activation.
 use super::{LeaseGuardedPostingIO, MembershipLease, CONTROL_TIMEOUT};
+use crate::Core::Common::tikv_version_map::tikv_shard_bucket;
 use crate::Core::{CasResult, ErrorCode, KeyValueIO, SizeType, SptagResult};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PENDING: &str = "membership/v2/pending/";
 const DATA: &str = "membership/v2/posting/";
+const UNIFIED_PREFIX: &str = "membership/v2/unified/";
+pub const UNIFIED_SHARDED_V1: &[u8] = b"sharded_v1";
 const COLD: u8 = 0;
 const LIVE: u8 = 1;
 const RETIRED: u8 = 2;
 const HEADER: usize = 17;
+
+/// Control-plane marker key enabling single-key sharded fenced postings for `layer`
+/// (eliminating dual-key cold `backing` fallback reads and cold-promotion copy amplification).
+#[inline]
+pub fn unified_posting_mode_key(layer: usize) -> String {
+    format!("{UNIFIED_PREFIX}{layer}")
+}
+
+/// Formats the hash-sharded fenced posting record key `s/{bucket:02x}/p/{layer}/{head}`.
+#[inline]
+pub fn fenced_posting_sharded_key(layer: usize, head: SizeType) -> String {
+    format!("s/{:02x}/p/{layer}/{head}", tikv_shard_bucket(head))
+}
+
+/// Encodes `payload` as an initial `LIVE` fenced posting record (`[1B LIVE | 16B random gen | payload]`).
+#[inline]
+pub fn encode_fenced_live_posting(payload: &[u8]) -> Vec<u8> {
+    encode(LIVE, payload)
+}
+
+#[inline]
+fn is_valid_posting_record_key(key: &str) -> bool {
+    if key.starts_with(DATA) {
+        return true;
+    }
+    let b = key.as_bytes();
+    b.len() > 7
+        && b[0] == b's'
+        && b[1] == b'/'
+        && b[2].is_ascii_hexdigit()
+        && b[3].is_ascii_hexdigit()
+        && b[4] == b'/'
+        && b[5] == b'p'
+        && b[6] == b'/'
+}
 
 fn encode(tag: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER + payload.len());
@@ -29,6 +67,14 @@ fn decode(raw: Option<&[u8]>) -> SptagResult<(u8, &[u8])> {
 }
 
 impl MembershipLease {
+    pub(super) fn read_unified_sharded_mode(&self, layer: usize) -> SptagResult<bool> {
+        match self.db.get_str(&unified_posting_mode_key(layer), CONTROL_TIMEOUT)? {
+            None => Ok(false),
+            Some(v) if v.as_slice() == UNIFIED_SHARDED_V1 => Ok(true),
+            Some(_) => Err(ErrorCode::DiskIOFail),
+        }
+    }
+
     pub(super) fn fence_pending(&self, epoch: u32) -> SptagResult<()> {
         let prefix = format!("{PENDING}{epoch}/");
         for (ticket, bytes) in self.db.scan_prefix(&prefix, 0, CONTROL_TIMEOUT)? {
@@ -36,7 +82,7 @@ impl MembershipLease {
             let mut any_key = false;
             for key in text.split('\n').filter(|s| !s.is_empty()) {
                 any_key = true;
-                if !key.starts_with(DATA) {
+                if !is_valid_posting_record_key(key) {
                     return Err(ErrorCode::DiskIOFail);
                 }
                 let raw = self.db.get_str(key, CONTROL_TIMEOUT)?;
@@ -61,8 +107,65 @@ impl MembershipLease {
 }
 
 impl LeaseGuardedPostingIO {
+    #[inline]
     fn record(&self, head: SizeType) -> String {
-        format!("{DATA}{}/{head}", self.state.layer)
+        if self.state.unified_sharded {
+            fenced_posting_sharded_key(self.state.layer, head)
+        } else {
+            format!("{DATA}{}/{head}", self.state.layer)
+        }
+    }
+
+    pub(super) fn read_postings_streaming(
+        &self,
+        keys: &[SizeType],
+        lengths: &mut Vec<Option<usize>>,
+        timeout: Duration,
+        on_posting: &mut dyn FnMut(usize, &[u8]),
+    ) -> SptagResult<f64> {
+        if keys.is_empty() {
+            lengths.clear();
+            return Ok(0.0);
+        }
+        if self.state.unified_sharded {
+            if !self.state.backing.available() {
+                return Err(ErrorCode::EmptyDiskIO);
+            }
+            let t0 = Instant::now();
+            let names: Vec<_> = keys.iter().map(|&k| self.record(k)).collect();
+            let values = self.state.authority.db.multi_get_str(&names, timeout)?;
+            let io_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+            if values.len() != keys.len() {
+                return Err(ErrorCode::DiskIOFail);
+            }
+            lengths.clear();
+            lengths.reserve(values.len());
+            for (i, val) in values.iter().enumerate() {
+                match decode(val.as_deref())? {
+                    (LIVE, payload) => {
+                        lengths.push(Some(payload.len()));
+                        on_posting(i, payload);
+                    }
+                    _ => lengths.push(None),
+                }
+            }
+            return Ok(io_us);
+        }
+
+        let t0 = Instant::now();
+        let values = self.read_postings(keys, timeout)?;
+        let io_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        lengths.clear();
+        lengths.reserve(values.len());
+        for (i, opt) in values.iter().enumerate() {
+            if let Some(ref bytes) = opt {
+                lengths.push(Some(bytes.len()));
+                on_posting(i, bytes);
+            } else {
+                lengths.push(None);
+            }
+        }
+        Ok(io_us)
     }
 
     pub(super) fn read_postings(
@@ -74,6 +177,24 @@ impl LeaseGuardedPostingIO {
             return Ok(Vec::new());
         }
         let names: Vec<_> = keys.iter().map(|&k| self.record(k)).collect();
+        if self.state.unified_sharded {
+            if !self.state.backing.available() {
+                return Err(ErrorCode::EmptyDiskIO);
+            }
+            let mut values = self.state.authority.db.multi_get_str(&names, timeout)?;
+            if values.len() != keys.len() {
+                return Err(ErrorCode::DiskIOFail);
+            }
+            for val in &mut values {
+                match decode(val.as_deref())?.0 {
+                    LIVE => {
+                        val.as_mut().unwrap().drain(..HEADER);
+                    }
+                    _ => *val = None,
+                }
+            }
+            return Ok(values);
+        }
         if keys.len() >= 2 {
             let (values_res, backing_res) = std::thread::scope(|s| {
                 let names_ref = &names;
@@ -151,6 +272,7 @@ impl LeaseGuardedPostingIO {
             let raw = db.get_str(&key, budget)?;
             let (tag, bytes) = decode(raw.as_deref())?;
             let current = match tag {
+                COLD if state.unified_sharded => None,
                 COLD => state.backing.get(head, budget)?.filter(|v| !v.is_empty()),
                 LIVE => Some(bytes.to_vec()),
                 _ => None,
@@ -267,7 +389,7 @@ impl LeaseGuardedPostingIO {
             let mut tags = Vec::with_capacity(heads.len());
             for (i, raw_opt) in raws.iter().enumerate() {
                 let (tag, _) = decode(raw_opt.as_deref())?;
-                if tag == COLD {
+                if tag == COLD && !state.unified_sharded {
                     cold_pos.push(i);
                     cold_heads.push(heads[i]);
                 }

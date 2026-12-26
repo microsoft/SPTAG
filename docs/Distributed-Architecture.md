@@ -86,10 +86,14 @@ and [`AnnService/DistributedCluster/`](../AnnService/DistributedCluster/mod.rs).
 
 **Storage and rollout boundary.** This protocol requires linearizable single-key
 CAS, complete prefix scans and a shared control namespace. Upgrade all readers
-and writers together. The original cold postings stay immutable; leased reads
-resolve `membership/v2/posting/<layer>/<key>` first (cold, live or retired).
+and writers together. By default, legacy cold postings stay immutable and leased
+reads resolve `membership/v2/posting/<layer>/<key>` alongside the cold base; when
+`membership/v2/unified/<layer> = sharded_v1` is set (together with optional
+`TiKVHashShardKeys=true`), initial and live postings share a single hash-sharded
+fenced record layout (`s/<hex>/p/<layer>/<head>` and `s/<hex>/v:<layer>:<vid:010>`)
+with zero-copy streaming reads and zero dual-key fallback amplification.
 Direct raw reads can be stale. Writes add ticket, roster and generation RPCs;
-the overlay stores the full posting. The epoch fence covers posting mutations.
+the fenced record stores the full posting. The epoch fence covers posting mutations.
 Version keys, request receipts and topology use separate protocols; RawKV does
 not give an atomic transaction across them. A failed batch can be partly visible.
 

@@ -314,6 +314,13 @@ impl<T: VectorElement> SharedIndexState<T> {
             let setup_latency_ms = setup_start.elapsed().as_secs_f64() * 1000.0;
 
             local_results.reset();
+            ex_ws.pending_head_candidates.clear();
+            ex_ws.prefetched_head_versions.clear();
+            if is_target_layer && storage == Storage::TIKVIO && !head_candidates.is_empty() {
+                ex_ws
+                    .pending_head_candidates
+                    .extend_from_slice(&head_candidates);
+            }
             let step_res = searcher.search_index(
                 ex_ws,
                 &mut local_results,
@@ -322,6 +329,7 @@ impl<T: VectorElement> SharedIndexState<T> {
                 None,
                 is_target_layer,
             );
+            ex_ws.pending_head_candidates.clear();
             if let Err(err) = step_res {
                 if let Some(rented) = owned_ws {
                     self.return_extra_workspace(rented);
@@ -366,20 +374,51 @@ impl<T: VectorElement> SharedIndexState<T> {
                     }
                 }
                 if !unchecked_heads.is_empty() {
-                    let head_ids: Vec<SizeType> = unchecked_heads.iter().map(|h| h.vid).collect();
-                    let alive_flags = if storage == Storage::TIKVIO {
-                        let dynamic = self.dynamic_searchers.load().get(to_layer)
-                            .and_then(Option::as_ref).ok_or(ErrorCode::EmptyIndex)?;
-                        dynamic.try_contain_samples(&head_ids, ex_ws.version_read_policy)?
+                    if storage == Storage::TIKVIO {
+                        let mut missing_heads: Vec<BasicResult> = Vec::new();
+                        for head in unchecked_heads {
+                            if let Some(&(_, ver)) = ex_ws
+                                .prefetched_head_versions
+                                .iter()
+                                .find(|&&(id, _)| id == head.vid)
+                            {
+                                if ver != crate::Core::VERSION_DELETED {
+                                    query_add_point(&mut local_results, head.vid, head.dist);
+                                }
+                            } else {
+                                missing_heads.push(head);
+                            }
+                        }
+                        if !missing_heads.is_empty() {
+                            let head_ids: Vec<SizeType> =
+                                missing_heads.iter().map(|h| h.vid).collect();
+                            let dynamic = self
+                                .dynamic_searchers
+                                .load()
+                                .get(to_layer)
+                                .and_then(Option::as_ref)
+                                .ok_or(ErrorCode::EmptyIndex)?;
+                            let alive_flags =
+                                dynamic.try_contain_samples(&head_ids, ex_ws.version_read_policy)?;
+                            for (head, &alive) in missing_heads.iter().zip(alive_flags.iter()) {
+                                if alive != 0 {
+                                    query_add_point(&mut local_results, head.vid, head.dist);
+                                }
+                            }
+                        }
                     } else {
-                        searchers[to_layer].contain_samples(&head_ids, ex_ws.version_read_policy)
-                    };
-                    for (head, &alive) in unchecked_heads.iter().zip(alive_flags.iter()) {
-                        if alive != 0 {
-                            query_add_point(&mut local_results, head.vid, head.dist);
+                        let head_ids: Vec<SizeType> =
+                            unchecked_heads.iter().map(|h| h.vid).collect();
+                        let alive_flags =
+                            searchers[to_layer].contain_samples(&head_ids, ex_ws.version_read_policy);
+                        for (head, &alive) in unchecked_heads.iter().zip(alive_flags.iter()) {
+                            if alive != 0 {
+                                query_add_point(&mut local_results, head.vid, head.dist);
+                            }
                         }
                     }
                 }
+                ex_ws.prefetched_head_versions.clear();
             }
         }
 

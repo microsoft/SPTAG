@@ -25,7 +25,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 #[path = "FencedPosting.rs"]
-mod fenced_posting;
+pub mod fenced_posting;
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
 const MIN_RPC_BUDGET: Duration = Duration::from_millis(100);
@@ -625,6 +625,7 @@ struct LeaseGuardState {
     endpoint: String,
     base_key: SizeType,
     layer: usize,
+    pub(super) unified_sharded: bool,
     valid_until_ns: AtomicU64,
     inflight_writes: AtomicUsize,
     revoked: AtomicBool,
@@ -710,6 +711,7 @@ impl LeaseGuardedPostingIO {
             authority.renew_slot_lease(roster.epoch, slot, &endpoint, &mut seq, CONTROL_TIMEOUT)?
         };
 
+        let unified_sharded = authority.read_unified_sharded_mode(layer)?;
         let state = Arc::new(LeaseGuardState {
             parent,
             backing,
@@ -720,6 +722,7 @@ impl LeaseGuardedPostingIO {
             endpoint,
             base_key,
             layer,
+            unified_sharded,
             valid_until_ns: AtomicU64::new(valid_until_ns),
             inflight_writes: AtomicUsize::new(0),
             revoked: AtomicBool::new(false),
@@ -899,6 +902,17 @@ impl KeyValueIO for LeaseGuardedPostingIO {
 
     fn multi_get(&self, keys: &[SizeType], timeout: Duration) -> SptagResult<Vec<Option<Vec<u8>>>> {
         self.read_postings(keys, timeout)
+    }
+
+    fn multi_get_streaming(
+        &self,
+        keys: &[SizeType],
+        _buffers: &mut [Vec<u8>],
+        lengths: &mut Vec<Option<usize>>,
+        timeout: Duration,
+        on_posting: &mut dyn FnMut(usize, &[u8]),
+    ) -> SptagResult<f64> {
+        self.read_postings_streaming(keys, lengths, timeout, on_posting)
     }
 
     fn multi_get_str(&self, keys: &[String], timeout: Duration) -> SptagResult<Vec<Option<Vec<u8>>>> {

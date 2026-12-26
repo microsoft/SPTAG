@@ -178,6 +178,7 @@ pub struct Options {
     // Distributed VersionMap & Routing
     pub distributed_version_map: bool,
     pub search_check_version_map_only_layer0: bool,
+    pub tikv_hash_shard_keys: bool,
     pub version_chunk_size: i32,
     pub async_rpc_max_inflight: i32,
     pub remote_lock_ttl_ms: i32,
@@ -279,6 +280,8 @@ pub struct Options {
     pub mixed_query_scale: f32,
     pub rabitq_lcb_weight: f32,
     pub query_rng_factor: f32,
+    pub insert_max_check: i32,
+    pub insert_internal_result_num: i32,
 }
 
 impl Default for Options {
@@ -381,6 +384,7 @@ impl Default for Options {
 
             distributed_version_map: true,
             search_check_version_map_only_layer0: false,
+            tikv_hash_shard_keys: false,
             version_chunk_size: 4096,
             async_rpc_max_inflight: 0,
             remote_lock_ttl_ms: 30_000,
@@ -475,6 +479,8 @@ impl Default for Options {
             mixed_query_scale: 0.0,
             rabitq_lcb_weight: 0.0,
             query_rng_factor: 0.0,
+            insert_max_check: 0,
+            insert_internal_result_num: 0,
         }
     }
 }
@@ -852,6 +858,21 @@ impl Options {
                 "searchcheckversionmaponlylayer0" => {
                     if let Some(v) = parse_bool_ci(val) {
                         self.search_check_version_map_only_layer0 = v;
+                    }
+                }
+                "tikvhashshardkeys" => {
+                    if let Some(v) = parse_bool_ci(val) {
+                        self.tikv_hash_shard_keys = v;
+                    }
+                }
+                "insertmaxcheck" => {
+                    if let Ok(v) = val.parse() {
+                        self.insert_max_check = v;
+                    }
+                }
+                "insertinternalresultnum" => {
+                    if let Ok(v) = val.parse() {
+                        self.insert_internal_result_num = v;
                     }
                 }
                 "versionchunksize" => {
@@ -1411,6 +1432,9 @@ impl Options {
                 "mixedqueryscale" => self.mixed_query_scale.to_string(),
                 "rabitqlcbweight" => self.rabitq_lcb_weight.to_string(),
                 "queryrngfactor" => self.query_rng_factor.to_string(),
+                "tikvhashshardkeys" => self.tikv_hash_shard_keys.to_string(),
+                "insertmaxcheck" => self.insert_max_check.to_string(),
+                "insertinternalresultnum" => self.insert_internal_result_num.to_string(),
                 _ => String::new(),
             },
             _ => String::new(),
@@ -1573,6 +1597,17 @@ impl Options {
         writeln!(out, "Layers={}", self.layers).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "MaxID={}", self.max_id).map_err(|_| ErrorCode::DiskIOFail)?;
         writeln!(out, "ShareDB={}", self.share_db).map_err(|_| ErrorCode::DiskIOFail)?;
+        if self.tikv_hash_shard_keys {
+            writeln!(out, "TiKVHashShardKeys=true").map_err(|_| ErrorCode::DiskIOFail)?;
+        }
+        if self.insert_max_check > 0 {
+            writeln!(out, "InsertMaxCheck={}", self.insert_max_check)
+                .map_err(|_| ErrorCode::DiskIOFail)?;
+        }
+        if self.insert_internal_result_num > 0 {
+            writeln!(out, "InsertInternalResultNum={}", self.insert_internal_result_num)
+                .map_err(|_| ErrorCode::DiskIOFail)?;
+        }
         if !self.assign_vector_path.is_empty() {
             writeln!(out, "AssignVectorPath={}", self.assign_vector_path)
                 .map_err(|_| ErrorCode::DiskIOFail)?;

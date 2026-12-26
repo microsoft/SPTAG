@@ -54,6 +54,10 @@ pub use insert_identity::{
     resolve_insert_vids, resolve_insert_vids_with_coalescer, VmReservationCoalescer,
 };
 pub use membership_lease::{
+    fenced_posting::{
+        encode_fenced_live_posting, fenced_posting_sharded_key, unified_posting_mode_key,
+        UNIFIED_SHARDED_V1,
+    },
     LeaseGuardedPostingIO, MembershipLease, MembershipLeaseConfig, Roster, SlotLease,
 };
 pub use remote_lease_table::{RemoteLeaseGuard, RemoteLeaseTable, RemoteLockRouter};

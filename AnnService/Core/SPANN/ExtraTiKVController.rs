@@ -28,7 +28,7 @@ const MAX_DEADLINE_CAP: Duration = Duration::from_secs(60);
 const DEFAULT_SCAN_PAGE_LIMIT: u32 = 1024;
 const DEFAULT_MAX_RETRIES: usize = 10;
 const DEFAULT_MAX_CAS_CONFLICTS: usize = 64;
-const DEFAULT_CHANNELS_PER_STORE: usize = 16;
+const DEFAULT_CHANNELS_PER_STORE: usize = 32;
 
 /// Configuration for [`TikvIo`].
 #[derive(Debug, Clone)]
@@ -166,7 +166,9 @@ impl RegionCache {
 
     pub fn find_for_key(&self, key: &[u8]) -> Option<RegionInfo> {
         let guard = self.regions.read();
-        let (_, info) = guard.range(..=key.to_vec()).next_back()?;
+        let (_, info) = guard
+            .range::<[u8], _>((std::ops::Bound::Unbounded, std::ops::Bound::Included(key)))
+            .next_back()?;
         if key_in_range(key, &info.start_key, &info.end_key) {
             Some(info.clone())
         } else {
@@ -1349,19 +1351,24 @@ impl CoreState {
         &self,
         prefixed_keys: &[Vec<u8>],
     ) -> Vec<(RegionInfo, Vec<(usize, Vec<u8>)>)> {
-        let mut groups: HashMap<(u64, u64, String), (RegionInfo, Vec<(usize, Vec<u8>)>)> =
-            HashMap::new();
+        let mut groups: HashMap<(u64, u64), (RegionInfo, Vec<(usize, Vec<u8>)>)> = HashMap::new();
         let mut misses: Vec<usize> = Vec::new();
 
         {
             let guard = self.region_cache.regions.read();
             if !guard.is_empty() {
                 for (idx, pkey) in prefixed_keys.iter().enumerate() {
-                    if let Some((_, info)) = guard.range(..=pkey.clone()).next_back() {
+                    if let Some((_, info)) = guard
+                        .range::<[u8], _>((
+                            std::ops::Bound::Unbounded,
+                            std::ops::Bound::Included(pkey.as_slice()),
+                        ))
+                        .next_back()
+                    {
                         if !info.leader_addr.is_empty()
                             && key_in_range(pkey, &info.start_key, &info.end_key)
                         {
-                            let gkey = (info.region_id, info.store_id, info.leader_addr.clone());
+                            let gkey = (info.region_id, info.store_id);
                             let entry = groups
                                 .entry(gkey)
                                 .or_insert_with(|| (info.clone(), Vec::new()));
@@ -1397,7 +1404,7 @@ impl CoreState {
                     }
                 }
             };
-            let gkey = (region.region_id, region.store_id, region.leader_addr.clone());
+            let gkey = (region.region_id, region.store_id);
             let entry = groups
                 .entry(gkey)
                 .or_insert_with(|| (region, Vec::new()));
