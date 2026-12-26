@@ -33,6 +33,7 @@ Usage: ./Tools/ci/run_local_ci.sh [options]
 
 Options:
   --suite <name>         Suite to run: quick (default), all, docs, unit, dynamic-layer,
+                         distributed, distributed-containers, distributed-tikv,
                          asan, tikv-mock, rabitq, record-sift10m, verify-sift10m, ab, sift
   --profile <name>       Benchmark profile name in Tools/ci/profiles/ (for --suite sift)
   --profile-file <path>  Custom benchmark profile JSON file (for --suite sift)
@@ -74,7 +75,7 @@ if [ "$USE_DOCKER" -eq 1 ]; then
   done
   IMAGE_TAG="sptag-ci-ubuntu2404:local"
   echo "=== Building reproducible CI container ($IMAGE_TAG) ==="
-  docker build -t "$IMAGE_TAG" -f "$REPO_ROOT/Tools/ci/Dockerfile" "$REPO_ROOT/Tools/ci"
+  docker build -t "$IMAGE_TAG" -f "$REPO_ROOT/Tools/ci/Dockerfile" "$REPO_ROOT"
   echo "=== Running inside container ($IMAGE_TAG) ==="
   exec docker run --rm \
     -u "$(id -u):$(id -g)" \
@@ -117,6 +118,7 @@ fi
 
 build_baseline() {
   echo "=== Building Release Rust binaries & test suites (jobs=$JOBS) ==="
+  rustc -Vv
   RUSTFLAGS="${RUSTFLAGS:--D warnings}" cargo build --release --bins -j "$JOBS"
   RUSTFLAGS="${RUSTFLAGS:--D warnings}" cargo test --release --no-run -j "$JOBS"
 }
@@ -160,6 +162,7 @@ run_unit() {
     node Tools/quickstart.mjs target/release
   fi
   echo "=== [unit] Auto-discovering & running Rust unit tests ==="
+  cargo test --release --lib
   python3 Tools/ci/discover_tests.py --binary "$REPO_ROOT/target/release/SPTAGTest" \
     --mode unit --working-dir "$WORK_DIR/unit-cwd" --run
   echo "=== [unit] Running DedupCandidateTest visibility & max-heap suite ==="
@@ -178,7 +181,7 @@ run_asan() {
     ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:strict_string_checks=1" \
     RUSTFLAGS="-Zsanitizer=address" \
       cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu \
-      --test CommonHelperTest --test IniReaderTest --test ConcurrentHashMapTest --test DedupCandidateTest
+      --test CommonHelperTest --test IniReaderTest --test ConcurrentHashMapTest --test DedupCandidateTest --test DistributedTest
   else
     echo "WARN: nightly toolchain not installed; install via 'rustup toolchain install nightly -c rust-src' for ASAN."
     cargo test --release --test CommonHelperTest --test IniReaderTest --test ConcurrentHashMapTest --test DedupCandidateTest
@@ -195,6 +198,18 @@ run_rabitq() {
   build_baseline
   python3 Tools/ci/discover_tests.py --binary "$REPO_ROOT/target/release/SPTAGTest" \
     --only-suite RaBitQQuantizerTest --only-suite ReconstructIndexSimilarityTest --run
+}
+
+run_distributed() {
+  RUSTFLAGS="${RUSTFLAGS:--D warnings}" cargo test --release --lib \
+    --test DistributedTest --test DistributedFaultRecoveryTest -- --test-threads=1
+}
+
+run_distributed_containers() {
+  echo "=== [distributed-containers] Running Multi-Container Docker Distributed & Fault-Injection CI ==="
+  python3 Tools/ci/run_distributed_container_ci.py \
+    --repo-root "$REPO_ROOT" \
+    --output-json "$WORK_DIR/distributed-containers-report.json"
 }
 
 run_ab() {
@@ -341,6 +356,9 @@ case "$SUITE" in
   asan) run_asan ;;
   tikv-mock) run_tikv_mock ;;
   rabitq) run_rabitq ;;
+  distributed) run_distributed ;;
+  distributed-containers) run_distributed_containers ;;
+  distributed-tikv) bash Tools/ci/run_real_tikv_ci.sh ;;
   record-sift10m) run_record_sift10m ;;
   verify-sift10m) run_verify_sift10m ;;
   ab) run_ab ;;

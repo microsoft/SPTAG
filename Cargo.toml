@@ -2,6 +2,7 @@
 name = "sptag"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.100.1"
 license = "MIT"
 repository = "https://github.com/microsoft/SPTAG"
 build = "AnnService/build.rs"
@@ -49,6 +50,10 @@ path = "AnnService/SPFresh/main.rs"
 [[bin]]
 name = "balanceddatapartition"
 path = "AnnService/BalancedDataPartition/main.rs"
+
+[[bin]]
+name = "distributed"
+path = "AnnService/DistributedCluster/main.rs"
 
 [[bin]]
 name = "exact_truth"
@@ -150,6 +155,14 @@ path = "Test/src/TestDataGeneratorTest.rs"
 name = "TiKVIOTest"
 path = "Test/src/TiKVIOTest.rs"
 
+[[test]]
+name = "DistributedTest"
+path = "Test/src/DistributedTest.rs"
+
+[[test]]
+name = "DistributedFaultRecoveryTest"
+path = "Test/src/DistributedFaultRecoveryTest.rs"
+
 [dependencies]
 libc = "0.2"
 parking_lot = "0.12"
@@ -166,7 +179,7 @@ crc32fast = "1.4"
 base64 = "0.22"
 rand = "0.8"
 rand_chacha = "0.3"
-tokio = { version = "1.42", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
+tokio = { version = "1.42", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros", "signal"] }
 tonic = { version = "0.12", features = ["transport"] }
 prost = "0.13"
 prost-types = "0.13"
@@ -176,6 +189,7 @@ serde_json = "1.0"
 flate2 = "1.0"
 zstd = "0.13"
 tokio-stream = { version = "0.1", features = ["net"] }
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3.14"

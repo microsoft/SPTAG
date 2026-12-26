@@ -52,11 +52,13 @@ compatibility with C++ SPTAG (`users/qiazh/pre-merge-tikv-bugfix`).
 
 ## Build & verify
 
-Only a standard Rust toolchain (`rustup`, `cargo >= 1.80`) and system C/C++ linker (`build-essential` on Linux or MSVC Build Tools on Windows) are needed; `protoc` is vendored automatically.
+Use `rustup` and a system C/C++ linker (`build-essential` on Linux or MSVC Build Tools on Windows). The repository pins Rust **1.100.1** in [rust-toolchain.toml](rust-toolchain.toml); Cargo requires at least that version. `protoc` is vendored automatically.
 
 ```bash
 GIT_LFS_SKIP_SMUDGE=1 git clone --branch users/zhangt/main-rust https://github.com/microsoft/SPTAG.git
 cd SPTAG
+rustup toolchain install --no-self-update
+rustc -V
 
 # Build SPTAG library and all 9 binaries into target/release/
 cargo build --release

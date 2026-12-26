@@ -35,7 +35,9 @@ AsyncRpcMaxInflight=512
 
 | Logical key | Value | Description |
 | --- | --- | --- |
-| `vc:{layer}` | `SizeType` bytes | Current vector count for this layer. |
+| `vi:{layer}` | `SizeType` bytes | Immutable initial cold-build vector count for this layer. |
+| `vc:{layer}` | `SizeType` bytes | Published vector watermark for this layer. |
+| `vm:{layer}` | `SizeType` bytes | Highest reserved VID (`>= vc - 1`). |
 | `v:{layer}:{vid}` | `uint8_t` | Version byte for one VID. `vid` is zero-padded to 10 digits so TiKV regions can be pre-split by VID range. |
 
 Version byte meanings:
@@ -46,7 +48,7 @@ Version byte meanings:
 | `0xff` | Uninitialized live slot, matching local `VersionLabel` behavior. |
 | `0x00..0x7f` | Active version values used by reassign/update logic. |
 
-Missing per-VID keys use a code-defined layer default: layer 0 defaults to alive version `0x00`, while non-leaf layers default to deleted `0xfe`. Invalid VIDs or failed reads are treated as `0xfe` during read paths. This is conservative: unknown version state is filtered as deleted.
+Missing per-VID keys within the cold base range `[0, vi:{layer})` use the layer default: layer 0 defaults to alive `0xff` (`VERSION_UNINIT`), while non-leaf layers default to deleted `0xfe`. Dynamic VIDs `>= vi:{layer}` materialize their per-VID byte via CAS before posting append, so an absent key at `vid >= vi:{layer}` unambiguously denotes an unallocated/unmaterialized slot (`0xfe`). Invalid VIDs are filtered as `0xfe`.
 
 ## Object Wiring
 
@@ -89,7 +91,7 @@ The count key is saved after the extension.
 
 ### Delete
 
-`Delete(VID)` writes `0xfe` to that VID's key. It uses a striped per-VID mutex to serialize read-modify-write operations in this process.
+`Delete(VID)` transitions a live cold or materialized dynamic VID to `0xfe` via atomic TiKV `CompareAndSwap` under a striped local mutex, returning `VectorNotFound` for out-of-range, unallocated (`vid >= vi:{layer}` with absent key), or already-deleted VIDs so concurrent cross-worker deletes admit at most one winner.
 
 ### Set Version
 
@@ -186,17 +188,14 @@ For non-TiKV storage, the local version map still performs per-vector `Deleted(V
 
 ## Cache Design
 
-TiKV distributed VM no longer keeps a local version cache. Each single or batch read goes to TiKV and falls back to the code-defined layer default for missing per-VID keys.
-
-During `AddIndex`, newly allocated VIDs can use the TiKV version map's default alive version directly, avoiding a point `Get` for keys that are known not to be materialized yet.
+TiKV distributed VM no longer keeps a local version cache. Cold base VIDs `[0, vi:{layer})` fall back to the layer default when absent, while dynamic inserts (`vid >= vi:{layer}`) materialize `v:{layer}:{vid}` via write-once CAS before any posting entry is appended.
 
 ## Failure And Missing-Key Behavior
 
-Read-side behavior is fail-closed:
+Read-side behavior:
 
-- Missing count key on load sets count to `0` and logs a warning.
-- Missing per-VID keys use the code-defined layer default.
-- Failed `MultiGet` logs a warning and unresolved valid VIDs use the code-defined layer default.
+- Checked search/maintenance paths propagate TiKV metadata or version-read I/O errors instead of masking outages as empty results.
+- Missing per-VID keys in `[0, vi:{layer})` use the layer default; missing keys at `vid >= vi:{layer}` resolve to `0xfe` (unallocated).
 
 Write-side behavior:
 

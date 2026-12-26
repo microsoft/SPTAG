@@ -6,6 +6,7 @@ pub mod Aggregator;
 pub mod BalancedDataPartition;
 pub mod Client;
 pub mod Core;
+pub mod DistributedCluster;
 pub mod Helper;
 pub mod IndexBuilder;
 pub mod IndexSearcher;

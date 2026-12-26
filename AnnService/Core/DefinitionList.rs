@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-/// Exact mapping of `SPTAG::ErrorCode` from `DefinitionList.h`.
+/// Preserves `SPTAG::ErrorCode` values; distributed extensions follow `Undefined`.
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Error)]
 pub enum ErrorCode {
@@ -66,6 +66,9 @@ pub enum ErrorCode {
 
     #[error("Undefined")]
     Undefined = 0x5007,
+
+    #[error("Idempotency_Conflict")]
+    IdempotencyConflict = 0x5008,
 }
 
 impl ErrorCode {

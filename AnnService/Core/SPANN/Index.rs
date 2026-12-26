@@ -1,6 +1,7 @@
 //! `SpannIndex<T>` top-level SPANN/SPFresh index orchestrator.
 //! Owned by Wave 2 `w2-spann-dynamic`.
 
+use crate::Core::SPANN::Distributed::{InsertDelivery, WorkerNode};
 use crate::Core::SPANN::extra_dynamic_searcher::ExtraDynamicSearcher;
 use crate::Core::SPANN::spann_result_iterator::SpannResultIterator;
 use crate::Core::SPANN::options::Options;
@@ -8,7 +9,7 @@ use crate::SSDServing::select_head::select_head_internal;
 use crate::Core::SPANN::shared_index_state::SharedIndexState;
 use crate::Core::SPANN::extra_static_searcher::ExtraStaticSearcher;
 use crate::Core::SPANN::stats::SearchStats;
-use crate::Core::SPANN::iextra_searcher::IExtraSearcher;
+use crate::Core::SPANN::iextra_searcher::{IExtraSearcher, SpannParentOps};
 use crate::Core::SPANN::extra_workspace::ExtraWorkSpace;
 use crate::Core::SPANN::SpannIndexOps;
 use crate::Core::{
@@ -80,10 +81,38 @@ impl<T: VectorElement> SpannIndex<T> {
             .and_then(|o| o.clone())
     }
 
+    /// Binds (or detaches) a distributed `WorkerNode` across all dynamic SPANN layers.
+    pub fn set_worker(&self, router: Option<Arc<WorkerNode>>) -> SptagResult<()> {
+        let searchers = self.state.dynamic_searchers.read().clone();
+        for dyn_opt in searchers {
+            if let Some(ds) = dyn_opt {
+                ds.set_worker(router.clone())?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn load_index_from_folder(folder: &Path) -> SptagResult<Self> {
         let idx = Self::new();
         idx.load_from_folder(folder)?;
         Ok(idx)
+    }
+
+    /// Publishes an immutable cold SPANN base index (`SPB1` manifest + 256 KiB SHA-256 paged blobs)
+    /// into TiKV `hs/base/v1/*`, 1:1 compatible with C++ `Index<T>::PublishDistributedBase`.
+    pub fn publish_distributed_base(dir: &Path, pd: &str, prefix: &str, shards: i32) -> bool {
+        crate::Core::SPANN::distributed_base::publish_distributed_base::<T>(dir, pd, prefix, shards)
+    }
+
+    /// Provisions and opens a stateless SPANN worker on an empty local directory `local_root`
+    /// directly from TiKV `hs/base/v1/root` + `HeadSyncLog::read_base_cut`, 1:1 compatible
+    /// with C++ `Index<T>::OpenDistributedBase`.
+    pub fn open_distributed_base(
+        local_root: &Path,
+        pd: &str,
+        prefix: &str,
+    ) -> Option<Arc<Self>> {
+        crate::Core::SPANN::distributed_base::open_distributed_base::<T>(local_root, pd, prefix)
     }
 
     /// Loads SPANN index from `folder`, preserving recovery flags (`recovery`, `enable_wal`,
@@ -93,9 +122,15 @@ impl<T: VectorElement> SpannIndex<T> {
         let mut ini = IniReader::new();
         ini.load_ini_file(&ini_path)?;
 
-        let (pre_recovery, pre_wal, pre_pb_path) = {
+        let (pre_recovery, pre_wal, pre_pb_path, pre_pd, pre_prefix) = {
             let g = self.state.options.read();
-            (g.recovery, g.enable_wal, g.persistent_buffer_path.clone())
+            (
+                g.recovery,
+                g.enable_wal,
+                g.persistent_buffer_path.clone(),
+                g.tikv_pd_addresses.clone(),
+                g.tikv_key_prefix.clone(),
+            )
         };
 
         {
@@ -111,6 +146,12 @@ impl<T: VectorElement> SpannIndex<T> {
             }
             if !pre_pb_path.is_empty() {
                 opts.persistent_buffer_path = pre_pb_path;
+            }
+            if pre_pd != "127.0.0.1:2379" && !pre_pd.is_empty() {
+                opts.tikv_pd_addresses = pre_pd;
+            }
+            if pre_prefix != "spann" && !pre_prefix.is_empty() {
+                opts.tikv_key_prefix = pre_prefix;
             }
             self.state.options.store(opts);
         }
@@ -184,63 +225,112 @@ impl<T: VectorElement> SpannIndex<T> {
             }
         }
 
-        // Load top in-memory head index (from `persistent_buffer_path` if `recovery` is active)
-        let head_folder = if opts_snap.recovery
-            && !opts_snap.persistent_buffer_path.is_empty()
-            && opts_snap.persistent_buffer_path != ":memory:"
-        {
-            let ckpt_head =
-                Path::new(&opts_snap.persistent_buffer_path).join(&opts_snap.head_index_folder);
-            if ckpt_head.exists() {
-                ckpt_head
+        let opts_snap = self.state.options.read().clone();
+        let quantizer_snap = self.state.quantizer.read().clone();
+        let stored_dim = if let Some(ref q) = quantizer_snap {
+            q.num_subvectors()
+        } else {
+            opts_snap.dim
+        };
+        let stored_bytes = self.state.stored_vector_bytes();
+        let expected_digest = self.state.head_gen.lock().distributed_base_digest.clone();
+
+        if let Some(installed) = crate::Core::SPANN::head_generation::try_load_installed_heads(
+            &opts_snap,
+            stored_dim,
+            stored_bytes,
+            &expected_digest,
+            quantizer_snap.as_ref(),
+        )? {
+            let top_idx = installed.top_index;
+            if top_idx.get_vector_value_type() == VectorValueType::UInt8 {
+                if let Some(q) = quantizer_snap.clone() {
+                    top_idx.set_quantizer(Some(q));
+                    top_idx.set_quantizer_adc(opts_snap.enable_adc);
+                }
+            }
+            let _ = top_idx.set_parameter(
+                "NumberOfThreads",
+                &opts_snap.ssd_number_of_threads.to_string(),
+                None,
+            );
+            let _ = top_idx.set_parameter("RebuildThreads", "1", None);
+            let _ = top_idx.set_parameter("MaxCheck", &opts_snap.max_check.to_string(), None);
+            let _ = top_idx.set_parameter(
+                "HashTableExponent",
+                &opts_snap.hash_exp.to_string(),
+                None,
+            );
+            self.state
+                .replace_top_local_to_global_slots(&installed.local_to_global);
+            self.state.numa_top_replicas.store(Vec::new());
+            self.state.top_index.store(Some(top_idx));
+            *self.state.head_gen.lock() = installed.tracker;
+        } else {
+            // Load top in-memory head index (from `persistent_buffer_path` if `recovery` is active)
+            let head_folder = if opts_snap.recovery
+                && !opts_snap.persistent_buffer_path.is_empty()
+                && opts_snap.persistent_buffer_path != ":memory:"
+            {
+                let ckpt_head =
+                    Path::new(&opts_snap.persistent_buffer_path).join(&opts_snap.head_index_folder);
+                if ckpt_head.exists() {
+                    ckpt_head
+                } else {
+                    folder.join(&opts_snap.head_index_folder)
+                }
             } else {
                 folder.join(&opts_snap.head_index_folder)
-            }
-        } else {
-            folder.join(&opts_snap.head_index_folder)
-        };
+            };
 
-        let top_idx = load_mem_index_from_folder(&head_folder)?;
-        if top_idx.get_vector_value_type() == VectorValueType::UInt8 {
-            if let Some(q) = self.state.quantizer.read().clone() {
-                top_idx.set_quantizer(Some(q));
-                top_idx.set_quantizer_adc(opts_snap.enable_adc);
+            let top_idx = load_mem_index_from_folder(&head_folder)?;
+            if top_idx.get_vector_value_type() == VectorValueType::UInt8 {
+                if let Some(q) = quantizer_snap.clone() {
+                    top_idx.set_quantizer(Some(q));
+                    top_idx.set_quantizer_adc(opts_snap.enable_adc);
+                }
             }
-        }
-        let _ = top_idx.set_parameter(
-            "NumberOfThreads",
-            &opts_snap.ssd_number_of_threads.to_string(),
-            None,
-        );
-        let _ = top_idx.set_parameter("RebuildThreads", "1", None);
-        let _ = top_idx.set_parameter("MaxCheck", &opts_snap.max_check.to_string(), None);
-        let _ =
-            top_idx.set_parameter("HashTableExponent", &opts_snap.hash_exp.to_string(), None);
+            let _ = top_idx.set_parameter(
+                "NumberOfThreads",
+                &opts_snap.ssd_number_of_threads.to_string(),
+                None,
+            );
+            let _ = top_idx.set_parameter("RebuildThreads", "1", None);
+            let _ = top_idx.set_parameter("MaxCheck", &opts_snap.max_check.to_string(), None);
+            let _ =
+                top_idx.set_parameter("HashTableExponent", &opts_snap.hash_exp.to_string(), None);
 
-        // Load `top_local_to_global_id`
-        let head_id_path = if opts_snap.recovery
-            && !opts_snap.persistent_buffer_path.is_empty()
-            && opts_snap.persistent_buffer_path != ":memory:"
-        {
-            let ckpt_hid =
-                Path::new(&opts_snap.persistent_buffer_path).join(&opts_snap.head_id_file);
-            if ckpt_hid.exists() {
-                ckpt_hid
+            // Load `top_local_to_global_id`
+            let head_id_path = if opts_snap.recovery
+                && !opts_snap.persistent_buffer_path.is_empty()
+                && opts_snap.persistent_buffer_path != ":memory:"
+            {
+                let ckpt_hid =
+                    Path::new(&opts_snap.persistent_buffer_path).join(&opts_snap.head_id_file);
+                if ckpt_hid.exists() {
+                    ckpt_hid
+                } else {
+                    folder.join(&opts_snap.head_id_file)
+                }
             } else {
                 folder.join(&opts_snap.head_id_file)
-            }
-        } else {
-            folder.join(&opts_snap.head_id_file)
-        };
+            };
 
-        self.state.top_local_to_global_id.load_from_file(
-            &head_id_path,
-            opts_snap.dataset_rows_in_block,
-            opts_snap.dataset_capacity,
-        )?;
-        self.state
-            .rebuild_top_global_to_local(top_idx.get_num_samples());
-        self.state.top_index.store(Some(top_idx));
+            self.state.top_local_to_global_id.load_from_file(
+                &head_id_path,
+                opts_snap.dataset_rows_in_block,
+                opts_snap.dataset_capacity,
+            )?;
+            self.state
+                .rebuild_top_global_to_local(top_idx.get_num_samples());
+            self.state.numa_top_replicas.store(Vec::new());
+            self.state.top_index.store(Some(top_idx));
+            let prev_digest = self.state.head_gen.lock().distributed_base_digest.clone();
+            *self.state.head_gen.lock() = crate::Core::SPANN::head_generation::HeadGenTracker {
+                distributed_base_digest: prev_digest,
+                ..crate::Core::SPANN::head_generation::HeadGenTracker::default()
+            };
+        }
 
         self.state.allocator.set_vector_size(opts_snap.vector_size);
 
@@ -312,14 +402,9 @@ impl<T: VectorElement> SpannIndex<T> {
             }
             if layer_idx == 0 {
                 if let Some(ref ds) = dyn_opt {
-                    max_replayed = max_replayed.max(ds.max_replayed_vid());
+                    max_replayed = max_replayed.max(ds.max_known_vid());
                 }
                 let samples = searcher.get_num_samples();
-                if let Ok(contained) = searcher.get_contained_ids() {
-                    if let Some(&mx) = contained.iter().max() {
-                        max_replayed = max_replayed.max(mx as i32);
-                    }
-                }
                 if samples > 0 {
                     max_replayed = max_replayed.max((samples - 1) as i32);
                 }
@@ -1352,6 +1437,30 @@ impl<T: VectorElement> SpannIndex<T> {
         with_meta_index: bool,
         normalized: bool,
     ) -> SptagResult<Vec<SizeType>> {
+        self.add_index_distributed(
+            data,
+            vector_num,
+            dimension,
+            metadata,
+            with_meta_index,
+            normalized,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_index_distributed(
+        &self,
+        data: &[u8],
+        vector_num: SizeType,
+        dimension: DimensionType,
+        metadata: Option<Arc<dyn MetadataSet>>,
+        with_meta_index: bool,
+        normalized: bool,
+        item_keys: Option<&[String]>,
+        pending: Option<&InsertDelivery>,
+    ) -> SptagResult<Vec<SizeType>> {
         let (storage, method, threads, capacity) = {
             let g = self.state.options.read();
             (
@@ -1381,9 +1490,25 @@ impl<T: VectorElement> SpannIndex<T> {
 
         // Phase 1 Lock Hierarchy:
         // 1. Acquire `checkpoint_lock.read()`.
-        // 2. Acquire `allocator.add_lock`, allocate `[begin, end)` + metadata, update `vector_size`,
+        // 2. If distributed shared insert allocator is active, resolve idempotent VIDs via `vm:0` CAS.
+        // 3. Acquire `allocator.add_lock`, allocate `[begin, end)` + metadata, update `vector_size`,
         //    and release `allocator.add_lock` BEFORE posting search/append!
         let _ckpt_guard = self.state.checkpoint_lock.read();
+
+        let assigned_ids = if layer0.has_shared_insert_allocator() {
+            let row_width = if data.len() == (vector_num as usize) * (dimension as usize)
+                && std::mem::size_of::<T>() != 1
+            {
+                dimension as usize
+            } else {
+                (dimension as usize) * std::mem::size_of::<T>()
+            };
+            Some(layer0.resolve_insert_ids(vector_num, item_keys, data, row_width)?)
+        } else if item_keys.is_some() {
+            return Err(ErrorCode::Undefined);
+        } else {
+            None
+        };
 
         if with_meta_index && self.state.meta_to_vec.read().is_none() {
             *self.state.meta_to_vec.write() = Some(HashMap::new());
@@ -1400,7 +1525,14 @@ impl<T: VectorElement> SpannIndex<T> {
             }
         }
 
-        let (begin, end) = {
+        let (begin, end) = if let Some(ids) = assigned_ids.as_ref().filter(|_| {
+            metadata.is_none() && !with_meta_index && self.state.metadata.load().is_none()
+        }) {
+            // Replaying a reservation must not consume another local VID range.
+            let end = ids.iter().max().and_then(|v| v.checked_add(1)).ok_or(ErrorCode::KeyOverFlow)?;
+            self.state.allocator.bump_vector_size_at_least(end);
+            (ids[0], end)
+        } else {
             let idx_meta = self.state.metadata.read().clone();
             let mut m2v_guard = self.state.meta_to_vec.write();
             self.state.allocator.allocate_batch(
@@ -1416,7 +1548,13 @@ impl<T: VectorElement> SpannIndex<T> {
             )?
         };
 
-        let vids: Vec<SizeType> = (begin..end).collect();
+        let vids: Vec<SizeType> = if let Some(ref assigned) = assigned_ids {
+            assigned.clone()
+        } else if let Some(ds0) = self.dynamic_searcher(0) {
+            (begin..end).map(|i| ds0.allocate_global_vid(i)).collect()
+        } else {
+            (begin..end).collect()
+        };
         let quantizer = self.state.quantizer.read().clone();
 
         let mut assign_vs_opt: Option<BasicVectorSet> = None;
@@ -1538,8 +1676,16 @@ impl<T: VectorElement> SpannIndex<T> {
         let mut ws = self.state.rent_extra_workspace();
         ws.deduper.clear();
         ws.posting_ids.clear();
-        let res =
-            layer0.add_index_with_assign(&mut ws, &vector_set, assign_vs_opt.as_ref(), begin, false);
+        let first_vid = vids.first().copied().unwrap_or(begin);
+        let res = layer0.add_index_distributed(
+            &mut ws,
+            &vector_set,
+            assign_vs_opt.as_ref(),
+            first_vid,
+            false,
+            assigned_ids.as_deref(),
+            pending,
+        );
         self.state.return_extra_workspace(ws);
         res?;
 
@@ -1675,44 +1821,50 @@ impl<T: VectorElement> SpannIndex<T> {
         }
 
         if pb_path != ":memory:" {
-            let pb_dir = Path::new(&pb_path);
-            fs::create_dir_all(pb_dir).map_err(|_| ErrorCode::FailedCreateFile)?;
             let opts = self.state.options.read().clone();
-            let mut head_old_to_new: Vec<SizeType> = Vec::new();
-            if let Some(ref top) = *self.state.top_index.read() {
-                top.save_index_to_folder_with_mapping(
-                    &pb_dir.join(&opts.head_index_folder),
-                    Some(&mut head_old_to_new),
-                )?;
-                if !head_old_to_new.is_empty() {
-                    let cur_slots = crate::Core::SPANN::iextra_searcher::SpannParentOps::snapshot_top_local_to_global_slots(self.state.as_ref());
-                    let new_len =
-                        (top.get_num_samples() - top.get_num_deleted()).max(0) as usize;
-                    let mut remapped = vec![-1 as SizeType; new_len];
-                    for (old_i, &gid) in cur_slots.iter().enumerate() {
-                        if let Some(&new_i) = head_old_to_new.get(old_i) {
-                            if new_i >= 0 && (new_i as usize) < remapped.len() {
-                                remapped[new_i as usize] = gid;
+            if opts.storage == Storage::TIKVIO && opts.layers == 1 {
+                for searcher in &searchers {
+                    searcher.checkpoint_heads()?;
+                }
+            } else {
+                let pb_dir = Path::new(&pb_path);
+                fs::create_dir_all(pb_dir).map_err(|_| ErrorCode::FailedCreateFile)?;
+                let mut head_old_to_new: Vec<SizeType> = Vec::new();
+                if let Some(ref top) = *self.state.top_index.read() {
+                    top.save_index_to_folder_with_mapping(
+                        &pb_dir.join(&opts.head_index_folder),
+                        Some(&mut head_old_to_new),
+                    )?;
+                    if !head_old_to_new.is_empty() {
+                        let cur_slots = crate::Core::SPANN::iextra_searcher::SpannParentOps::snapshot_top_local_to_global_slots(self.state.as_ref());
+                        let new_len =
+                            (top.get_num_samples() - top.get_num_deleted()).max(0) as usize;
+                        let mut remapped = vec![-1 as SizeType; new_len];
+                        for (old_i, &gid) in cur_slots.iter().enumerate() {
+                            if let Some(&new_i) = head_old_to_new.get(old_i) {
+                                if new_i >= 0 && (new_i as usize) < remapped.len() {
+                                    remapped[new_i as usize] = gid;
+                                }
                             }
                         }
+                        let remapped_ds = Dataset::<SizeType>::with_shape(
+                            remapped.len() as SizeType,
+                            1,
+                            opts.dataset_rows_in_block,
+                            opts.dataset_capacity,
+                            Some(&remapped),
+                        );
+                        remapped_ds.save_to_file(&pb_dir.join(&opts.head_id_file))?;
+                    } else {
+                        self.state
+                            .top_local_to_global_id
+                            .save_to_file(&pb_dir.join(&opts.head_id_file))?;
                     }
-                    let remapped_ds = Dataset::<SizeType>::with_shape(
-                        remapped.len() as SizeType,
-                        1,
-                        opts.dataset_rows_in_block,
-                        opts.dataset_capacity,
-                        Some(&remapped),
-                    );
-                    remapped_ds.save_to_file(&pb_dir.join(&opts.head_id_file))?;
                 } else {
                     self.state
                         .top_local_to_global_id
                         .save_to_file(&pb_dir.join(&opts.head_id_file))?;
                 }
-            } else {
-                self.state
-                    .top_local_to_global_id
-                    .save_to_file(&pb_dir.join(&opts.head_id_file))?;
             }
         }
 

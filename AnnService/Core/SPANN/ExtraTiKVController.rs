@@ -6,7 +6,7 @@ use crate::Core::SPANN::kvproto::{
     kvrpcpb,
     metapb,
     pdpb::{self, pd_client::PdClient},
-    tikvpb::tikv_client::TikvClient,
+    tikvpb::{self, tikv_client::TikvClient},
 };
 use crate::Core::SPANN::posting_count_cache::{PostingCountCache, DEFAULT_POSTING_COUNT_CACHE_CAPACITY};
 use dashmap::DashMap;
@@ -28,7 +28,266 @@ const MAX_DEADLINE_CAP: Duration = Duration::from_secs(60);
 const DEFAULT_SCAN_PAGE_LIMIT: u32 = 1024;
 const DEFAULT_MAX_RETRIES: usize = 10;
 const DEFAULT_MAX_CAS_CONFLICTS: usize = 64;
-const DEFAULT_CHANNELS_PER_STORE: usize = 16;
+const DEFAULT_CHANNELS_PER_STORE: usize = 32;
+const DEFAULT_BATCH_STREAMS_PER_STORE: usize = 4;
+const MAX_BATCH_COMMANDS_PER_FRAME: usize = 128;
+
+enum BatchStreamOutcome {
+    Responses(Vec<Option<tikvpb::batch_commands_response::Response>>),
+    Unsupported,
+    TransportError,
+}
+
+struct PendingBatchCall {
+    slots: Mutex<Vec<Option<tikvpb::batch_commands_response::Response>>>,
+    remaining: AtomicUsize,
+    reply_tx: Mutex<Option<tokio::sync::oneshot::Sender<BatchStreamOutcome>>>,
+}
+
+impl PendingBatchCall {
+    fn fail(&self, outcome: BatchStreamOutcome) {
+        if let Some(tx) = self.reply_tx.lock().take() {
+            let _ = tx.send(outcome);
+        }
+    }
+}
+
+struct BatchSubmission {
+    reqs: Vec<tikvpb::batch_commands_request::Request>,
+    call: Arc<PendingBatchCall>,
+}
+
+struct BatchStreamSlot {
+    client: TikvClient<Channel>,
+    unsupported: Arc<AtomicBool>,
+    sender: Mutex<Option<tokio::sync::mpsc::UnboundedSender<BatchSubmission>>>,
+}
+
+impl BatchStreamSlot {
+    fn new(client: TikvClient<Channel>, unsupported: Arc<AtomicBool>) -> Arc<Self> {
+        Arc::new(Self {
+            client,
+            unsupported,
+            sender: Mutex::new(None),
+        })
+    }
+
+    async fn submit(
+        self: &Arc<Self>,
+        reqs: Vec<tikvpb::batch_commands_request::Request>,
+        deadline: Duration,
+    ) -> BatchStreamOutcome {
+        if reqs.is_empty() {
+            return BatchStreamOutcome::Responses(Vec::new());
+        }
+        if self.unsupported.load(Ordering::Acquire) {
+            return BatchStreamOutcome::Unsupported;
+        }
+        let n = reqs.len();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let call = Arc::new(PendingBatchCall {
+            slots: Mutex::new(vec![None; n]),
+            remaining: AtomicUsize::new(n),
+            reply_tx: Mutex::new(Some(reply_tx)),
+        });
+
+        let mut sub_opt = Some(BatchSubmission {
+            reqs,
+            call: Arc::clone(&call),
+        });
+        {
+            let mut guard = self.sender.lock();
+            if let Some(ref tx) = *guard {
+                match tx.send(sub_opt.take().unwrap()) {
+                    Ok(()) => {}
+                    Err(closed) => {
+                        sub_opt = Some(closed.0);
+                        *guard = None;
+                    }
+                }
+            }
+            if let Some(sub) = sub_opt.take() {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                let _ = tx.send(sub);
+                *guard = Some(tx);
+                let slot_ref = Arc::clone(self);
+                tokio::spawn(async move {
+                    slot_ref.run_stream_loop(rx).await;
+                });
+            }
+        }
+
+        match tokio::time::timeout(deadline, reply_rx).await {
+            Ok(Ok(outcome)) => outcome,
+            _ => BatchStreamOutcome::TransportError,
+        }
+    }
+
+    async fn run_stream_loop(
+        self: Arc<Self>,
+        rx: tokio::sync::mpsc::UnboundedReceiver<BatchSubmission>,
+    ) {
+        let rx_shared = Arc::new(tokio::sync::Mutex::new(rx));
+        let rx_writer = Arc::clone(&rx_shared);
+        let (wire_tx, wire_rx) =
+            tokio::sync::mpsc::unbounded_channel::<tikvpb::BatchCommandsRequest>();
+        let inflight: Arc<DashMap<u64, (Arc<PendingBatchCall>, usize)>> = Arc::new(DashMap::new());
+        let inflight_writer = Arc::clone(&inflight);
+        let slot_writer = Arc::clone(&self);
+
+        // Spawn writer BEFORE awaiting `client.batch_commands(...)`: TiKV's `grpcio` server
+        // coalesces initial response HEADERS with the first `BatchCommandsResponse`, so the
+        // client must transmit the first `BatchCommandsRequest` DATA frame without waiting
+        // for response HEADERS first.
+        let writer_task = tokio::spawn(async move {
+            let mut rx_guard = rx_writer.lock().await;
+            let mut next_req_id: u64 = 1;
+            while let Some(first) = rx_guard.recv().await {
+                let mut subs = vec![first];
+                let mut total_cmds = subs[0].reqs.len();
+                while total_cmds < MAX_BATCH_COMMANDS_PER_FRAME {
+                    match rx_guard.try_recv() {
+                        Ok(more) => {
+                            total_cmds += more.reqs.len();
+                            subs.push(more);
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                let mut frame_reqs =
+                    Vec::with_capacity(total_cmds.min(MAX_BATCH_COMMANDS_PER_FRAME));
+                let mut frame_ids =
+                    Vec::with_capacity(total_cmds.min(MAX_BATCH_COMMANDS_PER_FRAME));
+
+                for sub in subs {
+                    for (sub_idx, cmd_req) in sub.reqs.into_iter().enumerate() {
+                        let rid = next_req_id;
+                        next_req_id = next_req_id.wrapping_add(1).max(1);
+                        inflight_writer.insert(rid, (Arc::clone(&sub.call), sub_idx));
+                        frame_reqs.push(cmd_req);
+                        frame_ids.push(rid);
+
+                        if frame_reqs.len() >= MAX_BATCH_COMMANDS_PER_FRAME {
+                            let msg = tikvpb::BatchCommandsRequest {
+                                requests: std::mem::take(&mut frame_reqs),
+                                request_ids: std::mem::take(&mut frame_ids),
+                                client_send_time_ns: 0,
+                            };
+                            if wire_tx.send(msg).is_err() {
+                                *slot_writer.sender.lock() = None;
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                if !frame_reqs.is_empty() {
+                    let msg = tikvpb::BatchCommandsRequest {
+                        requests: frame_reqs,
+                        request_ids: frame_ids,
+                        client_send_time_ns: 0,
+                    };
+                    if wire_tx.send(msg).is_err() {
+                        *slot_writer.sender.lock() = None;
+                        return;
+                    }
+                }
+            }
+        });
+
+        let drain_all = |make_outcome: fn() -> BatchStreamOutcome| {
+            let inflight_ref = Arc::clone(&inflight);
+            let rx_ref = Arc::clone(&rx_shared);
+            async move {
+                let orphaned: Vec<Arc<PendingBatchCall>> =
+                    inflight_ref.iter().map(|e| Arc::clone(&e.value().0)).collect();
+                inflight_ref.clear();
+                for call in orphaned {
+                    call.fail(make_outcome());
+                }
+                let mut rx_g = rx_ref.lock().await;
+                while let Ok(sub) = rx_g.try_recv() {
+                    sub.call.fail(make_outcome());
+                }
+            }
+        };
+
+        let mut client = self.client.clone();
+        let connect_res = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.batch_commands(Request::new(
+                tokio_stream::wrappers::UnboundedReceiverStream::new(wire_rx),
+            )),
+        )
+        .await;
+
+        let mut inbound = match connect_res {
+            Ok(Ok(resp)) => resp.into_inner(),
+            Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => {
+                self.unsupported.store(true, Ordering::Release);
+                *self.sender.lock() = None;
+                writer_task.abort();
+                let _ = writer_task.await;
+                drain_all(|| BatchStreamOutcome::Unsupported).await;
+                return;
+            }
+            _ => {
+                *self.sender.lock() = None;
+                writer_task.abort();
+                let _ = writer_task.await;
+                drain_all(|| BatchStreamOutcome::TransportError).await;
+                return;
+            }
+        };
+
+        let mut exit_unsupported = false;
+        loop {
+            match inbound.message().await {
+                Ok(Some(batch_resp)) => {
+                    for (rid, resp_msg) in batch_resp
+                        .request_ids
+                        .into_iter()
+                        .zip(batch_resp.responses.into_iter())
+                    {
+                        if let Some((_, (call, slot_idx))) = inflight.remove(&rid) {
+                            call.slots.lock()[slot_idx] = Some(resp_msg);
+                            if call.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                let out = std::mem::take(&mut *call.slots.lock());
+                                if let Some(tx) = call.reply_tx.lock().take() {
+                                    let _ = tx.send(BatchStreamOutcome::Responses(out));
+                                }
+                            }
+                        }
+                    }
+                    if batch_resp.graceful_reconnect {
+                        *self.sender.lock() = None;
+                        if inflight.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(status) => {
+                    if status.code() == tonic::Code::Unimplemented {
+                        self.unsupported.store(true, Ordering::Release);
+                        exit_unsupported = true;
+                    }
+                    break;
+                }
+            }
+        }
+
+        *self.sender.lock() = None;
+        writer_task.abort();
+        let _ = writer_task.await;
+        if exit_unsupported {
+            drain_all(|| BatchStreamOutcome::Unsupported).await;
+        } else {
+            drain_all(|| BatchStreamOutcome::TransportError).await;
+        }
+    }
+}
 
 /// Configuration for [`TikvIo`].
 #[derive(Debug, Clone)]
@@ -166,7 +425,9 @@ impl RegionCache {
 
     pub fn find_for_key(&self, key: &[u8]) -> Option<RegionInfo> {
         let guard = self.regions.read();
-        let (_, info) = guard.range(..=key.to_vec()).next_back()?;
+        let (_, info) = guard
+            .range::<[u8], _>((std::ops::Bound::Unbounded, std::ops::Bound::Included(key)))
+            .next_back()?;
         if key_in_range(key, &info.start_key, &info.end_key) {
             Some(info.clone())
         } else {
@@ -290,7 +551,10 @@ impl RegionCache {
 
 struct StoreChannelPool {
     clients: Vec<TikvClient<Channel>>,
+    batch_streams: Vec<Arc<BatchStreamSlot>>,
+    batch_unsupported: Arc<AtomicBool>,
     next: AtomicUsize,
+    next_stream: AtomicUsize,
 }
 
 impl StoreChannelPool {
@@ -302,6 +566,9 @@ impl StoreChannelPool {
             let endpoint = Endpoint::from_shared(uri.clone())
                 .map_err(|_| ErrorCode::SocketFailedResolveEndPoint)?
                 .connect_timeout(Duration::from_secs(5))
+                .initial_stream_window_size(Some(16 * 1024 * 1024))
+                .initial_connection_window_size(Some(64 * 1024 * 1024))
+                .http2_adaptive_window(true)
                 .tcp_nodelay(true);
             let channel = endpoint.connect_lazy();
             let client = TikvClient::new(channel)
@@ -309,9 +576,21 @@ impl StoreChannelPool {
                 .max_encoding_message_size(MAX_GRPC_MESSAGE_SIZE);
             clients.push(client);
         }
+        let batch_unsupported = Arc::new(AtomicBool::new(false));
+        let stream_count = count.clamp(1, DEFAULT_BATCH_STREAMS_PER_STORE);
+        let mut batch_streams = Vec::with_capacity(stream_count);
+        for i in 0..stream_count {
+            batch_streams.push(BatchStreamSlot::new(
+                clients[i % clients.len()].clone(),
+                Arc::clone(&batch_unsupported),
+            ));
+        }
         Ok(Self {
             clients,
+            batch_streams,
+            batch_unsupported,
             next: AtomicUsize::new(0),
+            next_stream: AtomicUsize::new(0),
         })
     }
 
@@ -319,6 +598,15 @@ impl StoreChannelPool {
     fn next_client(&self) -> TikvClient<Channel> {
         let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.clients.len();
         self.clients[idx].clone()
+    }
+
+    #[inline]
+    fn next_batch_stream(&self) -> Option<Arc<BatchStreamSlot>> {
+        if self.batch_unsupported.load(Ordering::Acquire) || self.batch_streams.is_empty() {
+            return None;
+        }
+        let idx = self.next_stream.fetch_add(1, Ordering::Relaxed) % self.batch_streams.len();
+        Some(Arc::clone(&self.batch_streams[idx]))
     }
 }
 
@@ -353,17 +641,21 @@ impl StoreChannelCache {
             .map(|entry| entry.value().clone())
     }
 
-    pub fn get_or_create_client(&self, addr: &str) -> SptagResult<TikvClient<Channel>> {
+    fn get_or_create_pool(&self, addr: &str) -> SptagResult<Arc<StoreChannelPool>> {
         let norm = normalize_addr(addr);
         if norm.is_empty() {
             return Err(ErrorCode::SocketFailedResolveEndPoint);
         }
         if let Some(pool) = self.pools.get(&norm) {
-            return Ok(pool.next_client());
+            return Ok(Arc::clone(pool.value()));
         }
         let pool = Arc::new(StoreChannelPool::new(&norm, self.channels_per_store)?);
         let entry = self.pools.entry(norm).or_insert(pool);
-        Ok(entry.value().next_client())
+        Ok(Arc::clone(entry.value()))
+    }
+
+    pub fn get_or_create_client(&self, addr: &str) -> SptagResult<TikvClient<Channel>> {
+        Ok(self.get_or_create_pool(addr)?.next_client())
     }
 
     pub fn invalidate_store(&self, store_id: u64) {
@@ -1346,10 +1638,40 @@ impl CoreState {
         &self,
         prefixed_keys: &[Vec<u8>],
     ) -> Vec<(RegionInfo, Vec<(usize, Vec<u8>)>)> {
-        let mut groups: HashMap<(u64, u64, String), (RegionInfo, Vec<(usize, Vec<u8>)>)> =
-            HashMap::new();
+        let mut groups: HashMap<(u64, u64), (RegionInfo, Vec<(usize, Vec<u8>)>)> = HashMap::new();
+        let mut misses: Vec<usize> = Vec::new();
 
-        for (idx, pkey) in prefixed_keys.iter().enumerate() {
+        {
+            let guard = self.region_cache.regions.read();
+            if !guard.is_empty() {
+                for (idx, pkey) in prefixed_keys.iter().enumerate() {
+                    if let Some((_, info)) = guard
+                        .range::<[u8], _>((
+                            std::ops::Bound::Unbounded,
+                            std::ops::Bound::Included(pkey.as_slice()),
+                        ))
+                        .next_back()
+                    {
+                        if !info.leader_addr.is_empty()
+                            && key_in_range(pkey, &info.start_key, &info.end_key)
+                        {
+                            let gkey = (info.region_id, info.store_id);
+                            let entry = groups
+                                .entry(gkey)
+                                .or_insert_with(|| (info.clone(), Vec::new()));
+                            entry.1.push((idx, pkey.clone()));
+                            continue;
+                        }
+                    }
+                    misses.push(idx);
+                }
+            } else {
+                misses.extend(0..prefixed_keys.len());
+            }
+        }
+
+        for idx in misses {
+            let pkey = &prefixed_keys[idx];
             let region = match self.resolve_region(pkey).await {
                 Ok(r) => r,
                 Err(_) => {
@@ -1369,7 +1691,7 @@ impl CoreState {
                     }
                 }
             };
-            let gkey = (region.region_id, region.store_id, region.leader_addr.clone());
+            let gkey = (region.region_id, region.store_id);
             let entry = groups
                 .entry(gkey)
                 .or_insert_with(|| (region, Vec::new()));
@@ -1392,91 +1714,222 @@ impl CoreState {
         let groups = self.group_keys_by_region(prefixed_keys).await;
         let deadline = effective_timeout(timeout);
 
-        let mut join_set = JoinSet::new();
-        for (region, items) in groups {
-            let state = Arc::clone(self);
-            join_set.spawn(async move {
-                // Deduplicate request keys within this region group while retaining all caller indices.
-                let mut unique_keys = Vec::with_capacity(items.len());
-                let mut seen = HashMap::<Vec<u8>, ()>::with_capacity(items.len());
-                for (_, k) in &items {
-                    if !seen.contains_key(k) {
-                        seen.insert(k.clone(), ());
-                        unique_keys.push(k.clone());
-                    }
-                }
-
-                let Ok(mut client) = state.store_cache.get_or_create_client(&region.leader_addr)
-                else {
-                    return (items, None);
-                };
-                let Ok(guard) = state.acquire_inflight_guard().await else {
-                    return (items, None);
-                };
-
-                let mut req = Request::new(kvrpcpb::RawBatchGetRequest {
-                    context: Some(region.to_context()),
-                    keys: unique_keys,
-                    cf: String::new(),
-                });
-                req.set_timeout(deadline);
-
-                let rpc_res = tokio::time::timeout(deadline, client.raw_batch_get(req)).await;
-                drop(guard);
-
-                match rpc_res {
-                    Ok(Ok(resp)) => {
-                        let inner = resp.into_inner();
-                        if let Some(ref reg_err) = inner.region_error {
-                            if let Some((_, first_key)) = items.first() {
-                                state.handle_region_error(first_key, reg_err, 0).await;
-                            }
-                            for (_, k) in &items {
-                                state.region_cache.invalidate_key(k);
-                            }
-                            return (items, None);
-                        }
-
-                        let mut result_map = HashMap::with_capacity(inner.pairs.len());
-                        let mut has_pair_err = false;
-                        for pair in inner.pairs {
-                            if let Some(ref perr) = pair.error {
-                                has_pair_err = true;
-                                state.handle_region_error(&pair.key, perr, 0).await;
-                                continue;
-                            }
-                            result_map.insert(pair.key, pair.value);
-                        }
-                        if has_pair_err {
-                            return (items, None);
-                        }
-                        (items, Some(result_map))
-                    }
-                    _ => {
-                        if let Some((_, first_key)) = items.first() {
-                            state
-                                .handle_transport_error(first_key, &region.leader_addr, 0)
-                                .await;
-                        }
-                        (items, None)
-                    }
-                }
-            });
-        }
-
         let mut values: Vec<Option<Vec<u8>>> = vec![None; n];
         let mut ok_flags = vec![false; n];
         let mut fallback_items = Vec::new();
+        let mut unary_groups: Vec<(RegionInfo, Vec<(usize, Vec<u8>)>)> = Vec::new();
 
-        while let Some(res) = join_set.join_next().await {
-            if let Ok((items, maybe_map)) = res {
-                if let Some(map) = maybe_map {
-                    for (orig_idx, pkey) in items {
-                        values[orig_idx] = map.get(&pkey).cloned();
-                        ok_flags[orig_idx] = true;
+        if self.rpc_semaphore.is_none() {
+            let mut by_store: HashMap<String, Vec<(RegionInfo, Vec<(usize, Vec<u8>)>)>> =
+                HashMap::new();
+            for (region, items) in groups {
+                if !region.leader_addr.is_empty() {
+                    if let Ok(pool) = self.store_cache.get_or_create_pool(&region.leader_addr) {
+                        if pool.next_batch_stream().is_some() {
+                            by_store
+                                .entry(region.leader_addr.clone())
+                                .or_default()
+                                .push((region, items));
+                            continue;
+                        }
                     }
-                } else {
-                    fallback_items.extend(items);
+                }
+                unary_groups.push((region, items));
+            }
+
+            if !by_store.is_empty() {
+                let mut stream_set = JoinSet::new();
+                for (store_addr, store_groups) in by_store {
+                    let state = Arc::clone(self);
+                    stream_set.spawn(async move {
+                        let Ok(pool) = state.store_cache.get_or_create_pool(&store_addr) else {
+                            return (store_addr, store_groups, BatchStreamOutcome::TransportError);
+                        };
+                        let Some(stream_slot) = pool.next_batch_stream() else {
+                            return (store_addr, store_groups, BatchStreamOutcome::Unsupported);
+                        };
+                        let Ok(guard) = state.acquire_inflight_guard().await else {
+                            return (store_addr, store_groups, BatchStreamOutcome::TransportError);
+                        };
+                        let mut cmd_reqs = Vec::with_capacity(store_groups.len());
+                        for (region, items) in &store_groups {
+                            let mut unique_keys = Vec::with_capacity(items.len());
+                            let mut seen = HashMap::<Vec<u8>, ()>::with_capacity(items.len());
+                            for (_, k) in items {
+                                if !seen.contains_key(k) {
+                                    seen.insert(k.clone(), ());
+                                    unique_keys.push(k.clone());
+                                }
+                            }
+                            cmd_reqs.push(tikvpb::batch_commands_request::Request {
+                                cmd: Some(
+                                    tikvpb::batch_commands_request::request::Cmd::RawBatchGet(
+                                        kvrpcpb::RawBatchGetRequest {
+                                            context: Some(region.to_context()),
+                                            keys: unique_keys,
+                                            cf: String::new(),
+                                        },
+                                    ),
+                                ),
+                            });
+                        }
+                        let outcome = stream_slot.submit(cmd_reqs, deadline).await;
+                        drop(guard);
+                        (store_addr, store_groups, outcome)
+                    });
+                }
+
+                while let Some(joined) = stream_set.join_next().await {
+                    let Ok((store_addr, store_groups, outcome)) = joined else {
+                        continue;
+                    };
+                    match outcome {
+                        BatchStreamOutcome::Unsupported => {
+                            unary_groups.extend(store_groups);
+                        }
+                        BatchStreamOutcome::TransportError => {
+                            if let Some((_, items)) = store_groups.first() {
+                                if let Some((_, first_key)) = items.first() {
+                                    self.handle_transport_error(first_key, &store_addr, 0).await;
+                                }
+                            }
+                            for (_, items) in store_groups {
+                                fallback_items.extend(items);
+                            }
+                        }
+                        BatchStreamOutcome::Responses(resps) => {
+                            for ((_, items), resp_opt) in store_groups.into_iter().zip(resps) {
+                                let Some(tikvpb::batch_commands_response::Response {
+                                    cmd:
+                                        Some(
+                                            tikvpb::batch_commands_response::response::Cmd::RawBatchGet(
+                                                inner,
+                                            ),
+                                        ),
+                                }) = resp_opt
+                                else {
+                                    fallback_items.extend(items);
+                                    continue;
+                                };
+                                if let Some(ref reg_err) = inner.region_error {
+                                    if let Some((_, first_key)) = items.first() {
+                                        self.handle_region_error(first_key, reg_err, 0).await;
+                                    }
+                                    for (_, k) in &items {
+                                        self.region_cache.invalidate_key(k);
+                                    }
+                                    fallback_items.extend(items);
+                                    continue;
+                                }
+                                let mut result_map = HashMap::with_capacity(inner.pairs.len());
+                                let mut has_pair_err = false;
+                                for pair in inner.pairs {
+                                    if let Some(ref perr) = pair.error {
+                                        has_pair_err = true;
+                                        self.handle_region_error(&pair.key, perr, 0).await;
+                                        continue;
+                                    }
+                                    result_map.insert(pair.key, pair.value);
+                                }
+                                if has_pair_err {
+                                    fallback_items.extend(items);
+                                } else {
+                                    for (orig_idx, pkey) in items {
+                                        values[orig_idx] = result_map.get(&pkey).cloned();
+                                        ok_flags[orig_idx] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            unary_groups = groups;
+        }
+
+        if !unary_groups.is_empty() {
+            let mut join_set = JoinSet::new();
+            for (region, items) in unary_groups {
+                let state = Arc::clone(self);
+                join_set.spawn(async move {
+                    let mut unique_keys = Vec::with_capacity(items.len());
+                    let mut seen = HashMap::<Vec<u8>, ()>::with_capacity(items.len());
+                    for (_, k) in &items {
+                        if !seen.contains_key(k) {
+                            seen.insert(k.clone(), ());
+                            unique_keys.push(k.clone());
+                        }
+                    }
+
+                    let Ok(mut client) = state.store_cache.get_or_create_client(&region.leader_addr)
+                    else {
+                        return (items, None);
+                    };
+                    let Ok(guard) = state.acquire_inflight_guard().await else {
+                        return (items, None);
+                    };
+
+                    let mut req = Request::new(kvrpcpb::RawBatchGetRequest {
+                        context: Some(region.to_context()),
+                        keys: unique_keys,
+                        cf: String::new(),
+                    });
+                    req.set_timeout(deadline);
+
+                    let rpc_res = tokio::time::timeout(deadline, client.raw_batch_get(req)).await;
+                    drop(guard);
+
+                    match rpc_res {
+                        Ok(Ok(resp)) => {
+                            let inner = resp.into_inner();
+                            if let Some(ref reg_err) = inner.region_error {
+                                if let Some((_, first_key)) = items.first() {
+                                    state.handle_region_error(first_key, reg_err, 0).await;
+                                }
+                                for (_, k) in &items {
+                                    state.region_cache.invalidate_key(k);
+                                }
+                                return (items, None);
+                            }
+
+                            let mut result_map = HashMap::with_capacity(inner.pairs.len());
+                            let mut has_pair_err = false;
+                            for pair in inner.pairs {
+                                if let Some(ref perr) = pair.error {
+                                    has_pair_err = true;
+                                    state.handle_region_error(&pair.key, perr, 0).await;
+                                    continue;
+                                }
+                                result_map.insert(pair.key, pair.value);
+                            }
+                            if has_pair_err {
+                                return (items, None);
+                            }
+                            (items, Some(result_map))
+                        }
+                        _ => {
+                            if let Some((_, first_key)) = items.first() {
+                                state
+                                    .handle_transport_error(first_key, &region.leader_addr, 0)
+                                    .await;
+                            }
+                            (items, None)
+                        }
+                    }
+                });
+            }
+
+            while let Some(res) = join_set.join_next().await {
+                if let Ok((items, maybe_map)) = res {
+                    if let Some(map) = maybe_map {
+                        for (orig_idx, pkey) in items {
+                            values[orig_idx] = map.get(&pkey).cloned();
+                            ok_flags[orig_idx] = true;
+                        }
+                    } else {
+                        fallback_items.extend(items);
+                    }
                 }
             }
         }
@@ -1515,79 +1968,198 @@ impl CoreState {
         let groups = self.group_keys_by_region(prefixed_keys).await;
         let deadline = effective_timeout(timeout);
 
-        let mut join_set = JoinSet::new();
-        for (region, items) in groups {
-            let state = Arc::clone(self);
-            let pairs: Vec<kvrpcpb::KvPair> = items
-                .iter()
-                .map(|(idx, pkey)| kvrpcpb::KvPair {
-                    error: None,
-                    key: pkey.clone(),
-                    value: values[*idx].clone(),
-                })
-                .collect();
-
-            join_set.spawn(async move {
-                let Ok(mut client) = state.store_cache.get_or_create_client(&region.leader_addr)
-                else {
-                    return (items, false);
-                };
-                let Ok(guard) = state.acquire_inflight_guard().await else {
-                    return (items, false);
-                };
-
-                let mut req = Request::new(kvrpcpb::RawBatchPutRequest {
-                    context: Some(region.to_context()),
-                    pairs,
-                    cf: String::new(),
-                    ttl: 0,
-                    for_cas: false,
-                });
-                req.set_timeout(deadline);
-
-                let rpc_res = tokio::time::timeout(deadline, client.raw_batch_put(req)).await;
-                drop(guard);
-
-                match rpc_res {
-                    Ok(Ok(resp)) => {
-                        let inner = resp.into_inner();
-                        if let Some(ref reg_err) = inner.region_error {
-                            if let Some((_, first_key)) = items.first() {
-                                state.handle_region_error(first_key, reg_err, 0).await;
-                            }
-                            for (_, k) in &items {
-                                state.region_cache.invalidate_key(k);
-                            }
-                            return (items, false);
-                        }
-                        if !inner.error.is_empty() {
-                            return (items, false);
-                        }
-                        (items, true)
-                    }
-                    _ => {
-                        if let Some((_, first_key)) = items.first() {
-                            state
-                                .handle_transport_error(first_key, &region.leader_addr, 0)
-                                .await;
-                        }
-                        (items, false)
-                    }
-                }
-            });
-        }
-
         let mut ok_flags = vec![false; n];
         let mut fallback_items = Vec::new();
+        let mut unary_groups: Vec<(RegionInfo, Vec<(usize, Vec<u8>)>)> = Vec::new();
 
-        while let Some(res) = join_set.join_next().await {
-            if let Ok((items, ok)) = res {
-                if ok {
-                    for (orig_idx, _) in items {
-                        ok_flags[orig_idx] = true;
+        if self.rpc_semaphore.is_none() {
+            let mut by_store: HashMap<String, Vec<(RegionInfo, Vec<(usize, Vec<u8>)>)>> =
+                HashMap::new();
+            for (region, items) in groups {
+                if !region.leader_addr.is_empty() {
+                    if let Ok(pool) = self.store_cache.get_or_create_pool(&region.leader_addr) {
+                        if pool.next_batch_stream().is_some() {
+                            by_store
+                                .entry(region.leader_addr.clone())
+                                .or_default()
+                                .push((region, items));
+                            continue;
+                        }
                     }
-                } else {
-                    fallback_items.extend(items);
+                }
+                unary_groups.push((region, items));
+            }
+
+            if !by_store.is_empty() {
+                let mut stream_set = JoinSet::new();
+                for (store_addr, store_groups) in by_store {
+                    let state = Arc::clone(self);
+                    let mut cmd_reqs = Vec::with_capacity(store_groups.len());
+                    for (region, items) in &store_groups {
+                        let pairs: Vec<kvrpcpb::KvPair> = items
+                            .iter()
+                            .map(|(idx, pkey)| kvrpcpb::KvPair {
+                                error: None,
+                                key: pkey.clone(),
+                                value: values[*idx].clone(),
+                            })
+                            .collect();
+                        cmd_reqs.push(tikvpb::batch_commands_request::Request {
+                            cmd: Some(tikvpb::batch_commands_request::request::Cmd::RawBatchPut(
+                                kvrpcpb::RawBatchPutRequest {
+                                    context: Some(region.to_context()),
+                                    pairs,
+                                    cf: String::new(),
+                                    ttl: 0,
+                                    for_cas: false,
+                                },
+                            )),
+                        });
+                    }
+                    stream_set.spawn(async move {
+                        let Ok(pool) = state.store_cache.get_or_create_pool(&store_addr) else {
+                            return (store_addr, store_groups, BatchStreamOutcome::TransportError);
+                        };
+                        let Some(stream_slot) = pool.next_batch_stream() else {
+                            return (store_addr, store_groups, BatchStreamOutcome::Unsupported);
+                        };
+                        let Ok(guard) = state.acquire_inflight_guard().await else {
+                            return (store_addr, store_groups, BatchStreamOutcome::TransportError);
+                        };
+                        let outcome = stream_slot.submit(cmd_reqs, deadline).await;
+                        drop(guard);
+                        (store_addr, store_groups, outcome)
+                    });
+                }
+
+                while let Some(joined) = stream_set.join_next().await {
+                    let Ok((store_addr, store_groups, outcome)) = joined else {
+                        continue;
+                    };
+                    match outcome {
+                        BatchStreamOutcome::Unsupported => {
+                            unary_groups.extend(store_groups);
+                        }
+                        BatchStreamOutcome::TransportError => {
+                            if let Some((_, items)) = store_groups.first() {
+                                if let Some((_, first_key)) = items.first() {
+                                    self.handle_transport_error(first_key, &store_addr, 0).await;
+                                }
+                            }
+                            for (_, items) in store_groups {
+                                fallback_items.extend(items);
+                            }
+                        }
+                        BatchStreamOutcome::Responses(resps) => {
+                            for ((_, items), resp_opt) in store_groups.into_iter().zip(resps) {
+                                let Some(tikvpb::batch_commands_response::Response {
+                                    cmd:
+                                        Some(
+                                            tikvpb::batch_commands_response::response::Cmd::RawBatchPut(
+                                                inner,
+                                            ),
+                                        ),
+                                }) = resp_opt
+                                else {
+                                    fallback_items.extend(items);
+                                    continue;
+                                };
+                                if let Some(ref reg_err) = inner.region_error {
+                                    if let Some((_, first_key)) = items.first() {
+                                        self.handle_region_error(first_key, reg_err, 0).await;
+                                    }
+                                    for (_, k) in &items {
+                                        self.region_cache.invalidate_key(k);
+                                    }
+                                    fallback_items.extend(items);
+                                } else if !inner.error.is_empty() {
+                                    fallback_items.extend(items);
+                                } else {
+                                    for (orig_idx, _) in items {
+                                        ok_flags[orig_idx] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            unary_groups = groups;
+        }
+
+        if !unary_groups.is_empty() {
+            let mut join_set = JoinSet::new();
+            for (region, items) in unary_groups {
+                let state = Arc::clone(self);
+                let pairs: Vec<kvrpcpb::KvPair> = items
+                    .iter()
+                    .map(|(idx, pkey)| kvrpcpb::KvPair {
+                        error: None,
+                        key: pkey.clone(),
+                        value: values[*idx].clone(),
+                    })
+                    .collect();
+
+                join_set.spawn(async move {
+                    let Ok(mut client) = state.store_cache.get_or_create_client(&region.leader_addr)
+                    else {
+                        return (items, false);
+                    };
+                    let Ok(guard) = state.acquire_inflight_guard().await else {
+                        return (items, false);
+                    };
+
+                    let mut req = Request::new(kvrpcpb::RawBatchPutRequest {
+                        context: Some(region.to_context()),
+                        pairs,
+                        cf: String::new(),
+                        ttl: 0,
+                        for_cas: false,
+                    });
+                    req.set_timeout(deadline);
+
+                    let rpc_res = tokio::time::timeout(deadline, client.raw_batch_put(req)).await;
+                    drop(guard);
+
+                    match rpc_res {
+                        Ok(Ok(resp)) => {
+                            let inner = resp.into_inner();
+                            if let Some(ref reg_err) = inner.region_error {
+                                if let Some((_, first_key)) = items.first() {
+                                    state.handle_region_error(first_key, reg_err, 0).await;
+                                }
+                                for (_, k) in &items {
+                                    state.region_cache.invalidate_key(k);
+                                }
+                                return (items, false);
+                            }
+                            if !inner.error.is_empty() {
+                                return (items, false);
+                            }
+                            (items, true)
+                        }
+                        _ => {
+                            if let Some((_, first_key)) = items.first() {
+                                state
+                                    .handle_transport_error(first_key, &region.leader_addr, 0)
+                                    .await;
+                            }
+                            (items, false)
+                        }
+                    }
+                });
+            }
+
+            while let Some(res) = join_set.join_next().await {
+                if let Ok((items, ok)) = res {
+                    if ok {
+                        for (orig_idx, _) in items {
+                            ok_flags[orig_idx] = true;
+                        }
+                    } else {
+                        fallback_items.extend(items);
+                    }
                 }
             }
         }
@@ -1674,6 +2246,65 @@ impl CoreState {
             }
         }
         first_err
+    }
+
+    async fn multi_cas_prefixed(
+        self: &Arc<Self>,
+        prefixed_keys: Vec<Vec<u8>>,
+        values: &[Vec<u8>],
+        previous_not_exist: &[bool],
+        previous_values: &[Vec<u8>],
+        timeout: Duration,
+    ) -> SptagResult<Vec<CasResult>> {
+        let n = prefixed_keys.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if n == 1 {
+            return Ok(vec![
+                self.raw_cas_prefixed(
+                    &prefixed_keys[0],
+                    &values[0],
+                    previous_not_exist[0],
+                    &previous_values[0],
+                    timeout,
+                )
+                .await?,
+            ]);
+        }
+
+        let mut join_set = JoinSet::new();
+        for (idx, pkey) in prefixed_keys.into_iter().enumerate() {
+            let state = Arc::clone(self);
+            let val = values[idx].clone();
+            let not_exist = previous_not_exist[idx];
+            let prev = if not_exist {
+                Vec::new()
+            } else {
+                previous_values[idx].clone()
+            };
+            join_set.spawn(async move {
+                let res = state
+                    .raw_cas_prefixed(&pkey, &val, not_exist, &prev, timeout)
+                    .await?;
+                Ok::<(usize, CasResult), ErrorCode>((idx, res))
+            });
+        }
+
+        let mut out: Vec<Option<CasResult>> = vec![None; n];
+        let mut first_err = Ok(());
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok(Ok((idx, cas))) => out[idx] = Some(cas),
+                Ok(Err(e)) if first_err.is_ok() => first_err = Err(e),
+                Err(_) if first_err.is_ok() => first_err = Err(ErrorCode::Fail),
+                _ => {}
+            }
+        }
+        first_err?;
+        out.into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or(ErrorCode::Fail)
     }
 
     // ---- Multi-Chunk Posting async helpers ----
@@ -2487,6 +3118,39 @@ impl KeyValueIO for TikvIo {
         ))
     }
 
+    fn multi_compare_and_swap(
+        &self,
+        keys: &[String],
+        values: &[Vec<u8>],
+        previous_not_exist: &[bool],
+        previous_values: &[Vec<u8>],
+        timeout: Duration,
+    ) -> SptagResult<Vec<CasResult>> {
+        if keys.len() != values.len()
+            || keys.len() != previous_not_exist.len()
+            || keys.len() != previous_values.len()
+        {
+            return Err(ErrorCode::Undefined);
+        }
+        if !self.available() {
+            return Err(ErrorCode::Fail);
+        }
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let prefixed: Vec<Vec<u8>> = keys
+            .iter()
+            .map(|k| self.core.make_prefixed_key(k.as_bytes()))
+            .collect();
+        self.block_on(self.core.multi_cas_prefixed(
+            prefixed,
+            values,
+            previous_not_exist,
+            previous_values,
+            timeout,
+        ))
+    }
+
     fn merge(&self, key: SizeType, value: &[u8], timeout: Duration) -> SptagResult<usize> {
         if !self.available() || value.is_empty() {
             return Err(ErrorCode::Fail);
@@ -2732,6 +3396,67 @@ impl KeyValueIO for TikvIo {
         }
         let prefixed = self.core.make_prefixed_key(key.as_bytes());
         self.block_on(self.core.raw_delete_prefixed(&prefixed, timeout))
+    }
+
+    fn compare_and_swap_posting(
+        &self,
+        key: SizeType,
+        value: &[u8],
+        previous_not_exist: bool,
+        previous_value: &[u8],
+        timeout: Duration,
+    ) -> SptagResult<CasResult> {
+        if !self.available() {
+            return Err(ErrorCode::Fail);
+        }
+        if self.core.config.use_multi_chunk_posting {
+            return Err(ErrorCode::Undefined);
+        }
+        self.core.check_posting_limit(value.len())?;
+        let prefixed = self.core.make_posting_key(key);
+        self.block_on(self.core.raw_cas_prefixed(
+            &prefixed,
+            value,
+            previous_not_exist,
+            previous_value,
+            timeout,
+        ))
+    }
+
+    fn multi_delete_str(&self, keys: &[String], timeout: Duration) -> SptagResult<()> {
+        TikvIo::multi_delete_str(self, keys, timeout)
+    }
+
+    fn scan_prefix(
+        &self,
+        prefix: &str,
+        limit: usize,
+        timeout: Duration,
+    ) -> SptagResult<Vec<(String, Vec<u8>)>> {
+        if !self.available() {
+            return Err(ErrorCode::Fail);
+        }
+        let mut end = prefix.as_bytes().to_vec();
+        let mut incremented = false;
+        for b in end.iter_mut().rev() {
+            if *b < 0xFF {
+                *b += 1;
+                incremented = true;
+                break;
+            }
+            *b = 0;
+        }
+        let end_slice: &[u8] = if incremented { &end } else { &[] };
+        let kvs = self.raw_scan(prefix.as_bytes(), end_slice, limit, timeout)?;
+        let mut out = Vec::with_capacity(kvs.len());
+        for (k, v) in kvs {
+            if let Ok(s) = String::from_utf8(k) {
+                if s.starts_with(prefix) {
+                    out.push((s, v));
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn delete_range(&self, start: SizeType, end: SizeType) -> SptagResult<()> {

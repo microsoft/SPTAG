@@ -8,12 +8,12 @@ use crate::Socket::packet::{
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use crate::Core::{ErrorCode, SptagResult};
-use std::net::{SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream as StdTcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::{mpsc, watch};
 
@@ -500,17 +500,21 @@ impl SocketServer {
             .next()
             .ok_or(ErrorCode::SocketFailedResolveEndPoint)?;
 
-        let std_listener = StdTcpListener::bind(bind_addr).map_err(|_| ErrorCode::Fail)?;
-        std_listener
-            .set_nonblocking(true)
-            .map_err(|_| ErrorCode::Fail)?;
-        let local_addr = std_listener.local_addr().map_err(|_| ErrorCode::Fail)?;
-
         let rt_owner = RuntimeOwner::new(thread_num.max(1), "sptag-srv-io")?;
         let handle = rt_owner.handle().clone();
-        let listener = {
+        let (listener, local_addr) = {
             let _guard = handle.enter();
-            TcpListener::from_std(std_listener).map_err(|_| ErrorCode::Fail)?
+            let socket = if bind_addr.is_ipv4() {
+                tokio::net::TcpSocket::new_v4().map_err(|_| ErrorCode::Fail)?
+            } else {
+                tokio::net::TcpSocket::new_v6().map_err(|_| ErrorCode::Fail)?
+            };
+            #[cfg(unix)]
+            let _ = socket.set_reuseaddr(true);
+            socket.bind(bind_addr).map_err(|_| ErrorCode::Fail)?;
+            let lis = socket.listen(4096).map_err(|_| ErrorCode::Fail)?;
+            let laddr = lis.local_addr().map_err(|_| ErrorCode::Fail)?;
+            (lis, laddr)
         };
 
         let connection_manager = Arc::new(ConnectionManager::new());

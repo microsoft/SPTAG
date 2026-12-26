@@ -99,6 +99,13 @@ impl Default for FineGrainedRWLock {
 }
 
 impl FineGrainedRWLock {
+    pub const BUCKET_COUNT: usize = RW_STRIPE_LEN;
+
+    #[inline]
+    pub fn bucket_index(idx: SizeType) -> usize {
+        Self::slot_of(idx)
+    }
+
     pub const fn new() -> Self {
         Self {
             stripes: OnceLock::new(),

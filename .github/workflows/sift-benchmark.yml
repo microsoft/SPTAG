@@ -77,6 +77,9 @@ jobs:
           fetch-depth: 0
           submodules: false
 
+      - name: Install the repository Rust toolchain for both builds
+        run: rustup toolchain install --no-self-update && rustc -Vv
+
       - name: Build Pre-PR Base and Post-PR Rust SPTAGTest + exact_truth + check_count
         id: build
         run: |
