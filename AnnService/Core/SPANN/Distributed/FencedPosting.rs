@@ -330,9 +330,12 @@ impl LeaseGuardedPostingIO {
             };
             let ticket = format!("{PENDING}{}/{:032x}", state.epoch, rand::random::<u128>());
             db.put_str(&ticket, key.as_bytes(), budget)?;
-            let (r, _) = state.authority.read_with_timeout(budget)?;
-            if !r.active || r.epoch != state.epoch || !self.has_write_grant() {
-                db.delete_str(&ticket, budget)?;
+            if !state
+                .authority
+                .verify_active_epoch_fast(state.epoch, state.slot, budget)?
+                || !self.has_write_grant()
+            {
+                state.retire_ticket(ticket);
                 return Err(ErrorCode::KeyConflict);
             }
             // Do not erase an ambiguous ticket: the revoker must be able to
@@ -341,9 +344,7 @@ impl LeaseGuardedPostingIO {
                 state
                     .backing
                     .commit_posting(db, head, &key, raw.as_deref(), &next, budget)?;
-            if let Err(e) = db.delete_str(&ticket, budget) {
-                tracing::warn!(?e, %ticket, "posting ticket retained for handover");
-            }
+            state.retire_ticket(ticket);
             if !cas.swapped && cas.actual_value != next {
                 return Err(ErrorCode::KeyConflict);
             }
@@ -507,9 +508,12 @@ impl LeaseGuardedPostingIO {
             let ticket_body = commit_names.join("\n");
             db.put_str(&ticket, ticket_body.as_bytes(), budget)?;
 
-            let (r, _) = state.authority.read_with_timeout(budget)?;
-            if !r.active || r.epoch != state.epoch || !self.has_write_grant() {
-                db.delete_str(&ticket, budget)?;
+            if !state
+                .authority
+                .verify_active_epoch_fast(state.epoch, state.slot, budget)?
+                || !self.has_write_grant()
+            {
+                state.retire_ticket(ticket);
                 return Err(ErrorCode::KeyConflict);
             }
 
@@ -522,9 +526,7 @@ impl LeaseGuardedPostingIO {
                 &commit_next,
                 budget,
             )?;
-            if let Err(e) = db.delete_str(&ticket, budget) {
-                tracing::warn!(?e, %ticket, "posting batch ticket retained for handover");
-            }
+            state.retire_ticket(ticket);
             if cas_vec.len() != commit_next.len() {
                 return Err(ErrorCode::DiskIOFail);
             }

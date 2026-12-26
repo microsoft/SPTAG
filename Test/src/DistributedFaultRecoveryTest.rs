@@ -2177,6 +2177,8 @@ fn test_stateless_distributed_base_spb1_and_production_daemon_cli() {
                     heartbeat_ms: 250,
                     request_timeout_ms: 3_000,
                     http_addr: Some(disp_http),
+                    stateless_gateway: false,
+                    http_threads: Some(4),
                 },
             },
             Some(disp_stop_c),
@@ -2223,6 +2225,7 @@ fn test_stateless_distributed_base_spb1_and_production_daemon_cli() {
                         query_threads: 2,
                         max_concurrent_queries: 32,
                         http_addr: Some(h_addr),
+                        http_threads: Some(4),
                         enable_fault_injection: true,
                         checkpoint_interval_sec: 0,
                     },
@@ -2394,6 +2397,104 @@ fn test_stateless_distributed_base_spb1_and_production_daemon_cli() {
             assert_eq!(js["status"], "ok");
         }
     }
+
+    // 4b. Spawn a SECOND concurrent `--stateless-gateway` Dispatcher (auto-discovering
+    //     `membership/v2/http_endpoints` from TiKV without `--worker-http-endpoints` or TCP listen!)
+    //     and verify zero-copy `/v1/bin/insert` + `/v1/bin/search` + cross-protocol JSON idempotency!
+    let disp2_http_port = reserve_free_port();
+    let disp2_stop = Arc::new(AtomicBool::new(false));
+    let disp2_stop_c = Arc::clone(&disp2_stop);
+    let pd_d2 = cluster.pd_addr.clone();
+    let slots_d2 = slots_str.clone();
+    let disp2_http = format!("127.0.0.1:{disp2_http_port}");
+    let disp2_handle = thread::spawn(move || {
+        run_with_stop_signal(
+            DistributedCli {
+                command: SubCommand::Dispatcher {
+                    listen: String::new(),
+                    workers: slots_d2,
+                    worker_http_endpoints: None,
+                    pd: pd_d2,
+                    prefix: prefix.to_string(),
+                    vnodes: 64,
+                    lease_ttl_ms: 2_000,
+                    guard_band_ms: 200,
+                    heartbeat_ms: 0,
+                    request_timeout_ms: 3_000,
+                    http_addr: Some(disp2_http),
+                    stateless_gateway: true,
+                    http_threads: Some(4),
+                },
+            },
+            Some(disp2_stop_c),
+        )
+        .expect("stateless secondary dispatcher");
+    });
+
+    wait_until(
+        Duration::from_secs(10),
+        || {
+            http_get(&disp2_http_port, "/healthz").is_some_and(|r| {
+                r.contains("200 OK")
+                    && r.contains("\"healthy\":true")
+                    && r.contains("\"stateless_gateway\":true")
+            })
+        },
+        "stateless dispatcher-2 /healthz 200 OK",
+    );
+
+    let http_post_bin = |port: &str, path: &str, body: &[u8]| -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect bin http");
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        s.write_all(head.as_bytes()).unwrap();
+        s.write_all(body).unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let hdr = String::from_utf8_lossy(&raw[..hdr_end]).into_owned();
+        (hdr, raw[hdr_end..].to_vec())
+    };
+
+    let bin_vec = [9.0_f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+    let bin_ins_req = sptag::DistributedCluster::encode_bin_insert_request(
+        &bin_vec,
+        1,
+        8,
+        Some("cross-proto-req-1"),
+        None,
+        None,
+        true,
+        None,
+    );
+    let (bi_hdr, bi_body) = http_post_bin(&disp2_http_port, "/v1/bin/insert", &bin_ins_req);
+    assert!(bi_hdr.contains("200 OK"), "binary insert failed: {bi_hdr}");
+    let bi_resp = sptag::DistributedCluster::decode_bin_insert_response(&bi_body).unwrap();
+    assert_eq!(bi_resp.vids.len(), 1);
+
+    // Cross-protocol idempotency: replaying `cross-proto-req-1` via JSON `/v1/insert` on primary Dispatcher
+    // MUST return the exact same VID assigned by binary `/v1/bin/insert` on stateless Dispatcher #2!
+    let json_replay = http_post(
+        &disp_http_port,
+        "/v1/insert",
+        r#"{"request_id":"cross-proto-req-1","vectors":[[9.0,1.0,2.0,3.0,4.0,5.0,6.0,7.0]]}"#,
+    );
+    assert!(json_replay.contains("200 OK"), "cross-proto json replay failed: {json_replay}");
+    let jr_val: serde_json::Value =
+        serde_json::from_str(json_replay.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(jr_val["vids"], serde_json::json!(bi_resp.vids));
+
+    let bin_sreq = sptag::DistributedCluster::encode_bin_search_request(&bin_vec, 5, None, true, None);
+    let (bs_hdr, bs_body) = http_post_bin(&disp2_http_port, "/v1/bin/search", &bin_sreq);
+    assert!(bs_hdr.contains("200 OK"), "binary search failed: {bs_hdr}");
+    let bs_resp = sptag::DistributedCluster::decode_bin_search_response(&bs_body).unwrap();
+    assert_eq!(bs_resp.results[0].0, bi_resp.vids[0]);
+
+    disp2_stop.store(true, Ordering::Release);
+    disp2_handle.join().unwrap();
 
     // 5. Trigger graceful worker shutdown (`ws.store(true)`) and verify slot leases are COOPERATIVELY surrendered!
     for ws in &w_stops {
@@ -2845,8 +2946,8 @@ fn test_mixed_precision_int8_head_rabitq_2bit_distributed_cluster_split_and_head
     use sptag::Core::{BasicVectorSet, IQuantizer, VectorValueType};
     use sptag::Quantizer::train_rabitq;
 
-    let cluster = MockTikvCluster::start();
     let dir = ScopedDir::new("mixed_int8_rabitq2_dist");
+    let cluster = MockTikvCluster::start();
     let cold_dir = dir.path().join("cold_idx");
     fs::create_dir_all(&cold_dir).unwrap();
 

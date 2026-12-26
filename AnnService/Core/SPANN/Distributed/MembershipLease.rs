@@ -29,6 +29,8 @@ pub mod fenced_posting;
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
 const MIN_RPC_BUDGET: Duration = Duration::from_millis(100);
+const EPOCH_FENCE_SHARDS: usize = 16;
+const RETIRED_TICKET_BATCH_TRIGGER: usize = 512;
 pub const MAX_ROSTER_SLOTS: usize = 65_536;
 
 #[derive(Debug, Clone, Copy)]
@@ -112,6 +114,146 @@ impl MembershipLease {
     #[inline]
     pub fn lease_key(epoch: u32, slot: u32) -> String {
         format!("membership/v1/lease/{epoch}/{slot}")
+    }
+
+    #[inline]
+    pub fn epoch_fence_shard_key(shard: usize) -> String {
+        format!("s/{:02x}/membership/v2/ef", shard % EPOCH_FENCE_SHARDS)
+    }
+
+    #[inline]
+    pub const fn epoch_fence_seq(epoch: u32, active: bool) -> u64 {
+        ((epoch as u64) << 1) | (active as u64)
+    }
+
+    /// Monotonically advances all 16 hash-sharded 8-byte epoch fence keys (`s/00..0f/membership/v2/ef`)
+    /// to at least `epoch_fence_seq(epoch, active)`.
+    ///
+    /// Linearizability invariant: `activate(target_epoch)` advances all 16 shards to `(target_epoch, false)`
+    /// BEFORE waiting for prior leases or scanning `fence_pending(target_epoch - 1)`. Thus every writer in
+    /// `target_epoch - 1` reading its local shard `slot % 16` after writing its pending ticket either
+    /// observes `seq > epoch_fence_seq(target_epoch - 1, true)` (aborting before CAS) or wrote its ticket
+    /// before `fence_pending` scanned, eliminating 35-70 KB single-key `roster` hotspot reads at 1,000+ nodes.
+    pub(crate) fn init_epoch_fence_shards(&self, epoch: u32, active: bool) -> SptagResult<()> {
+        let desired = Self::epoch_fence_seq(epoch, active);
+        let desired_bytes = desired.to_le_bytes().to_vec();
+        let all_keys: Vec<String> = (0..EPOCH_FENCE_SHARDS)
+            .map(Self::epoch_fence_shard_key)
+            .collect();
+        let vals = vec![desired_bytes; EPOCH_FENCE_SHARDS];
+        let not_exist = vec![true; EPOCH_FENCE_SHARDS];
+        let prev = vec![Vec::new(); EPOCH_FENCE_SHARDS];
+        let res =
+            self.db
+                .multi_compare_and_swap(&all_keys, &vals, &not_exist, &prev, CONTROL_TIMEOUT)?;
+        if res.len() == EPOCH_FENCE_SHARDS && res.iter().all(|c| c.swapped) {
+            return Ok(());
+        }
+        self.advance_epoch_fence_shards(epoch, active)
+    }
+
+    pub(crate) fn advance_epoch_fence_shards(&self, epoch: u32, active: bool) -> SptagResult<()> {
+        let desired = Self::epoch_fence_seq(epoch, active);
+        let desired_bytes = desired.to_le_bytes().to_vec();
+        let all_keys: Vec<String> = (0..EPOCH_FENCE_SHARDS)
+            .map(Self::epoch_fence_shard_key)
+            .collect();
+
+        for _ in 0..8 {
+            let raws = self.db.multi_get_str(&all_keys, CONTROL_TIMEOUT)?;
+            if raws.len() != all_keys.len() {
+                return Err(ErrorCode::DiskIOFail);
+            }
+            let mut cas_keys = Vec::new();
+            let mut cas_vals = Vec::new();
+            let mut not_exist = Vec::new();
+            let mut prev_vals = Vec::new();
+            for (k, raw_opt) in all_keys.iter().zip(raws) {
+                match raw_opt {
+                    Some(ref b) if b.len() == 8 => {
+                        let cur = u64::from_le_bytes(b.as_slice().try_into().unwrap());
+                        if cur >= desired {
+                            continue;
+                        }
+                        cas_keys.push(k.clone());
+                        cas_vals.push(desired_bytes.clone());
+                        not_exist.push(false);
+                        prev_vals.push(b.clone());
+                    }
+                    None => {
+                        cas_keys.push(k.clone());
+                        cas_vals.push(desired_bytes.clone());
+                        not_exist.push(true);
+                        prev_vals.push(Vec::new());
+                    }
+                    Some(_) => return Err(ErrorCode::DiskIOFail),
+                }
+            }
+            if cas_keys.is_empty() {
+                return Ok(());
+            }
+            let res = self.db.multi_compare_and_swap(
+                &cas_keys,
+                &cas_vals,
+                &not_exist,
+                &prev_vals,
+                CONTROL_TIMEOUT,
+            )?;
+            if res.len() != cas_keys.len() {
+                return Err(ErrorCode::DiskIOFail);
+            }
+            let all_ok = res.iter().all(|c| {
+                c.swapped
+                    || (!c.actual_not_exist
+                        && c.actual_value.len() == 8
+                        && u64::from_le_bytes(c.actual_value.as_slice().try_into().unwrap())
+                            >= desired)
+            });
+            if all_ok {
+                return Ok(());
+            }
+        }
+        Err(ErrorCode::KeyConflict)
+    }
+
+    /// Reads the caller's 8-byte sharded epoch fence key (`slot % 16`), avoiding a 35-70 KB
+    /// single-key `roster` read on every fenced write and steady-state lease renewal.
+    /// Falls back to full `read_with_timeout` if the shard key is uninitialized or behind `roster`.
+    pub fn verify_active_epoch_fast(
+        &self,
+        epoch: u32,
+        slot: u32,
+        timeout: Duration,
+    ) -> SptagResult<bool> {
+        let shard_key = Self::epoch_fence_shard_key(slot as usize);
+        let expected = Self::epoch_fence_seq(epoch, true);
+        if let Some(raw) = self.db.get_str(&shard_key, timeout)? {
+            if raw.len() != 8 {
+                return Err(ErrorCode::DiskIOFail);
+            }
+            let seq = u64::from_le_bytes(raw.as_slice().try_into().unwrap());
+            if seq == expected {
+                return Ok(true);
+            }
+            if seq > expected {
+                return Ok(false);
+            }
+        }
+        let (r, _) = self.read_with_timeout(timeout)?;
+        Ok(r.active && r.epoch == epoch)
+    }
+
+    /// Fast 8-byte sharded probe returning `(epoch, active)` if initialized.
+    pub fn peek_epoch_fence(&self, shard_hint: usize, timeout: Duration) -> SptagResult<Option<(u32, bool)>> {
+        let shard_key = Self::epoch_fence_shard_key(shard_hint);
+        match self.db.get_str(&shard_key, timeout)? {
+            None => Ok(None),
+            Some(raw) if raw.len() == 8 => {
+                let seq = u64::from_le_bytes(raw.as_slice().try_into().unwrap());
+                Ok(Some(((seq >> 1) as u32, (seq & 1) != 0)))
+            }
+            Some(_) => Err(ErrorCode::DiskIOFail),
+        }
     }
 
     pub fn format_endpoint(host: &str, port: &str) -> String {
@@ -246,7 +388,8 @@ impl MembershipLease {
             slots: slots.to_vec(),
             prev_slots: Vec::new(),
         };
-        self.publish_roster(&[], &roster, true)
+        self.publish_roster(&[], &roster, true)?;
+        self.init_epoch_fence_shards(1, true)
     }
 
     pub fn authorize(&self, expected_epoch: u32, next_slots: &[String], vnodes: u32) -> SptagResult<()> {
@@ -256,6 +399,7 @@ impl MembershipLease {
         for _ in 0..32 {
             let (r, raw) = self.read()?;
             if r.epoch == expected_epoch + 1 && r.slots == next_slots && r.vnodes == vnodes {
+                self.advance_epoch_fence_shards(expected_epoch + 1, r.active)?;
                 return Ok(());
             }
             if r.epoch != expected_epoch || !r.active {
@@ -270,7 +414,10 @@ impl MembershipLease {
                 prev_slots: r.slots.clone(),
             };
             match self.publish_roster(&raw, &next, false) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    self.advance_epoch_fence_shards(next.epoch, false)?;
+                    return Ok(());
+                }
                 Err(ErrorCode::KeyConflict | ErrorCode::DiskIOFail) => continue,
                 Err(e) => return Err(e),
             }
@@ -289,10 +436,17 @@ impl MembershipLease {
         if epoch == 0 || slot == 0 || endpoint.is_empty() {
             return Err(ErrorCode::Fail);
         }
-        let (r, _) = self.read_with_timeout(timeout)?;
-        let slot_idx = (slot - 1) as usize;
-        if !r.active || r.epoch != epoch || slot_idx >= r.slots.len() || r.slots[slot_idx] != endpoint
-        {
+        if *io_seq == 0 {
+            let (r, _) = self.read_with_timeout(timeout)?;
+            let slot_idx = (slot - 1) as usize;
+            if !r.active
+                || r.epoch != epoch
+                || slot_idx >= r.slots.len()
+                || r.slots[slot_idx] != endpoint
+            {
+                return Err(ErrorCode::KeyConflict);
+            }
+        } else if !self.verify_active_epoch_fast(epoch, slot, timeout)? {
             return Err(ErrorCode::KeyConflict);
         }
 
@@ -439,6 +593,7 @@ impl MembershipLease {
 
         let mut watched: Vec<Watched> = Vec::new();
         let mut initialized_watch = false;
+        let mut staged_fence_shards = false;
         let expiry_wait = self.cfg.lease_ttl + self.cfg.guard_band;
 
         while Instant::now() < deadline {
@@ -447,11 +602,16 @@ impl MembershipLease {
                 return Err(ErrorCode::KeyConflict);
             }
             if r.epoch == target_epoch && r.active {
+                let _ = self.advance_epoch_fence_shards(target_epoch, true);
                 return Ok(());
             }
             if r.epoch != target_epoch {
                 thread::sleep(Duration::from_millis(25));
                 continue;
+            }
+            if !staged_fence_shards {
+                self.advance_epoch_fence_shards(target_epoch, false)?;
+                staged_fence_shards = true;
             }
 
             if !initialized_watch {
@@ -536,7 +696,10 @@ impl MembershipLease {
                 active.prev_slots.clear();
                 active.revision = r.revision + 1;
                 match self.publish_roster(&raw, &active, false) {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        let _ = self.advance_epoch_fence_shards(target_epoch, true);
+                        return Ok(());
+                    }
                     Err(ErrorCode::KeyConflict | ErrorCode::DiskIOFail) => continue,
                     Err(e) => return Err(e),
                 }
@@ -669,9 +832,71 @@ struct LeaseGuardState {
     inflight_writes: AtomicUsize,
     revoked: AtomicBool,
     stopped: AtomicBool,
+    retired_tickets: crossbeam_queue::SegQueue<String>,
+    retired_tickets_len: AtomicUsize,
+    ticket_flushing: AtomicBool,
 }
 
 impl LeaseGuardState {
+    pub(super) fn retire_ticket(&self, ticket: String) {
+        if let Some(ref parent) = self.parent {
+            parent.state.retire_ticket(ticket);
+            return;
+        }
+        self.retired_tickets.push(ticket);
+        let prev = self.retired_tickets_len.fetch_add(1, Ordering::Relaxed);
+        if prev + 1 >= RETIRED_TICKET_BATCH_TRIGGER {
+            self.flush_retired_tickets(false);
+        }
+    }
+
+    pub(super) fn flush_retired_tickets(&self, drain_all: bool) {
+        if let Some(ref parent) = self.parent {
+            parent.state.flush_retired_tickets(drain_all);
+            return;
+        }
+        if self.retired_tickets_len.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        if !drain_all
+            && self
+                .ticket_flushing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        struct FlushGuard<'a>(&'a AtomicBool, bool);
+        impl Drop for FlushGuard<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+        }
+        let _fg = FlushGuard(&self.ticket_flushing, !drain_all);
+
+        loop {
+            let mut batch = Vec::with_capacity(RETIRED_TICKET_BATCH_TRIGGER);
+            while batch.len() < RETIRED_TICKET_BATCH_TRIGGER {
+                let Some(tk) = self.retired_tickets.pop() else {
+                    break;
+                };
+                self.retired_tickets_len.fetch_sub(1, Ordering::Relaxed);
+                batch.push(tk);
+            }
+            if batch.is_empty() {
+                break;
+            }
+            if let Err(e) = self.authority.db.multi_delete_str(&batch, CONTROL_TIMEOUT) {
+                tracing::warn!(?e, count = batch.len(), "retired ticket batch cleanup deferred");
+            }
+            if !drain_all && self.retired_tickets_len.load(Ordering::Relaxed) < RETIRED_TICKET_BATCH_TRIGGER {
+                break;
+            }
+        }
+    }
+
     fn has_write_grant(&self, requested: Duration) -> Option<Duration> {
         if self.revoked.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) {
             return None;
@@ -747,7 +972,22 @@ impl LeaseGuardedPostingIO {
             }
             0
         } else {
-            authority.renew_slot_lease(roster.epoch, slot, &endpoint, &mut seq, CONTROL_TIMEOUT)?
+            let v = authority.renew_slot_lease(
+                roster.epoch,
+                slot,
+                &endpoint,
+                &mut seq,
+                CONTROL_TIMEOUT,
+            )?;
+            if authority
+                .peek_epoch_fence(slot as usize, CONTROL_TIMEOUT)
+                .ok()
+                .flatten()
+                != Some((roster.epoch, true))
+            {
+                let _ = authority.advance_epoch_fence_shards(roster.epoch, true);
+            }
+            v
         };
 
         let unified_sharded = authority.read_unified_sharded_mode(layer)?;
@@ -766,6 +1006,9 @@ impl LeaseGuardedPostingIO {
             inflight_writes: AtomicUsize::new(0),
             revoked: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            retired_tickets: crossbeam_queue::SegQueue::new(),
+            retired_tickets_len: AtomicUsize::new(0),
+            ticket_flushing: AtomicBool::new(false),
         });
 
         if state.parent.is_some() {
@@ -812,11 +1055,13 @@ impl LeaseGuardedPostingIO {
                 if state.stopped.load(Ordering::Acquire) {
                     return;
                 }
+                state.flush_retired_tickets(false);
                 thread::sleep(step);
             }
             if state.stopped.load(Ordering::Acquire) {
                 return;
             }
+            state.flush_retired_tickets(false);
 
             let rpc_timeout = state.authority.config().max_write_rpc_deadline;
             match state.authority.renew_slot_lease(
@@ -837,6 +1082,7 @@ impl LeaseGuardedPostingIO {
                     {
                         thread::sleep(Duration::from_millis(5));
                     }
+                    state.flush_retired_tickets(true);
                     if let Err(e) = state.authority.surrender_slot_lease(
                         state.epoch,
                         state.slot,
@@ -912,6 +1158,7 @@ impl KeyValueIO for LeaseGuardedPostingIO {
         while self.state.inflight_writes.load(Ordering::Acquire) > 0 {
             thread::sleep(Duration::from_millis(5));
         }
+        self.state.flush_retired_tickets(true);
         if self.state.parent.is_none() && !self.state.revoked.load(Ordering::Acquire) {
             if let Err(e) = self.state.authority.surrender_slot_lease(
                 self.state.epoch, self.state.slot, &self.state.endpoint,

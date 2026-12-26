@@ -7,6 +7,10 @@ pub mod cluster_daemon;
 pub mod kv_server;
 
 pub use cluster_daemon::{
-    run_distributed_cli, run_with_stop_signal, DistributedCli, LeaseAction, SubCommand,
+    decode_bin_insert_request, decode_bin_insert_response, decode_bin_search_request,
+    decode_bin_search_response, encode_bin_insert_request, encode_bin_insert_response,
+    encode_bin_search_request, encode_bin_search_response, run_distributed_cli,
+    run_with_stop_signal, BinInsertRequest, BinInsertResponse, BinSearchRequest,
+    BinSearchResponse, DistributedCli, LeaseAction, SubCommand,
 };
 pub use kv_server::{run_kv_server, KvFaultConfig, KvServerConfig, KvServerHandle};

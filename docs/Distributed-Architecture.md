@@ -309,6 +309,12 @@ Peer Reconciler (sealed local cut or zero; `hs/c/<node>/<S>` is only an acknowle
       ──► Without persistent local storage: project in memory; replay again on restart
 ```
 
+### 2.7 1,000-Node Control-Plane Hotspot Elimination, Stateless Multi-Active Dispatchers & Binary Wire Protocol
+
+- **16-Shard 8-Byte Epoch Fence (`s/00..0f/membership/v2/ef`) & Async Ticket Reaper**: `MembershipLease::activate` monotonically advances all 16 hash-sharded 8-byte epoch-fence keys before lease-wait or `fence_pending`. Steady-state writes, lease renewals, and worker readiness probes read only their local 8-byte shard instead of the full `membership/v1/roster`, while committed pending tickets are batch-deleted asynchronously by the resident lease thread (and flushed synchronously on shutdown/revocation).
+- **Block VID Reservation & 1-RTT Dynamic Version Materialization**: `VmReservationCoalescer` pre-reserves contiguous VID blocks at large worker counts (`> 4` workers) and caches observed `vm:0` bytes, while `TikvVersionMap` coalesces concurrent `vc:0` advances and materializes dynamic per-VID versions directly via 1-RTT `multi_compare_and_swap(..., not_exist = true)`. Steady-state receiver `BatchAppendWAL` recovery runs only on ring/epoch changes or local pending failures.
+- **Stateless Multi-Active Gateways & Zero-Copy Binary Endpoints**: `distributed dispatcher --stateless-gateway` runs horizontally scalable HTTP gateways synchronized via `MembershipLease` and `membership/v2/http_endpoints`. Both `Dispatcher` and `Worker` expose `POST /v1/bin/search` (`SPBS`/`SPBR`) and `POST /v1/bin/insert` (`SPBI`/`SPBO`, cross-protocol SHA-256 `request_id` compatible with JSON `/v1/insert`), and `Dispatcher` forwards JSON requests upstream to `Worker` over the binary wire format.
+
 ---
 
 ## 3. Running Unit, Fault-Recovery, and Multi-Container CI Suites

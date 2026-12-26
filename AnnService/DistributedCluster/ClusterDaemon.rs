@@ -1,7 +1,9 @@
 //! Implementation of the `distributed` production daemon, HTTP/JSON Search/Insert/Delete/Fault
 //! cluster gateway, cold index publisher, and membership control-plane CLI.
 
-use crate::Core::SPANN::Distributed::insert_identity::with_insert_request;
+use crate::Core::SPANN::Distributed::insert_identity::{
+    with_insert_request, with_insert_request_flat,
+};
 use crate::Core::SPANN::Distributed::{
     global_faults, hit_fault, purge_insert_receipts_by_prefix,
     DispatcherNode, FaultAction, FaultRule, HeadSyncLog, MembershipLease, MembershipLeaseConfig,
@@ -135,6 +137,13 @@ pub enum SubCommand {
         /// Optional HTTP gateway & observability address (`0.0.0.0:9100`).
         #[arg(long)]
         http_addr: Option<String>,
+        /// Run as a horizontally scalable stateless HTTP gateway (watching `MembershipLease`
+        /// and shared worker HTTP endpoints in TiKV without binding the peer control socket).
+        #[arg(long, default_value_t = false)]
+        stateless_gateway: bool,
+        /// Optional Tokio worker thread count for the HTTP/binary gateway runtime.
+        #[arg(long)]
+        http_threads: Option<usize>,
     },
 
     /// Run a production `WorkerNode` + `SpannIndex` (from local `--index-dir` OR stateless empty-disk `--open-base-dir`),
@@ -187,6 +196,9 @@ pub enum SubCommand {
         /// Optional HTTP gateway & observability address (`0.0.0.0:9101`).
         #[arg(long)]
         http_addr: Option<String>,
+        /// Optional Tokio worker thread count for the HTTP/binary server runtime.
+        #[arg(long)]
+        http_threads: Option<usize>,
         /// Enable `/v1/fault/*` deterministic boundary fault injection endpoints on this worker.
         #[arg(long, default_value_t = false)]
         enable_fault_injection: bool,
@@ -698,19 +710,6 @@ enum ReplyExpect {
 }
 
 #[derive(serde::Serialize)]
-struct ForwardSearchPayload<'a> {
-    query: &'a [f32],
-    k: usize,
-}
-
-#[derive(serde::Serialize)]
-struct ForwardInsertPayload<'a> {
-    request_id: &'a Option<String>,
-    item_keys: &'a Option<Vec<String>>,
-    vectors: &'a [Vec<f32>],
-}
-
-#[derive(serde::Serialize)]
 struct ForwardDeletePayload {
     vid: SizeType,
 }
@@ -741,16 +740,6 @@ struct WorkerSearchOkWire<'a> {
     results: &'a [SearchHitWire],
 }
 
-#[derive(serde::Deserialize)]
-struct UpstreamSearchOkWire {
-    status: String,
-    #[serde(default)]
-    worker: Option<i32>,
-    results: Vec<SearchHitWire>,
-    #[serde(default)]
-    code: Option<String>,
-}
-
 #[derive(serde::Serialize)]
 struct DispatcherSearchOkWire {
     status: &'static str,
@@ -772,10 +761,465 @@ struct WorkerInsertOkWire<'a> {
 }
 
 #[derive(serde::Serialize)]
+struct DispatcherInsertOkWire<'a> {
+    status: &'static str,
+    outcome: &'static str,
+    worker: i32,
+    grant_epoch: u32,
+    vids: &'a [SizeType],
+    routed_worker: usize,
+    epoch: u32,
+    retried: bool,
+}
+
+#[derive(serde::Serialize)]
 struct WorkerDeleteOkWire {
     status: &'static str,
     outcome: &'static str,
     vid: SizeType,
+}
+
+pub const BIN_SEARCH_REQ_MAGIC: &[u8; 4] = b"SPBS";
+pub const BIN_SEARCH_RESP_MAGIC: &[u8; 4] = b"SPBR";
+pub const BIN_INSERT_REQ_MAGIC: &[u8; 4] = b"SPBI";
+pub const BIN_INSERT_RESP_MAGIC: &[u8; 4] = b"SPBO";
+const SHARED_HTTP_EPS_KEY: &str = "membership/v2/http_endpoints";
+
+#[derive(Debug, Clone)]
+pub struct BinSearchRequest {
+    pub query: Vec<f32>,
+    pub k: usize,
+    pub target_worker: Option<usize>,
+    pub allow_failover: bool,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BinSearchResponse {
+    pub worker: i32,
+    pub epoch: u32,
+    pub routed_worker: i32,
+    pub failover: bool,
+    pub results: Vec<(SizeType, f32)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BinInsertRequest {
+    pub request_id: Option<String>,
+    pub item_keys: Option<Vec<String>>,
+    pub flat_vectors: Vec<f32>,
+    pub count: usize,
+    pub dim: usize,
+    pub target_worker: Option<usize>,
+    pub allow_failover: bool,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinInsertResponse {
+    pub worker: i32,
+    pub grant_epoch: u32,
+    pub routed_worker: i32,
+    pub epoch: u32,
+    pub retried: bool,
+    pub vids: Vec<SizeType>,
+}
+
+pub fn encode_bin_search_request(
+    query: &[f32],
+    k: usize,
+    target_worker: Option<usize>,
+    allow_failover: bool,
+    timeout_ms: Option<u64>,
+) -> Vec<u8> {
+    let mut flags = 0u8;
+    if allow_failover {
+        flags |= 0x01;
+    }
+    if target_worker.is_some() {
+        flags |= 0x02;
+    }
+    if timeout_ms.is_some() {
+        flags |= 0x04;
+    }
+    let mut out = Vec::with_capacity(24 + query.len() * 4);
+    out.extend_from_slice(BIN_SEARCH_REQ_MAGIC);
+    out.push(flags);
+    out.extend_from_slice(&[0u8; 3]);
+    out.extend_from_slice(&(k as u32).to_le_bytes());
+    out.extend_from_slice(&(query.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(target_worker.map(|w| w as i32).unwrap_or(-1)).to_le_bytes());
+    out.extend_from_slice(&(timeout_ms.unwrap_or(0).min(u32::MAX as u64) as u32).to_le_bytes());
+    #[cfg(target_endian = "little")]
+    out.extend_from_slice(bytemuck::cast_slice::<f32, u8>(query));
+    #[cfg(target_endian = "big")]
+    for &v in query {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+pub fn decode_bin_search_request(body: &[u8]) -> Result<BinSearchRequest, String> {
+    if body.len() < 24 || &body[0..4] != BIN_SEARCH_REQ_MAGIC || body[5..8] != [0, 0, 0] {
+        return Err("invalid SPBS binary search header".into());
+    }
+    let flags = body[4];
+    if flags & !0x07 != 0 {
+        return Err("unsupported SPBS flags".into());
+    }
+    let k = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
+    let dim = u32::from_le_bytes(body[12..16].try_into().unwrap()) as usize;
+    let tw_raw = i32::from_le_bytes(body[16..20].try_into().unwrap());
+    let tms_raw = u32::from_le_bytes(body[20..24].try_into().unwrap());
+    let payload_bytes = dim.checked_mul(4).ok_or_else(|| "SPBS dim overflow".to_string())?;
+    if body.len() != 24 + payload_bytes {
+        return Err("SPBS body length mismatch".into());
+    }
+    let mut query = Vec::with_capacity(dim);
+    for chunk in body[24..].chunks_exact(4) {
+        let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if !f.is_finite() {
+            return Err("SPBS query contains non-finite float".into());
+        }
+        query.push(f);
+    }
+    let target_worker = if flags & 0x02 != 0 {
+        if tw_raw < 0 {
+            return Err("invalid negative target_worker".into());
+        }
+        Some(tw_raw as usize)
+    } else {
+        None
+    };
+    let timeout_ms = (flags & 0x04 != 0).then_some(tms_raw as u64);
+    Ok(BinSearchRequest {
+        query,
+        k,
+        target_worker,
+        allow_failover: (flags & 0x01) != 0,
+        timeout_ms,
+    })
+}
+
+pub fn encode_bin_search_response(
+    worker: i32,
+    epoch: u32,
+    routed_worker: i32,
+    failover: bool,
+    hits: &[(SizeType, f32)],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24 + hits.len() * 8);
+    out.extend_from_slice(BIN_SEARCH_RESP_MAGIC);
+    out.extend_from_slice(&worker.to_le_bytes());
+    out.extend_from_slice(&epoch.to_le_bytes());
+    out.extend_from_slice(&routed_worker.to_le_bytes());
+    out.push(u8::from(failover));
+    out.extend_from_slice(&[0u8; 3]);
+    out.extend_from_slice(&(hits.len() as u32).to_le_bytes());
+    for &(vid, dist) in hits {
+        out.extend_from_slice(&vid.to_le_bytes());
+        out.extend_from_slice(&dist.to_le_bytes());
+    }
+    out
+}
+
+pub fn patch_bin_search_response_meta(
+    resp: &mut [u8],
+    epoch: u32,
+    routed_worker: i32,
+    failover: bool,
+) {
+    if resp.len() >= 24 && &resp[0..4] == BIN_SEARCH_RESP_MAGIC {
+        resp[8..12].copy_from_slice(&epoch.to_le_bytes());
+        resp[12..16].copy_from_slice(&routed_worker.to_le_bytes());
+        resp[16] = u8::from(failover);
+    }
+}
+
+pub fn decode_bin_search_response(body: &[u8]) -> Result<BinSearchResponse, String> {
+    if body.len() < 24 || &body[0..4] != BIN_SEARCH_RESP_MAGIC || body[17..20] != [0, 0, 0] {
+        return Err("invalid SPBR binary search response".into());
+    }
+    let worker = i32::from_le_bytes(body[4..8].try_into().unwrap());
+    let epoch = u32::from_le_bytes(body[8..12].try_into().unwrap());
+    let routed_worker = i32::from_le_bytes(body[12..16].try_into().unwrap());
+    let failover = (body[16] & 0x01) != 0;
+    let count = u32::from_le_bytes(body[20..24].try_into().unwrap()) as usize;
+    let hits_bytes = count.checked_mul(8).ok_or_else(|| "SPBR count overflow".to_string())?;
+    if body.len() != 24 + hits_bytes {
+        return Err("SPBR length mismatch".into());
+    }
+    let mut results = Vec::with_capacity(count);
+    for chunk in body[24..].chunks_exact(8) {
+        let vid = SizeType::from_le_bytes(chunk[0..4].try_into().unwrap());
+        let dist = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
+        if vid < 0 || !dist.is_finite() {
+            return Err("SPBR invalid hit".into());
+        }
+        results.push((vid, dist));
+    }
+    Ok(BinSearchResponse {
+        worker,
+        epoch,
+        routed_worker,
+        failover,
+        results,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_bin_insert_request(
+    flat_f32: &[f32],
+    count: usize,
+    dim: usize,
+    request_id: Option<&str>,
+    item_keys: Option<&[String]>,
+    target_worker: Option<usize>,
+    allow_failover: bool,
+    timeout_ms: Option<u64>,
+) -> Vec<u8> {
+    let mut flags = 0u8;
+    if allow_failover {
+        flags |= 0x01;
+    }
+    if target_worker.is_some() {
+        flags |= 0x02;
+    }
+    if request_id.is_some() {
+        flags |= 0x04;
+    }
+    if item_keys.is_some() {
+        flags |= 0x08;
+    }
+    if timeout_ms.is_some() {
+        flags |= 0x10;
+    }
+    let extra_meta = request_id.map_or(0, |s| 4 + s.len())
+        + item_keys.map_or(0, |ks| ks.iter().map(|k| 4 + k.len()).sum());
+    let mut out = Vec::with_capacity(24 + extra_meta + flat_f32.len() * 4);
+    out.extend_from_slice(BIN_INSERT_REQ_MAGIC);
+    out.push(flags);
+    out.extend_from_slice(&[0u8; 3]);
+    out.extend_from_slice(&(count as u32).to_le_bytes());
+    out.extend_from_slice(&(dim as u32).to_le_bytes());
+    out.extend_from_slice(&(target_worker.map(|w| w as i32).unwrap_or(-1)).to_le_bytes());
+    out.extend_from_slice(&(timeout_ms.unwrap_or(0).min(u32::MAX as u64) as u32).to_le_bytes());
+    if let Some(id) = request_id {
+        out.extend_from_slice(&(id.len() as u32).to_le_bytes());
+        out.extend_from_slice(id.as_bytes());
+    }
+    if let Some(ks) = item_keys {
+        for k in ks {
+            out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+        }
+    }
+    #[cfg(target_endian = "little")]
+    out.extend_from_slice(bytemuck::cast_slice::<f32, u8>(flat_f32));
+    #[cfg(target_endian = "big")]
+    for &v in flat_f32 {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+pub fn decode_bin_insert_request(body: &[u8]) -> Result<BinInsertRequest, String> {
+    if body.len() < 24 || &body[0..4] != BIN_INSERT_REQ_MAGIC || body[5..8] != [0, 0, 0] {
+        return Err("invalid SPBI binary insert header".into());
+    }
+    let flags = body[4];
+    if flags & !0x1f != 0 {
+        return Err("unsupported SPBI flags".into());
+    }
+    let count = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
+    let dim = u32::from_le_bytes(body[12..16].try_into().unwrap()) as usize;
+    if count == 0 || dim == 0 {
+        return Err("expected a nonempty batch of finite vectors".into());
+    }
+    let tw_raw = i32::from_le_bytes(body[16..20].try_into().unwrap());
+    let tms_raw = u32::from_le_bytes(body[20..24].try_into().unwrap());
+    let target_worker = if flags & 0x02 != 0 {
+        if tw_raw < 0 {
+            return Err("invalid negative target_worker".into());
+        }
+        Some(tw_raw as usize)
+    } else {
+        None
+    };
+    let timeout_ms = (flags & 0x10 != 0).then_some(tms_raw as u64);
+
+    let has_req_id = (flags & 0x04) != 0;
+    let has_item_keys = (flags & 0x08) != 0;
+    if has_req_id && has_item_keys {
+        return Err("provide a nonempty request_id or item_keys, never both".into());
+    }
+    let valid_key = |key: &str| !key.trim().is_empty() && !key.contains('\0');
+    let mut pos = 24usize;
+
+    let request_id = if has_req_id {
+        if pos + 4 > body.len() {
+            return Err("truncated SPBI request_id".into());
+        }
+        let slen = u32::from_le_bytes(body[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if pos + slen > body.len() {
+            return Err("truncated SPBI request_id bytes".into());
+        }
+        let s = std::str::from_utf8(&body[pos..pos + slen])
+            .map_err(|_| "invalid UTF-8 request_id".to_string())?
+            .to_string();
+        pos += slen;
+        if !valid_key(&s) {
+            return Err("provide a nonempty request_id or item_keys, never both".into());
+        }
+        Some(s)
+    } else {
+        None
+    };
+
+    let item_keys = if has_item_keys {
+        let mut ks = Vec::with_capacity(count);
+        let mut seen = HashSet::with_capacity(count);
+        for _ in 0..count {
+            if pos + 4 > body.len() {
+                return Err("truncated SPBI item_key length".into());
+            }
+            let slen = u32::from_le_bytes(body[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + slen > body.len() {
+                return Err("truncated SPBI item_key bytes".into());
+            }
+            let s = std::str::from_utf8(&body[pos..pos + slen])
+                .map_err(|_| "invalid UTF-8 item_key".to_string())?
+                .to_string();
+            pos += slen;
+            if !valid_key(&s) || !seen.insert(s.clone()) {
+                return Err("provide one distinct nonempty item key per vector".into());
+            }
+            ks.push(s);
+        }
+        Some(ks)
+    } else {
+        None
+    };
+
+    let total_floats = count
+        .checked_mul(dim)
+        .ok_or_else(|| "SPBI vector count*dim overflow".to_string())?;
+    let float_bytes = total_floats
+        .checked_mul(4)
+        .ok_or_else(|| "SPBI byte overflow".to_string())?;
+    if body.len() != pos + float_bytes {
+        return Err("SPBI payload byte length mismatch".into());
+    }
+    let mut flat_vectors = Vec::with_capacity(total_floats);
+    for chunk in body[pos..].chunks_exact(4) {
+        let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if !f.is_finite() {
+            return Err("expected a nonempty batch of finite vectors".into());
+        }
+        flat_vectors.push(f);
+    }
+
+    Ok(BinInsertRequest {
+        request_id,
+        item_keys,
+        flat_vectors,
+        count,
+        dim,
+        target_worker,
+        allow_failover: (flags & 0x01) != 0,
+        timeout_ms,
+    })
+}
+
+pub fn encode_bin_insert_response(
+    worker: i32,
+    grant_epoch: u32,
+    routed_worker: i32,
+    epoch: u32,
+    retried: bool,
+    vids: &[SizeType],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(28 + vids.len() * 4);
+    out.extend_from_slice(BIN_INSERT_RESP_MAGIC);
+    out.extend_from_slice(&worker.to_le_bytes());
+    out.extend_from_slice(&grant_epoch.to_le_bytes());
+    out.extend_from_slice(&routed_worker.to_le_bytes());
+    out.extend_from_slice(&epoch.to_le_bytes());
+    out.push(u8::from(retried));
+    out.extend_from_slice(&[0u8; 3]);
+    out.extend_from_slice(&(vids.len() as u32).to_le_bytes());
+    for &vid in vids {
+        out.extend_from_slice(&vid.to_le_bytes());
+    }
+    out
+}
+
+pub fn patch_bin_insert_response_meta(
+    resp: &mut [u8],
+    routed_worker: i32,
+    epoch: u32,
+    retried: bool,
+) {
+    if resp.len() >= 28 && &resp[0..4] == BIN_INSERT_RESP_MAGIC {
+        resp[12..16].copy_from_slice(&routed_worker.to_le_bytes());
+        resp[16..20].copy_from_slice(&epoch.to_le_bytes());
+        resp[20] = u8::from(retried);
+    }
+}
+
+pub fn decode_bin_insert_response(body: &[u8]) -> Result<BinInsertResponse, String> {
+    if body.len() < 28 || &body[0..4] != BIN_INSERT_RESP_MAGIC || body[21..24] != [0, 0, 0] {
+        return Err("invalid SPBO binary insert response".into());
+    }
+    let worker = i32::from_le_bytes(body[4..8].try_into().unwrap());
+    let grant_epoch = u32::from_le_bytes(body[8..12].try_into().unwrap());
+    let routed_worker = i32::from_le_bytes(body[12..16].try_into().unwrap());
+    let epoch = u32::from_le_bytes(body[16..20].try_into().unwrap());
+    let retried = (body[20] & 0x01) != 0;
+    let count = u32::from_le_bytes(body[24..28].try_into().unwrap()) as usize;
+    let vids_bytes = count.checked_mul(4).ok_or_else(|| "SPBO count overflow".to_string())?;
+    if body.len() != 28 + vids_bytes {
+        return Err("SPBO length mismatch".into());
+    }
+    let mut vids = Vec::with_capacity(count);
+    let mut seen = HashSet::with_capacity(count);
+    for chunk in body[28..].chunks_exact(4) {
+        let vid = SizeType::from_le_bytes(chunk.try_into().unwrap());
+        if vid < 0 || !seen.insert(vid) {
+            return Err("SPBO invalid or duplicate VID".into());
+        }
+        vids.push(vid);
+    }
+    Ok(BinInsertResponse {
+        worker,
+        grant_epoch,
+        routed_worker,
+        epoch,
+        retried,
+        vids,
+    })
+}
+
+fn save_shared_http_endpoints(db: &dyn KeyValueIO, eps: &[String], overwrite: bool) {
+    if eps.is_empty() {
+        return;
+    }
+    let payload = eps.join(",");
+    let timeout = Duration::from_secs(2);
+    if overwrite {
+        let _ = db.put_str(SHARED_HTTP_EPS_KEY, payload.as_bytes(), timeout);
+    } else {
+        let _ = db.compare_and_swap(SHARED_HTTP_EPS_KEY, payload.as_bytes(), true, &[], timeout);
+    }
+}
+
+fn load_shared_http_endpoints(db: &dyn KeyValueIO) -> Option<Vec<String>> {
+    let raw = db.get_str(SHARED_HTTP_EPS_KEY, Duration::from_secs(2)).ok()??;
+    let text = std::str::from_utf8(&raw).ok()?;
+    let parsed: Vec<String> = text.split(',').map(normalize_http_slot).collect();
+    (!parsed.is_empty()).then_some(parsed)
 }
 
 impl UpstreamHttpPool {
@@ -929,16 +1373,16 @@ impl UpstreamHttpPool {
         }
     }
 
-    async fn post_search_fast(
+    async fn post_bin_search(
         &self,
         endpoint: &str,
-        body: &[u8],
+        bin_req: &[u8],
         k: usize,
         timeout: Duration,
-    ) -> Result<Result<UpstreamSearchOkWire, (u16, serde_json::Value)>, &'static str> {
+    ) -> Result<Result<Vec<u8>, (u16, serde_json::Value)>, &'static str> {
         let req_head = format!(
-            "POST /v1/search HTTP/1.1\r\nHost: {endpoint}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
-            body.len()
+            "POST /v1/bin/search HTTP/1.1\r\nHost: {endpoint}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+            bin_req.len()
         );
         let counter = self.enter_inflight(endpoint);
         struct InflightGuard(Arc<AtomicUsize>);
@@ -954,27 +1398,35 @@ impl UpstreamHttpPool {
                 Some(c) => c,
                 None => FramedHttpStream::connect(endpoint).await?,
             };
-            conn.write_raw_frame(&req_head, body)
+            conn.write_raw_frame(&req_head, bin_req)
                 .await
                 .map_err(|_| "unavailable")?;
             let (code, resp_body, peer_ka) = conn.read_response().await?;
             if code == 200 {
-                let parsed: UpstreamSearchOkWire =
-                    serde_json::from_slice(&resp_body).map_err(|_| "protocol_error")?;
-                if parsed.status != "ok"
-                    || parsed.code.is_some()
-                    || parsed.results.len() > k
-                    || !parsed
-                        .results
-                        .iter()
-                        .all(|h| h.vid >= 0 && h.dist.is_finite())
+                if resp_body.len() < 24
+                    || &resp_body[0..4] != BIN_SEARCH_RESP_MAGIC
+                    || resp_body[17..20] != [0, 0, 0]
                 {
                     return Err("protocol_error");
+                }
+                let hit_count =
+                    u32::from_le_bytes(resp_body[20..24].try_into().unwrap()) as usize;
+                if hit_count > k
+                    || hit_count.checked_mul(8).map(|b| 24 + b) != Some(resp_body.len())
+                {
+                    return Err("protocol_error");
+                }
+                for chunk in resp_body[24..].chunks_exact(8) {
+                    let vid = SizeType::from_le_bytes(chunk[0..4].try_into().unwrap());
+                    let dist = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
+                    if vid < 0 || !dist.is_finite() {
+                        return Err("protocol_error");
+                    }
                 }
                 if peer_ka {
                     self.checkin(endpoint, conn);
                 }
-                Ok(Ok(parsed))
+                Ok(Ok(resp_body))
             } else {
                 let reply: serde_json::Value =
                     serde_json::from_slice(&resp_body).map_err(|_| "protocol_error")?;
@@ -998,11 +1450,79 @@ impl UpstreamHttpPool {
             Err(_) => Err("timeout"),
         }
     }
+
+    async fn post_bin_insert(
+        &self,
+        endpoint: &str,
+        bin_req: &[u8],
+        count: usize,
+        timeout: Duration,
+    ) -> Result<Result<Vec<u8>, (u16, serde_json::Value)>, &'static str> {
+        let req_head = format!(
+            "POST /v1/bin/insert HTTP/1.1\r\nHost: {endpoint}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+            bin_req.len()
+        );
+        let counter = self.enter_inflight(endpoint);
+        struct InflightGuard(Arc<AtomicUsize>);
+        impl Drop for InflightGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let _ig = InflightGuard(counter);
+
+        let fut = async {
+            let mut conn = match self.checkout(endpoint) {
+                Some(c) => c,
+                None => FramedHttpStream::connect(endpoint).await?,
+            };
+            conn.write_raw_frame(&req_head, bin_req)
+                .await
+                .map_err(|_| "unavailable")?;
+            let (code, resp_body, peer_ka) = conn.read_response().await?;
+            if code == 200 {
+                if decode_bin_insert_response(&resp_body)
+                    .map(|r| r.vids.len() == count)
+                    .unwrap_or(false)
+                {
+                    if peer_ka {
+                        self.checkin(endpoint, conn);
+                    }
+                    Ok(Ok(resp_body))
+                } else {
+                    Err("protocol_error")
+                }
+            } else {
+                let reply: serde_json::Value =
+                    serde_json::from_slice(&resp_body).map_err(|_| "protocol_error")?;
+                if !valid_worker_reply_expect(
+                    "/v1/insert",
+                    ReplyExpect::Insert { count },
+                    code,
+                    &reply,
+                ) {
+                    return Err("protocol_error");
+                }
+                if peer_ka {
+                    self.checkin(endpoint, conn);
+                }
+                Ok(Err((code, reply)))
+            }
+        };
+
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(res) => res,
+            Err(_) => Err("timeout"),
+        }
+    }
 }
 
-fn http_worker_threads() -> usize {
+fn http_worker_threads(override_threads: Option<usize>) -> usize {
+    if let Some(n) = override_threads.filter(|&n| n > 0) {
+        return n.min(256);
+    }
     std::thread::available_parallelism()
-        .map(|n| n.get().clamp(4, 16))
+        .map(|n| n.get().clamp(4, 32))
         .unwrap_or(8)
 }
 
@@ -1224,6 +1744,14 @@ trait TypedWorkerHandle: Send + Sync {
         request_id: Option<&str>,
         item_keys: Option<&[String]>,
     ) -> Result<Vec<SizeType>, ErrorCode>;
+    fn insert_f32_flat(
+        &self,
+        flat_f32: &[f32],
+        count: usize,
+        dim: usize,
+        request_id: Option<&str>,
+        item_keys: Option<&[String]>,
+    ) -> Result<Vec<SizeType>, ErrorCode>;
     fn delete_vid(&self, vid: SizeType) -> Result<(), ErrorCode>;
     fn force_split(&self, head_id: SizeType) -> Result<(), ErrorCode>;
     fn force_merge(&self, head_id: SizeType) -> Result<(), ErrorCode>;
@@ -1340,6 +1868,54 @@ impl<T: VectorElement> TypedWorkerHandle for TypedSpannHandle<T> {
         })
     }
 
+    fn insert_f32_flat(
+        &self,
+        flat_f32: &[f32],
+        count: usize,
+        dim: usize,
+        request_id: Option<&str>,
+        item_keys: Option<&[String]>,
+    ) -> Result<Vec<SizeType>, ErrorCode> {
+        if count == 0 {
+            return Err(ErrorCode::EmptyData);
+        }
+        if dim != self.feature_dim() || count.checked_mul(dim) != Some(flat_f32.len()) {
+            return Err(ErrorCode::DimensionSizeMismatch);
+        }
+        let converted: Vec<u8>;
+        let raw_bytes: &[u8] = if T::VALUE_TYPE == VectorValueType::Float {
+            bytemuck::cast_slice::<f32, u8>(flat_f32)
+        } else {
+            converted = f32_row_to_elem_bytes::<T>(flat_f32);
+            &converted
+        };
+        let insert = |keys: Option<&[String]>| {
+            self.idx.add_index_distributed(
+                raw_bytes,
+                count as SizeType,
+                dim as i32,
+                None,
+                false,
+                false,
+                keys,
+                None,
+            )
+        };
+        let Some(id) = request_id else {
+            return insert(item_keys);
+        };
+        let ds = self.idx.dynamic_searcher(0).ok_or(ErrorCode::Fail)?;
+        with_insert_request_flat(
+            ds.baseline_db().as_ref(),
+            id,
+            flat_f32,
+            count,
+            dim,
+            T::VALUE_TYPE,
+            |keys| insert(Some(keys)),
+        )
+    }
+
     fn delete_vid(&self, vid: SizeType) -> Result<(), ErrorCode> {
         self.idx.delete_index_by_id(vid)
     }
@@ -1397,10 +1973,20 @@ impl<T: VectorElement> TypedWorkerHandle for TypedSpannHandle<T> {
 
     fn prepare_epoch(&self, worker: &WorkerNode) -> Result<bool, ErrorCode> {
         let auth = worker.authority().ok_or(ErrorCode::KeyConflict)?;
+        let slot = worker.worker_node_index() as usize;
+        let cur_ep = worker.grant_epoch();
+        if cur_ep > 0 && worker.has_healthy_grant() {
+            if let Ok(Some((fenced_ep, true))) =
+                auth.peek_epoch_fence(slot + 1, Duration::from_secs(2))
+            {
+                if fenced_ep == cur_ep {
+                    return Ok(true);
+                }
+            }
+        }
         let (r, _) = auth.read()?;
         let (host, port) = worker.local_endpoint();
         let ep = MembershipLease::format_endpoint(&host, &port);
-        let slot = worker.worker_node_index() as usize;
         if r.slots.get(slot) != Some(&ep) {
             return Ok(false);
         }
@@ -1908,12 +2494,23 @@ pub fn run_with_stop_signal(
             heartbeat_ms,
             request_timeout_ms,
             http_addr,
+            stateless_gateway,
+            http_threads,
         } => {
-            let disp_addr = parse_host_port(&listen)?;
+            let disp_addr = if stateless_gateway && listen.trim().is_empty() {
+                ("127.0.0.1".to_string(), "19000".to_string())
+            } else {
+                parse_host_port(&listen)?
+            };
             let worker_addrs = parse_worker_list(&workers)?;
+            let db = connect_control_io(&pd, &prefix)?;
             let initial_http_eps: Vec<String> = match worker_http_endpoints {
-                Some(ref spec) => spec.split(',').map(normalize_http_slot).collect(),
-                None => Vec::new(),
+                Some(ref spec) => {
+                    let parsed: Vec<String> = spec.split(',').map(normalize_http_slot).collect();
+                    save_shared_http_endpoints(db.as_ref(), &parsed, false);
+                    parsed
+                }
+                None => load_shared_http_endpoints(db.as_ref()).unwrap_or_default(),
             };
             let worker_http_table = Arc::new(parking_lot::RwLock::new(initial_http_eps));
             let worker_http_gen = Arc::new(std::sync::atomic::AtomicU64::new(1));
@@ -1923,7 +2520,6 @@ pub fn run_with_stop_signal(
                 slots: Arc::new(Vec::new()),
             }));
 
-            let db = connect_control_io(&pd, &prefix)?;
             let cfg = MembershipLeaseConfig {
                 lease_ttl: Duration::from_millis(lease_ttl_ms.max(200)),
                 renew_interval: Duration::from_millis((lease_ttl_ms / 4).max(50)),
@@ -1940,14 +2536,18 @@ pub fn run_with_stop_signal(
                     .map_err(|e| format!("DispatcherNode::initialize failed: {e:?}"))?,
             );
             disp.set_authority(Some(Arc::clone(&auth)));
-            disp.start()
-                .map_err(|e| format!("DispatcherNode::start failed: {e:?}"))?;
-            if heartbeat_ms > 0 {
-                disp.start_heartbeat(Duration::from_millis(heartbeat_ms));
+            if stateless_gateway {
+                let _ = disp.refresh_authority();
+            } else {
+                disp.start()
+                    .map_err(|e| format!("DispatcherNode::start failed: {e:?}"))?;
+                if heartbeat_ms > 0 {
+                    disp.start_heartbeat(Duration::from_millis(heartbeat_ms));
+                }
             }
 
             let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(http_worker_threads())
+                .worker_threads(http_worker_threads(http_threads))
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?;
@@ -1956,12 +2556,52 @@ pub fn run_with_stop_signal(
             let upstream_pool = Arc::new(UpstreamHttpPool::default());
             let default_timeout = Duration::from_millis(request_timeout_ms.max(100));
 
+            // Multi-active gateway watcher: keeps stateless and secondary Dispatchers synchronized
+            // with `MembershipLease` epoch cuts and `membership/v2/http_endpoints` in TiKV.
+            {
+                let d_watch = Arc::clone(&disp);
+                let db_watch = Arc::clone(&db);
+                let whttp_watch = Arc::clone(&worker_http_table);
+                let wgen_watch = Arc::clone(&worker_http_gen);
+                let stop_watch = Arc::clone(&http_stop);
+                rt.spawn(async move {
+                    let mut seen_epoch = d_watch.current_ring_version();
+                    while !stop_watch.load(Ordering::Acquire) {
+                        let d_c = Arc::clone(&d_watch);
+                        let db_c = Arc::clone(&db_watch);
+                        let whttp_c = Arc::clone(&whttp_watch);
+                        let wgen_c = Arc::clone(&wgen_watch);
+                        let prev_ep = seen_epoch;
+                        if let Ok(new_ep) = tokio::task::spawn_blocking(move || {
+                            let _ = d_c.ensure_authority();
+                            let cur_ep = d_c.current_ring_version();
+                            if cur_ep != prev_ep || whttp_c.read().is_empty() {
+                                if let Some(shared_eps) = load_shared_http_endpoints(db_c.as_ref()) {
+                                    let mut wg = whttp_c.write();
+                                    if *wg != shared_eps {
+                                        *wg = shared_eps;
+                                        wgen_c.fetch_add(1, Ordering::AcqRel);
+                                    }
+                                }
+                            }
+                            cur_ep
+                        })
+                        .await
+                        {
+                            seen_epoch = new_ep;
+                        }
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                });
+            }
+
             if let Some(ref haddr) = http_addr {
                 let listener = rt
                     .block_on(tokio::net::TcpListener::bind(haddr))
                     .map_err(|e| format!("Failed binding Dispatcher HTTP '{haddr}': {e}"))?;
                 let d_ref = Arc::clone(&disp);
                 let auth_ref = Arc::clone(&auth);
+                let db_ref = Arc::clone(&db);
                 let whttp_ref = Arc::clone(&worker_http_table);
                 let wgen_ref = Arc::clone(&worker_http_gen);
                 let acache_ref = Arc::clone(&active_cache);
@@ -1979,6 +2619,7 @@ pub fn run_with_stop_signal(
                         };
                         let d = Arc::clone(&d_ref);
                         let auth_c = Arc::clone(&auth_ref);
+                        let db_c = Arc::clone(&db_ref);
                         let whttp = Arc::clone(&whttp_ref);
                         let wgen = Arc::clone(&wgen_ref);
                         let acache = Arc::clone(&acache_ref);
@@ -2009,7 +2650,12 @@ pub fn run_with_stop_signal(
                                             .await
                                             .unwrap_or(false)
                                     };
-                                    if !authoritative && matches!(path.as_str(), "/v1/insert" | "/v1/delete") {
+                                    if !authoritative
+                                        && matches!(
+                                            path.as_str(),
+                                            "/v1/insert" | "/v1/bin/insert" | "/v1/delete"
+                                        )
+                                    {
                                         write_http_json(&mut stream, "HTTP/1.1 503 Service Unavailable",
                                             &serde_json::json!({"status":"error","code":"storage_error","outcome":"rejected"})).await;
                                         return;
@@ -2058,6 +2704,7 @@ pub fn run_with_stop_signal(
                                         status,
                                         &serde_json::json!({
                                             "role": "dispatcher",
+                                            "stateless_gateway": stateless_gateway,
                                             "healthy": healthy,
                                             "epoch": d.current_ring_version(),
                                             "active_nodes": d.hash_ring().node_count(),
@@ -2242,6 +2889,7 @@ pub fn run_with_stop_signal(
                                             &serde_json::json!({"status":"error","code":"unavailable","epoch":target_ep})).await;
                                         return;
                                     }
+                                    save_shared_http_endpoints(db_c.as_ref(), &eps_snap, true);
                                     *whttp.write() = eps_snap;
                                     wgen.fetch_add(1, Ordering::AcqRel);
                                     write_http_json(
@@ -2255,27 +2903,74 @@ pub fn run_with_stop_signal(
                                     )
                                     .await;
                                 }
-                                ("POST", "/v1/search") => {
-                                    let req: SearchHttpRequest = match serde_json::from_slice(&body)
-                                    {
-                                        Ok(r) => r,
-                                        Err(e) => {
-                                            write_http_json(
-                                                &mut stream,
-                                                "HTTP/1.1 400 Bad Request",
-                                                &serde_json::json!({"status": "error", "code": "bad_request", "message": e.to_string()}),
+                                ("POST", "/v1/search") | ("POST", "/v1/bin/search") => {
+                                    let is_bin = path == "/v1/bin/search";
+                                    let (k, target_worker, allow_failover, timeout_ms, forward_bin) =
+                                        if is_bin {
+                                            let parsed = match decode_bin_search_request(&body) {
+                                                Ok(r) => r,
+                                                Err(e) => {
+                                                    write_http_json(
+                                                        &mut stream,
+                                                        "HTTP/1.1 400 Bad Request",
+                                                        &serde_json::json!({"status": "error", "code": "bad_request", "message": e}),
+                                                    )
+                                                    .await;
+                                                    return;
+                                                }
+                                            };
+                                            (
+                                                parsed.k,
+                                                parsed.target_worker,
+                                                parsed.allow_failover,
+                                                parsed.timeout_ms,
+                                                body,
                                             )
-                                            .await;
-                                            return;
-                                        }
-                                    };
-                                    let per_try_timeout = req
-                                        .timeout_ms
+                                        } else {
+                                            let req: SearchHttpRequest =
+                                                match serde_json::from_slice(&body) {
+                                                    Ok(r) => r,
+                                                    Err(e) => {
+                                                        write_http_json(
+                                                            &mut stream,
+                                                            "HTTP/1.1 400 Bad Request",
+                                                            &serde_json::json!({"status": "error", "code": "bad_request", "message": e.to_string()}),
+                                                        )
+                                                        .await;
+                                                        return;
+                                                    }
+                                                };
+                                            if req.query.iter().any(|x| !x.is_finite()) {
+                                                write_http_json(
+                                                    &mut stream,
+                                                    "HTTP/1.1 400 Bad Request",
+                                                    &serde_json::json!({"status": "error", "code": "bad_request", "message": "non-finite query float"}),
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                            let bin = encode_bin_search_request(
+                                                &req.query,
+                                                req.k,
+                                                None,
+                                                false,
+                                                None,
+                                            );
+                                            (
+                                                req.k,
+                                                req.target_worker,
+                                                req.allow_failover,
+                                                req.timeout_ms,
+                                                bin,
+                                            )
+                                        };
+
+                                    let per_try_timeout = timeout_ms
                                         .map(Duration::from_millis)
                                         .unwrap_or(default_timeout);
 
                                     let candidates: Vec<(usize, String)> =
-                                        if let Some(tw) = req.target_worker {
+                                        if let Some(tw) = target_worker {
                                             let eps = whttp.read();
                                             match eps.get(tw).filter(|s| !s.is_empty()) {
                                                 Some(ep) => vec![(tw, ep.clone())],
@@ -2283,7 +2978,7 @@ pub fn run_with_stop_signal(
                                             }
                                         } else {
                                             let active = active_worker_slots();
-                                            let count = if req.allow_failover {
+                                            let count = if allow_failover {
                                                 active.len().min(4)
                                             } else {
                                                 1
@@ -2301,18 +2996,6 @@ pub fn run_with_stop_signal(
                                         return;
                                     }
 
-                                    let Ok(forward_bytes) = serde_json::to_vec(&ForwardSearchPayload {
-                                        query: &req.query,
-                                        k: req.k,
-                                    }) else {
-                                        write_http_json(
-                                            &mut stream,
-                                            "HTTP/1.1 500 Internal Server Error",
-                                            &serde_json::json!({"status": "error", "code": "encode_error"}),
-                                        )
-                                        .await;
-                                        return;
-                                    };
                                     let mut last_status = "HTTP/1.1 503 Service Unavailable";
                                     let mut last_body = serde_json::json!({"status": "error", "code": "unavailable"});
                                     let mut degraded_failover = false;
@@ -2322,29 +3005,64 @@ pub fn run_with_stop_signal(
                                             degraded_failover = true;
                                         }
                                         match pool
-                                            .post_search_fast(
+                                            .post_bin_search(
                                                 ep,
-                                                &forward_bytes,
-                                                req.k,
+                                                &forward_bin,
+                                                k,
                                                 per_try_timeout,
                                             )
                                             .await
                                         {
-                                            Ok(Ok(ok_wire)) => {
-                                                let out = DispatcherSearchOkWire {
-                                                    status: "ok",
-                                                    worker: ok_wire.worker,
-                                                    results: ok_wire.results,
-                                                    routed_worker: *widx,
-                                                    epoch: d.current_ring_version(),
-                                                    failover: degraded_failover,
-                                                };
-                                                write_http_json(
-                                                    &mut stream,
-                                                    "HTTP/1.1 200 OK",
-                                                    &out,
-                                                )
-                                                .await;
+                                            Ok(Ok(mut resp_bin)) => {
+                                                let cur_ep = d.current_ring_version();
+                                                if is_bin {
+                                                    patch_bin_search_response_meta(
+                                                        &mut resp_bin,
+                                                        cur_ep,
+                                                        *widx as i32,
+                                                        degraded_failover,
+                                                    );
+                                                    write_http_bytes(
+                                                        &mut stream,
+                                                        "HTTP/1.1 200 OK",
+                                                        "application/octet-stream",
+                                                        &resp_bin,
+                                                    )
+                                                    .await;
+                                                } else {
+                                                    let Ok(decoded) =
+                                                        decode_bin_search_response(&resp_bin)
+                                                    else {
+                                                        last_status = "HTTP/1.1 502 Bad Gateway";
+                                                        last_body = serde_json::json!({"status":"error","code":"protocol_error","routed_worker":widx});
+                                                        if !allow_failover {
+                                                            break;
+                                                        }
+                                                        continue;
+                                                    };
+                                                    let hits: Vec<SearchHitWire> = decoded
+                                                        .results
+                                                        .into_iter()
+                                                        .map(|(vid, dist)| SearchHitWire {
+                                                            vid,
+                                                            dist,
+                                                        })
+                                                        .collect();
+                                                    let out = DispatcherSearchOkWire {
+                                                        status: "ok",
+                                                        worker: Some(decoded.worker),
+                                                        results: hits,
+                                                        routed_worker: *widx,
+                                                        epoch: cur_ep,
+                                                        failover: degraded_failover,
+                                                    };
+                                                    write_http_json(
+                                                        &mut stream,
+                                                        "HTTP/1.1 200 OK",
+                                                        &out,
+                                                    )
+                                                    .await;
+                                                }
                                                 return;
                                             }
                                             Ok(Err((code, mut val))) => {
@@ -2363,7 +3081,7 @@ pub fn run_with_stop_signal(
                                                 if code == 400
                                                     || err_code == "storage_error"
                                                     || err_code == "dimension_mismatch"
-                                                    || !req.allow_failover
+                                                    || !allow_failover
                                                 {
                                                     break;
                                                 }
@@ -2376,7 +3094,7 @@ pub fn run_with_stop_signal(
                                                     "code": net_code,
                                                     "routed_worker": widx,
                                                 });
-                                                if !req.allow_failover {
+                                                if !allow_failover {
                                                     break;
                                                 }
                                             }
@@ -2385,28 +3103,94 @@ pub fn run_with_stop_signal(
 
                                     write_http_json(&mut stream, last_status, &last_body).await;
                                 }
-                                ("POST", "/v1/insert") => {
-                                    let req = match parse_insert_request(&body) {
-                                        Ok(r) => r,
-                                        Err(e) => {
+                                ("POST", "/v1/insert") | ("POST", "/v1/bin/insert") => {
+                                    let is_bin = path == "/v1/bin/insert";
+                                    let (
+                                        vec_count,
+                                        idempotent_safe,
+                                        target_worker,
+                                        allow_failover,
+                                        timeout_ms,
+                                        forward_bin,
+                                    ) = if is_bin {
+                                        let parsed = match decode_bin_insert_request(&body) {
+                                            Ok(r) => r,
+                                            Err(e) => {
+                                                write_http_json(
+                                                    &mut stream,
+                                                    "HTTP/1.1 400 Bad Request",
+                                                    &serde_json::json!({"status": "error", "code": "bad_request", "outcome": "rejected", "message": e}),
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                        };
+                                        let idem = parsed.request_id.is_some()
+                                            || parsed.item_keys.is_some();
+                                        (
+                                            parsed.count,
+                                            idem,
+                                            parsed.target_worker,
+                                            parsed.allow_failover,
+                                            parsed.timeout_ms,
+                                            body,
+                                        )
+                                    } else {
+                                        let req = match parse_insert_request(&body) {
+                                            Ok(r) => r,
+                                            Err(e) => {
+                                                write_http_json(
+                                                    &mut stream,
+                                                    "HTTP/1.1 400 Bad Request",
+                                                    &serde_json::json!({"status": "error", "code": "bad_request", "outcome": "rejected", "message": e}),
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                        };
+                                        let dim = req.vectors[0].len();
+                                        if dim == 0 || req.vectors.iter().any(|r| r.len() != dim) {
                                             write_http_json(
                                                 &mut stream,
                                                 "HTTP/1.1 400 Bad Request",
-                                                &serde_json::json!({"status": "error", "code": "bad_request", "outcome": "rejected", "message": e}),
+                                                &serde_json::json!({"status": "error", "code": "dimension_mismatch", "outcome": "rejected"}),
                                             )
                                             .await;
                                             return;
                                         }
+                                        let count = req.vectors.len();
+                                        let mut flat = Vec::with_capacity(count * dim);
+                                        for row in &req.vectors {
+                                            flat.extend_from_slice(row);
+                                        }
+                                        let idem =
+                                            req.request_id.is_some() || req.item_keys.is_some();
+                                        let bin = encode_bin_insert_request(
+                                            &flat,
+                                            count,
+                                            dim,
+                                            req.request_id.as_deref(),
+                                            req.item_keys.as_deref(),
+                                            None,
+                                            false,
+                                            None,
+                                        );
+                                        (
+                                            count,
+                                            idem,
+                                            req.target_worker,
+                                            req.allow_failover,
+                                            req.timeout_ms,
+                                            bin,
+                                        )
                                     };
-                                    let per_try_timeout = req
-                                        .timeout_ms
+
+                                    let per_try_timeout = timeout_ms
                                         .map(Duration::from_millis)
                                         .unwrap_or(default_timeout.max(Duration::from_secs(5)));
 
-                                    let idempotent_safe = req.request_id.is_some() || req.item_keys.is_some();
-
                                     let candidates: Vec<(usize, String)> =
-                                        if let Some(tw) = req.target_worker {
+                                        if let Some(tw) = target_worker {
                                             let eps = whttp.read();
                                             match eps.get(tw).filter(|s| !s.is_empty()) {
                                                 Some(ep) => vec![(tw, ep.clone())],
@@ -2415,7 +3199,7 @@ pub fn run_with_stop_signal(
                                         } else {
                                             let active = active_worker_slots();
                                             // Unkeyed inserts must never be automatically replayed.
-                                            let count = if req.allow_failover && idempotent_safe {
+                                            let count = if allow_failover && idempotent_safe {
                                                 active.len().min(4)
                                             } else {
                                                 1
@@ -2433,52 +3217,69 @@ pub fn run_with_stop_signal(
                                         return;
                                     }
 
-                                    let Ok(forward_bytes) = serde_json::to_vec(&ForwardInsertPayload {
-                                        request_id: &req.request_id,
-                                        item_keys: &req.item_keys,
-                                        vectors: &req.vectors,
-                                    }) else {
-                                        write_http_json(
-                                            &mut stream,
-                                            "HTTP/1.1 500 Internal Server Error",
-                                            &serde_json::json!({"status": "error", "code": "encode_error", "outcome": "rejected"}),
-                                        )
-                                        .await;
-                                        return;
-                                    };
-                                    let expect = ReplyExpect::Insert {
-                                        count: req.vectors.len(),
-                                    };
                                     let mut last_status = "HTTP/1.1 503 Service Unavailable";
                                     let mut last_body = serde_json::json!({"status": "error", "code": "unavailable", "outcome": "rejected"});
                                     let mut uncertain = false;
 
                                     for (attempt_idx, (widx, ep)) in candidates.iter().enumerate() {
                                         match pool
-                                            .post_raw_json(
+                                            .post_bin_insert(
                                                 ep,
-                                                "/v1/insert",
-                                                &forward_bytes,
-                                                expect,
+                                                &forward_bin,
+                                                vec_count,
                                                 per_try_timeout,
                                             )
                                             .await
                                         {
-                                            Ok((200, mut val)) => {
-                                                val["routed_worker"] = serde_json::json!(widx);
-                                                val["epoch"] =
-                                                    serde_json::json!(d.current_ring_version());
-                                                val["retried"] =
-                                                    serde_json::json!(attempt_idx > 0);
-                                                write_http_json(
-                                                    &mut stream,
-                                                    "HTTP/1.1 200 OK",
-                                                    &val,
-                                                )
-                                                .await;
+                                            Ok(Ok(mut resp_bin)) => {
+                                                let cur_ep = d.current_ring_version();
+                                                let retried = attempt_idx > 0;
+                                                if is_bin {
+                                                    patch_bin_insert_response_meta(
+                                                        &mut resp_bin,
+                                                        *widx as i32,
+                                                        cur_ep,
+                                                        retried,
+                                                    );
+                                                    write_http_bytes(
+                                                        &mut stream,
+                                                        "HTTP/1.1 200 OK",
+                                                        "application/octet-stream",
+                                                        &resp_bin,
+                                                    )
+                                                    .await;
+                                                } else {
+                                                    let Ok(decoded) =
+                                                        decode_bin_insert_response(&resp_bin)
+                                                    else {
+                                                        uncertain = true;
+                                                        last_status = "HTTP/1.1 502 Bad Gateway";
+                                                        last_body = serde_json::json!({"status":"error","code":"protocol_error","outcome":"unknown","routed_worker":widx});
+                                                        if !allow_failover || !idempotent_safe {
+                                                            break;
+                                                        }
+                                                        continue;
+                                                    };
+                                                    let out = DispatcherInsertOkWire {
+                                                        status: "ok",
+                                                        outcome: "committed",
+                                                        worker: decoded.worker,
+                                                        grant_epoch: decoded.grant_epoch,
+                                                        vids: &decoded.vids,
+                                                        routed_worker: *widx,
+                                                        epoch: cur_ep,
+                                                        retried,
+                                                    };
+                                                    write_http_json(
+                                                        &mut stream,
+                                                        "HTTP/1.1 200 OK",
+                                                        &out,
+                                                    )
+                                                    .await;
+                                                }
                                                 return;
                                             }
-                                            Ok((code, mut val)) => {
+                                            Ok(Err((code, mut val))) => {
                                                 val["routed_worker"] = serde_json::json!(widx);
                                                 if val["code"] == "lease_fenced" {
                                                     d.mark_reconcile_needed();
@@ -2492,7 +3293,7 @@ pub fn run_with_stop_signal(
                                                 last_body = val;
                                                 if last_body["code"] == "idempotency_conflict"
                                                     || code == 400
-                                                    || !req.allow_failover
+                                                    || !allow_failover
                                                     || !idempotent_safe
                                                 {
                                                     break;
@@ -2508,7 +3309,7 @@ pub fn run_with_stop_signal(
                                                     "outcome": "unknown",
                                                     "routed_worker": widx,
                                                 });
-                                                if !req.allow_failover || !idempotent_safe {
+                                                if !allow_failover || !idempotent_safe {
                                                     break;
                                                 }
                                             }
@@ -2642,6 +3443,7 @@ pub fn run_with_stop_signal(
             query_threads,
             max_concurrent_queries,
             http_addr,
+            http_threads,
             enable_fault_injection,
             checkpoint_interval_sec,
         } => {
@@ -2730,7 +3532,7 @@ pub fn run_with_stop_signal(
             }
 
             let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(http_worker_threads())
+                .worker_threads(http_worker_threads(http_threads))
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?;
@@ -2851,7 +3653,8 @@ pub fn run_with_stop_signal(
                                     )
                                     .await;
                                 }
-                                ("POST", "/v1/search") => {
+                                ("POST", "/v1/search") | ("POST", "/v1/bin/search") => {
+                                    let is_bin = path == "/v1/bin/search";
                                     if let Some(act) =
                                         hit_fault("worker.search.admission", worker_index as i64)
                                     {
@@ -2900,23 +3703,35 @@ pub fn run_with_stop_signal(
                                         return;
                                     }
 
-                                    let req: SearchHttpRequest = match serde_json::from_slice(&body)
-                                    {
-                                        Ok(r) => r,
-                                        Err(e) => {
-                                            write_http_json(
-                                                &mut stream,
-                                                "HTTP/1.1 400 Bad Request",
-                                                &serde_json::json!({"status": "error", "code": "bad_request", "message": e.to_string()}),
-                                            )
-                                            .await;
-                                            return;
+                                    let (q_vec, k) = if is_bin {
+                                        match decode_bin_search_request(&body) {
+                                            Ok(r) => (r.query, r.k),
+                                            Err(e) => {
+                                                write_http_json(
+                                                    &mut stream,
+                                                    "HTTP/1.1 400 Bad Request",
+                                                    &serde_json::json!({"status": "error", "code": "bad_request", "message": e}),
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                        }
+                                    } else {
+                                        match serde_json::from_slice::<SearchHttpRequest>(&body) {
+                                            Ok(r) => (r.query, r.k),
+                                            Err(e) => {
+                                                write_http_json(
+                                                    &mut stream,
+                                                    "HTTP/1.1 400 Bad Request",
+                                                    &serde_json::json!({"status": "error", "code": "bad_request", "message": e.to_string()}),
+                                                )
+                                                .await;
+                                                return;
+                                            }
                                         }
                                     };
 
                                     let h_blocking = Arc::clone(&h);
-                                    let q_vec = req.query;
-                                    let k = req.k;
                                     let res = tokio::task::spawn_blocking(move || {
                                         h_blocking.search_f32(&q_vec, k)
                                     })
@@ -2933,20 +3748,37 @@ pub fn run_with_stop_signal(
 
                                     match res {
                                         Ok(hits) => {
-                                            let items: Vec<SearchHitWire> = hits
-                                                .into_iter()
-                                                .map(|(vid, dist)| SearchHitWire { vid, dist })
-                                                .collect();
-                                            write_http_json(
-                                                &mut stream,
-                                                "HTTP/1.1 200 OK",
-                                                &WorkerSearchOkWire {
-                                                    status: "ok",
-                                                    worker: worker_index,
-                                                    results: &items,
-                                                },
-                                            )
-                                            .await;
+                                            if is_bin {
+                                                let resp_bin = encode_bin_search_response(
+                                                    worker_index,
+                                                    w.grant_epoch(),
+                                                    worker_index,
+                                                    false,
+                                                    &hits,
+                                                );
+                                                write_http_bytes(
+                                                    &mut stream,
+                                                    "HTTP/1.1 200 OK",
+                                                    "application/octet-stream",
+                                                    &resp_bin,
+                                                )
+                                                .await;
+                                            } else {
+                                                let items: Vec<SearchHitWire> = hits
+                                                    .into_iter()
+                                                    .map(|(vid, dist)| SearchHitWire { vid, dist })
+                                                    .collect();
+                                                write_http_json(
+                                                    &mut stream,
+                                                    "HTTP/1.1 200 OK",
+                                                    &WorkerSearchOkWire {
+                                                        status: "ok",
+                                                        worker: worker_index,
+                                                        results: &items,
+                                                    },
+                                                )
+                                                .await;
+                                            }
                                         }
                                         Err(e) => {
                                             let (st, code) = classify_error_code(e);
@@ -2964,7 +3796,8 @@ pub fn run_with_stop_signal(
                                         }
                                     }
                                 }
-                                ("POST", "/v1/insert") => {
+                                ("POST", "/v1/insert") | ("POST", "/v1/bin/insert") => {
+                                    let is_bin = path == "/v1/bin/insert";
                                     if !w.has_healthy_grant() {
                                         let w_chk = Arc::clone(&w);
                                         let h_chk = Arc::clone(&h);
@@ -2993,28 +3826,55 @@ pub fn run_with_stop_signal(
                                         return;
                                     }
 
-                                    let req = match parse_insert_request(&body) {
-                                        Ok(r) => r,
-                                        Err(e) => {
-                                            write_http_json(
-                                                &mut stream,
-                                                "HTTP/1.1 400 Bad Request",
-                                                &serde_json::json!({"status": "error", "code": "bad_request", "outcome": "rejected", "message": e}),
+                                    let res = if is_bin {
+                                        let req = match decode_bin_insert_request(&body) {
+                                            Ok(r) => r,
+                                            Err(e) => {
+                                                write_http_json(
+                                                    &mut stream,
+                                                    "HTTP/1.1 400 Bad Request",
+                                                    &serde_json::json!({"status": "error", "code": "bad_request", "outcome": "rejected", "message": e}),
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                        };
+                                        let h_blocking = Arc::clone(&h);
+                                        tokio::task::spawn_blocking(move || {
+                                            h_blocking.insert_f32_flat(
+                                                &req.flat_vectors,
+                                                req.count,
+                                                req.dim,
+                                                req.request_id.as_deref(),
+                                                req.item_keys.as_deref(),
                                             )
-                                            .await;
-                                            return;
-                                        }
+                                        })
+                                        .await
+                                        .unwrap_or(Err(ErrorCode::Fail))
+                                    } else {
+                                        let req = match parse_insert_request(&body) {
+                                            Ok(r) => r,
+                                            Err(e) => {
+                                                write_http_json(
+                                                    &mut stream,
+                                                    "HTTP/1.1 400 Bad Request",
+                                                    &serde_json::json!({"status": "error", "code": "bad_request", "outcome": "rejected", "message": e}),
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                        };
+                                        let h_blocking = Arc::clone(&h);
+                                        tokio::task::spawn_blocking(move || {
+                                            h_blocking.insert_f32(
+                                                &req.vectors,
+                                                req.request_id.as_deref(),
+                                                req.item_keys.as_deref(),
+                                            )
+                                        })
+                                        .await
+                                        .unwrap_or(Err(ErrorCode::Fail))
                                     };
-                                    let h_blocking = Arc::clone(&h);
-                                    let res = tokio::task::spawn_blocking(move || {
-                                        h_blocking.insert_f32(
-                                            &req.vectors,
-                                            req.request_id.as_deref(),
-                                            req.item_keys.as_deref(),
-                                        )
-                                    })
-                                    .await
-                                    .unwrap_or(Err(ErrorCode::Fail));
 
                                     if hit_fault("worker.insert.drop_reply", worker_index as i64)
                                         .is_some()
@@ -3026,18 +3886,37 @@ pub fn run_with_stop_signal(
 
                                     match res {
                                         Ok(vids) => {
-                                            write_http_json(
-                                                &mut stream,
-                                                "HTTP/1.1 200 OK",
-                                                &WorkerInsertOkWire {
-                                                    status: "ok",
-                                                    outcome: "committed",
-                                                    worker: worker_index,
-                                                    grant_epoch: w.grant_epoch(),
-                                                    vids: &vids,
-                                                },
-                                            )
-                                            .await;
+                                            let gep = w.grant_epoch();
+                                            if is_bin {
+                                                let resp_bin = encode_bin_insert_response(
+                                                    worker_index,
+                                                    gep,
+                                                    worker_index,
+                                                    gep,
+                                                    false,
+                                                    &vids,
+                                                );
+                                                write_http_bytes(
+                                                    &mut stream,
+                                                    "HTTP/1.1 200 OK",
+                                                    "application/octet-stream",
+                                                    &resp_bin,
+                                                )
+                                                .await;
+                                            } else {
+                                                write_http_json(
+                                                    &mut stream,
+                                                    "HTTP/1.1 200 OK",
+                                                    &WorkerInsertOkWire {
+                                                        status: "ok",
+                                                        outcome: "committed",
+                                                        worker: worker_index,
+                                                        grant_epoch: gep,
+                                                        vids: &vids,
+                                                    },
+                                                )
+                                                .await;
+                                            }
                                         }
                                         Err(e) => {
                                             let (st, code) = classify_error_code(e);

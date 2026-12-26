@@ -2296,5 +2296,254 @@ fn test_thousand_node_roster_ring_and_headsync_batch_scale() {
     assert_eq!(entries[0].entry.head_vid, 42);
 }
 
+#[test]
+fn test_sharded_epoch_fence_block_vid_reservation_and_binary_wire() {
+    use sptag::Core::Common::TikvVersionMap;
+    use sptag::Core::SPANN::Distributed::{
+        resolve_insert_vids_with_coalescer, VmReservationCoalescer,
+    };
+    use sptag::Core::IVersionMap;
+    use sptag::DistributedCluster::{
+        decode_bin_insert_request, decode_bin_insert_response, decode_bin_search_request,
+        decode_bin_search_response, encode_bin_insert_request, encode_bin_insert_response,
+        encode_bin_search_request, encode_bin_search_response,
+    };
 
+    // 1. Sharded 8-byte `epoch_fence` avoids 35KB+ `roster` reads on steady-state writes & renewals!
+    struct RosterReadCounterKV {
+        inner: MemoryKV,
+        roster_reads: AtomicUsize,
+        vm_cas_calls: AtomicUsize,
+        v_get_calls: AtomicUsize,
+    }
+    impl KeyValueIO for RosterReadCounterKV {
+        fn shut_down(&self) {
+            self.inner.shut_down();
+        }
+        fn get_str(&self, key: &str, timeout: Duration) -> SptagResult<Option<Vec<u8>>> {
+            if key == MembershipLease::roster_key() {
+                self.roster_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.get_str(key, timeout)
+        }
+        fn get(&self, key: SizeType, timeout: Duration) -> SptagResult<Option<Vec<u8>>> {
+            self.inner.get(key, timeout)
+        }
+        fn multi_get(
+            &self,
+            keys: &[SizeType],
+            timeout: Duration,
+        ) -> SptagResult<Vec<Option<Vec<u8>>>> {
+            self.inner.multi_get(keys, timeout)
+        }
+        fn multi_get_str(
+            &self,
+            keys: &[String],
+            timeout: Duration,
+        ) -> SptagResult<Vec<Option<Vec<u8>>>> {
+            if keys.iter().any(|k| k.contains("v:0:")) {
+                self.v_get_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.multi_get_str(keys, timeout)
+        }
+        fn put_str(&self, key: &str, value: &[u8], timeout: Duration) -> SptagResult<()> {
+            self.inner.put_str(key, value, timeout)
+        }
+        fn put(&self, key: SizeType, value: &[u8], timeout: Duration) -> SptagResult<()> {
+            self.inner.put(key, value, timeout)
+        }
+        fn multi_put(
+            &self,
+            keys: &[SizeType],
+            values: &[Vec<u8>],
+            timeout: Duration,
+        ) -> SptagResult<()> {
+            self.inner.multi_put(keys, values, timeout)
+        }
+        fn multi_put_str(
+            &self,
+            keys: &[String],
+            values: &[Vec<u8>],
+            timeout: Duration,
+        ) -> SptagResult<Vec<bool>> {
+            self.inner.multi_put_str(keys, values, timeout)
+        }
+        fn compare_and_swap(
+            &self,
+            key: &str,
+            value: &[u8],
+            previous_not_exist: bool,
+            previous_value: &[u8],
+            timeout: Duration,
+        ) -> SptagResult<CasResult> {
+            if key == "vm:0" {
+                self.vm_cas_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner
+                .compare_and_swap(key, value, previous_not_exist, previous_value, timeout)
+        }
+        fn multi_compare_and_swap(
+            &self,
+            keys: &[String],
+            values: &[Vec<u8>],
+            previous_not_exist: &[bool],
+            previous_values: &[Vec<u8>],
+            timeout: Duration,
+        ) -> SptagResult<Vec<CasResult>> {
+            self.inner.multi_compare_and_swap(
+                keys,
+                values,
+                previous_not_exist,
+                previous_values,
+                timeout,
+            )
+        }
+        fn merge(&self, key: SizeType, value: &[u8], timeout: Duration) -> SptagResult<usize> {
+            self.inner.merge(key, value, timeout)
+        }
+        fn delete(&self, key: SizeType) -> SptagResult<()> {
+            self.inner.delete(key)
+        }
+        fn delete_str(&self, key: &str, timeout: Duration) -> SptagResult<()> {
+            self.inner.delete_str(key, timeout)
+        }
+        fn multi_delete_str(&self, keys: &[String], timeout: Duration) -> SptagResult<()> {
+            self.inner.multi_delete_str(keys, timeout)
+        }
+        fn scan_prefix(
+            &self,
+            prefix: &str,
+            limit: usize,
+            timeout: Duration,
+        ) -> SptagResult<Vec<(String, Vec<u8>)>> {
+            self.inner.scan_prefix(prefix, limit, timeout)
+        }
+    }
 
+    let kv = Arc::new(RosterReadCounterKV {
+        inner: MemoryKV::new(),
+        roster_reads: AtomicUsize::new(0),
+        vm_cas_calls: AtomicUsize::new(0),
+        v_get_calls: AtomicUsize::new(0),
+    });
+    let db: Arc<dyn KeyValueIO> = kv.clone();
+    let cfg = MembershipLeaseConfig {
+        lease_ttl: Duration::from_millis(600),
+        renew_interval: Duration::from_millis(80),
+        guard_band: Duration::from_millis(80),
+        max_write_rpc_deadline: Duration::from_millis(200),
+    };
+    let auth = Arc::new(MembershipLease::with_config(Arc::clone(&db), cfg));
+    let ep1 = MembershipLease::format_endpoint("node-1", "19000");
+    auth.bootstrap(std::slice::from_ref(&ep1), 64).unwrap();
+    let (r1, _) = auth.read().unwrap();
+    let io = LeaseGuardedPostingIO::new(Arc::clone(&db), Arc::clone(&auth), &r1, 1, 0).unwrap();
+
+    let reads_before = kv.roster_reads.load(Ordering::Relaxed);
+    for round in 0..8u8 {
+        io.multi_merge_dedup(&[5, 6], &[vec![round; 4], vec![round + 10; 4]], 4, Duration::from_secs(1))
+            .unwrap();
+    }
+    thread::sleep(Duration::from_millis(180)); // covers >= 2 background renewals + async ticket flush
+    assert_eq!(
+        kv.roster_reads.load(Ordering::Relaxed),
+        reads_before,
+        "steady-state writes and renewals must use 8-byte sharded epoch_fence with ZERO full roster reads!"
+    );
+    assert!(
+        db.scan_prefix("membership/v2/pending/1/", 0, Duration::from_secs(1))
+            .unwrap()
+            .is_empty(),
+        "async retired-ticket reaper must batch-clean committed pending tickets!"
+    );
+    io.shut_down();
+
+    // 2. Block VID reservation (`min_block_size = 256`) serves 20 sequential batches in 1 `vm:0` CAS,
+    //    and `TikvVersionMap::ensure_insert_versions` skips `multi_get_str` on dynamic VIDs!
+    let vm = TikvVersionMap::with_sharding(Arc::clone(&db), 0, true);
+    vm.initialize(100, 1024, 1024, None).unwrap();
+    let block_coal = VmReservationCoalescer::with_block_size(256);
+    kv.vm_cas_calls.store(0, Ordering::Relaxed);
+    kv.v_get_calls.store(0, Ordering::Relaxed);
+
+    let mut allocated = Vec::new();
+    for b in 0..20 {
+        let payload = [b as u8; 8];
+        let (vids, last) = resolve_insert_vids_with_coalescer(
+            db.as_ref(),
+            100,
+            10_000,
+            8,
+            None,
+            &payload,
+            1,
+            1,
+            0,
+            Some(&block_coal),
+        )
+        .unwrap();
+        if let Some(l) = last {
+            vm.observe_max_vid(l);
+        }
+        vm.advance_count_to(*vids.iter().max().unwrap() + 1).unwrap();
+        let vers = vm.ensure_insert_versions(&vids, 0xff, false).unwrap();
+        assert_eq!(vers.len(), 8);
+        allocated.extend(vids);
+    }
+    assert_eq!(allocated, (100..260).collect::<Vec<SizeType>>());
+    assert_eq!(
+        kv.vm_cas_calls.load(Ordering::Relaxed),
+        1,
+        "20 batches (160 VIDs) inside 256-VID block must perform only 1 vm:0 CAS!"
+    );
+    assert_eq!(
+        kv.v_get_calls.load(Ordering::Relaxed),
+        0,
+        "dynamic VID ensure_insert_versions must use 1-RTT CAS with 0 pre-read multi_get_str calls!"
+    );
+
+    // 3. Binary wire protocol (`SPBS`/`SPBR`/`SPBI`/`SPBO`) round-trip & unaligned decode safety.
+    let sreq_bytes = encode_bin_search_request(&[1.25, -2.5, 3.75, 0.0], 10, Some(2), true, Some(500));
+    let mut unaligned_sreq = vec![0xAA];
+    unaligned_sreq.extend_from_slice(&sreq_bytes);
+    let parsed_sreq = decode_bin_search_request(&unaligned_sreq[1..]).unwrap();
+    assert_eq!(parsed_sreq.query, vec![1.25, -2.5, 3.75, 0.0]);
+    assert_eq!(parsed_sreq.k, 10);
+    assert_eq!(parsed_sreq.target_worker, Some(2));
+    assert!(parsed_sreq.allow_failover);
+    assert_eq!(parsed_sreq.timeout_ms, Some(500));
+
+    let sresp_bytes = encode_bin_search_response(1, 3, 2, true, &[(42, 0.125), (99, 0.5)]);
+    let parsed_sresp = decode_bin_search_response(&sresp_bytes).unwrap();
+    assert_eq!(parsed_sresp.worker, 1);
+    assert_eq!(parsed_sresp.epoch, 3);
+    assert_eq!(parsed_sresp.routed_worker, 2);
+    assert!(parsed_sresp.failover);
+    assert_eq!(parsed_sresp.results, vec![(42, 0.125), (99, 0.5)]);
+
+    let ireq_bytes = encode_bin_insert_request(
+        &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        2,
+        3,
+        Some("bin-req-1"),
+        None,
+        None,
+        true,
+        Some(1200),
+    );
+    let mut unaligned_ireq = vec![0x55, 0x66, 0x77];
+    unaligned_ireq.extend_from_slice(&ireq_bytes);
+    let parsed_ireq = decode_bin_insert_request(&unaligned_ireq[3..]).unwrap();
+    assert_eq!(parsed_ireq.request_id.as_deref(), Some("bin-req-1"));
+    assert_eq!(parsed_ireq.count, 2);
+    assert_eq!(parsed_ireq.dim, 3);
+    assert_eq!(parsed_ireq.flat_vectors, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+
+    let bad_nan = encode_bin_search_request(&[f32::NAN, 1.0], 5, None, true, None);
+    assert!(decode_bin_search_request(&bad_nan).is_err());
+
+    let iresp_bytes = encode_bin_insert_response(0, 2, 1, 2, true, &[500, 501]);
+    let parsed_iresp = decode_bin_insert_response(&iresp_bytes).unwrap();
+    assert_eq!(parsed_iresp.vids, vec![500, 501]);
+    assert!(parsed_iresp.retried);
+}

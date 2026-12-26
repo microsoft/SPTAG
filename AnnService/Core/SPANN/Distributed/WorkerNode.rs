@@ -480,10 +480,26 @@ impl DispatcherInner {
     fn reconcile(&self, authority: &MembershipLease) -> bool {
         let _guard = self.control_mutex.lock();
         let now = self.now_ns();
-        if !self.reconcile_needed.swap(false, Ordering::AcqRel)
-            && now < self.next_read_ns.load(Ordering::Acquire)
-        {
+        let forced = self.reconcile_needed.swap(false, Ordering::AcqRel);
+        if !forced && now < self.next_read_ns.load(Ordering::Acquire) {
             return self.last_reconcile_ok.load(Ordering::Acquire);
+        }
+        let cur_ver = self.current_ring_version.load(Ordering::Acquire);
+        if !forced
+            && cur_ver > 0
+            && self.last_reconcile_ok.load(Ordering::Acquire)
+            && authority
+                .peek_epoch_fence(0, Duration::from_secs(2))
+                .ok()
+                .flatten()
+                == Some((cur_ver, true))
+        {
+            self.next_read_ns.store(
+                self.now_ns()
+                    .saturating_add(Duration::from_millis(250).as_nanos() as u64),
+                Ordering::Release,
+            );
+            return true;
         }
         let Ok((r, _)) = authority.read() else {
             self.last_reconcile_ok.store(false, Ordering::Release);
@@ -503,7 +519,9 @@ impl DispatcherInner {
         if r.epoch != cur_ver || self.core.hash_ring().nodes() != ring.nodes() {
             self.core.set_hash_ring(ring);
             self.current_ring_version.store(r.epoch, Ordering::Release);
-            self.broadcast_ring_update();
+            if self.core.server.read().is_some() {
+                self.broadcast_ring_update();
+            }
         }
         self.last_reconcile_ok.store(true, Ordering::Release);
         self.next_read_ns.store(
@@ -1362,14 +1380,23 @@ impl WorkerNode {
         let Some(auth) = self.inner.authority.read().clone() else {
             return false;
         };
+        let cur_ep = self.grant_epoch();
+        let local_idx = self.inner.core.local_node_index();
+        if cur_ep > 0 && local_idx > 0 {
+            if let Ok(Some((fenced_ep, fenced_active))) =
+                auth.peek_epoch_fence(local_idx as usize, Duration::from_secs(2))
+            {
+                if fenced_ep <= cur_ep || !fenced_active {
+                    return false;
+                }
+            }
+        }
         let Ok((r, _)) = auth.read() else {
             return false;
         };
-        let cur_ep = self.grant_epoch();
         if !r.active || r.epoch <= cur_ep {
             return false;
         }
-        let local_idx = self.inner.core.local_node_index();
         if local_idx <= 0 {
             return false;
         }
@@ -1570,6 +1597,10 @@ impl WorkerNode {
 
     pub fn recover_pending_batch_append_wal(&self) -> SptagResult<()> {
         self.inner.remote_ops.recover_pending_batches()
+    }
+
+    pub fn has_pending_local_wal(&self) -> bool {
+        self.inner.remote_ops.has_pending_local_wal()
     }
 
     pub fn set_rpc_timeout_sec(&self, sec: i32) {

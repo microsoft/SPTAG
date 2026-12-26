@@ -68,6 +68,7 @@ pub struct RemotePostingOps {
     next_wal_batch_id: AtomicU64,
     wal_pending_items: AtomicUsize,
     wal_pending_cap: AtomicUsize,
+    has_pending_local_wal: AtomicBool,
     recv_pool: JobThreadPool,
 
     pending_responses: Mutex<HashMap<ResourceID, PendingPromise>>,
@@ -101,6 +102,7 @@ impl RemotePostingOps {
             next_wal_batch_id: AtomicU64::new(rand::random::<u64>().max(1)),
             wal_pending_items: AtomicUsize::new(0),
             wal_pending_cap: AtomicUsize::new(262_144),
+            has_pending_local_wal: AtomicBool::new(false),
             recv_pool: JobThreadPool::new(pool_threads),
             pending_responses: Mutex::new(HashMap::new()),
             pending_locks: Mutex::new(HashMap::new()),
@@ -199,7 +201,13 @@ impl RemotePostingOps {
     }
 
     pub fn set_batch_append_wal(&self, wal: Option<Arc<BatchAppendWAL>>) {
+        let has_wal = wal.is_some();
         *self.batch_wal.write() = wal;
+        self.has_pending_local_wal.store(has_wal, Ordering::Release);
+    }
+
+    pub fn has_pending_local_wal(&self) -> bool {
+        self.has_pending_local_wal.load(Ordering::Acquire)
     }
 
     pub fn batch_append_wal(&self) -> Option<Arc<BatchAppendWAL>> {
@@ -431,11 +439,16 @@ impl RemotePostingOps {
                         break;
                     }
                     Ok(Err(_)) => {
-                        net.invalidate_peer_connection(target_node);
+                        if attempt + 1 < retries {
+                            thread::sleep(Duration::from_millis(50 * (attempt as u64 + 1)));
+                        }
                     }
                     Err(_) => {
                         self.pending_responses.lock().remove(&res_id);
                         net.invalidate_peer_connection(target_node);
+                        if attempt + 1 < retries {
+                            thread::sleep(Duration::from_millis(50 * (attempt as u64 + 1)));
+                        }
                     }
                 }
             }
@@ -596,7 +609,6 @@ impl RemotePostingOps {
                         }
                         Ok((node, Err(_))) => {
                             sent_meta.remove(&node);
-                            net.invalidate_peer_connection(node);
                             next_attempt_nodes.push(node);
                             pending_replies -= 1;
                         }
@@ -836,7 +848,13 @@ impl RemotePostingOps {
                 pending = true;
             }
         }
-        if pending { Err(ErrorCode::DiskIOFail) } else { Ok(()) }
+        if pending {
+            self.has_pending_local_wal.store(true, Ordering::Release);
+            Err(ErrorCode::DiskIOFail)
+        } else {
+            self.has_pending_local_wal.store(false, Ordering::Release);
+            Ok(())
+        }
     }
 
     // ---- Inbound Packet Handlers ----
@@ -959,7 +977,10 @@ impl RemotePostingOps {
             return rejected;
         }
         let (succ, fail) = self.apply_batch_items(batch);
-        if fail == 0 && succ as usize == batch.items.len() && !wal.delete(bid) {
+        if fail != 0 || succ as usize != batch.items.len() {
+            self.has_pending_local_wal.store(true, Ordering::Release);
+        } else if !wal.delete(bid) {
+            self.has_pending_local_wal.store(true, Ordering::Release);
             tracing::warn!(bid, "receiver WAL cleanup unconfirmed");
             return rejected;
         }

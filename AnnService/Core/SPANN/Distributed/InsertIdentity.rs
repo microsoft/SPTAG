@@ -28,14 +28,24 @@ struct CoalescerState {
     leader_active: bool,
     next_id: u64,
     queue: Vec<CoalescedWaiter>,
+    cached_next: SizeType,
+    cached_end: SizeType,
+    last_vm_raw: Option<[u8; std::mem::size_of::<SizeType>()]>,
 }
 
 /// Coalesces concurrent same-worker `vm:0` reservations into one batched CAS,
-/// eliminating intra-process CAS stampedes under high insert concurrency.
-#[derive(Default)]
+/// and supports pre-reserving contiguous VID blocks (`min_block_size`) at large
+/// cluster scales (e.g. 1,000 workers) to cut `vm:0` CAS contention by orders of magnitude.
 pub struct VmReservationCoalescer {
     mu: Mutex<CoalescerState>,
     cv: Condvar,
+    min_block_size: std::sync::atomic::AtomicI64,
+}
+
+impl Default for VmReservationCoalescer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 fn reserve_strided_range(
@@ -46,15 +56,39 @@ fn reserve_strided_range(
     stride: SizeType,
     worker: SizeType,
 ) -> SptagResult<(SizeType, SizeType)> {
+    reserve_strided_range_with_hint(db, base, limit, need, stride, worker, None).map(|(f, l, _)| (f, l))
+}
+
+fn reserve_strided_range_with_hint(
+    db: &dyn KeyValueIO,
+    base: SizeType,
+    limit: SizeType,
+    need: i64,
+    stride: SizeType,
+    worker: SizeType,
+    hint_raw: Option<[u8; std::mem::size_of::<SizeType>()]>,
+) -> SptagResult<(SizeType, SizeType, usize)> {
     let stride64 = stride as i64;
     let worker64 = worker as i64;
     let base64 = base as i64;
     let limit64 = limit as i64;
 
-    let mut current = db
-        .get_str("vm:0", INSERT_ID_TIMEOUT)
-        .map_err(receipt_io_error)?
-        .ok_or(ErrorCode::KeyNotFound)?;
+    let mut current: Vec<u8> = match hint_raw {
+        Some(hb) => {
+            let hi = SizeType::from_le_bytes(hb) as i64;
+            if hi >= base64 - 1 && hi < limit64 - 1 {
+                hb.to_vec()
+            } else {
+                db.get_str("vm:0", INSERT_ID_TIMEOUT)
+                    .map_err(receipt_io_error)?
+                    .ok_or(ErrorCode::KeyNotFound)?
+            }
+        }
+        None => db
+            .get_str("vm:0", INSERT_ID_TIMEOUT)
+            .map_err(receipt_io_error)?
+            .ok_or(ErrorCode::KeyNotFound)?,
+    };
 
     for attempt in 0..MAX_VM_CAS_ATTEMPTS {
         if current.len() != std::mem::size_of::<SizeType>() {
@@ -76,7 +110,7 @@ fn reserve_strided_range(
             .compare_and_swap("vm:0", &last.to_le_bytes(), false, &current, INSERT_ID_TIMEOUT)
             .map_err(receipt_io_error)?;
         if cas.swapped {
-            return Ok(((first + pad) as SizeType, last));
+            return Ok(((first + pad) as SizeType, last, attempt));
         }
         if cas.actual_not_exist {
             return Err(ErrorCode::Fail);
@@ -91,7 +125,31 @@ fn reserve_strided_range(
 
 impl VmReservationCoalescer {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_block_size(0)
+    }
+
+    pub fn with_block_size(min_block_size: SizeType) -> Self {
+        Self {
+            mu: Mutex::new(CoalescerState {
+                cached_next: 0,
+                cached_end: -1,
+                ..CoalescerState::default()
+            }),
+            cv: Condvar::new(),
+            min_block_size: std::sync::atomic::AtomicI64::new(min_block_size.max(0) as i64),
+        }
+    }
+
+    pub fn set_min_block_size(&self, min_block_size: SizeType) {
+        self.min_block_size
+            .store(min_block_size.max(0) as i64, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn clear_cached_block(&self) {
+        let mut st = self.mu.lock();
+        st.cached_next = 0;
+        st.cached_end = -1;
+        st.last_vm_raw = None;
     }
 
     fn reserve_contiguous(
@@ -102,6 +160,15 @@ impl VmReservationCoalescer {
         need: i64,
     ) -> SptagResult<(SizeType, SizeType)> {
         let mut st = self.mu.lock();
+        if st.cached_next >= base
+            && st.cached_end < limit
+            && (st.cached_end as i64) - (st.cached_next as i64) + 1 >= need
+        {
+            let first = st.cached_next;
+            st.cached_next = (first as i64 + need) as SizeType;
+            return Ok((first, st.cached_end));
+        }
+
         let my_id = st.next_id;
         st.next_id = st.next_id.wrapping_add(1);
         st.queue.push(CoalescedWaiter {
@@ -121,7 +188,6 @@ impl VmReservationCoalescer {
                 continue;
             }
 
-            st.leader_active = true;
             let cap = (limit as i64).saturating_sub(base as i64).max(1);
             let mut batch: Vec<(u64, i64)> = Vec::with_capacity(st.queue.len());
             let mut total_need = 0i64;
@@ -132,6 +198,41 @@ impl VmReservationCoalescer {
                     }
                     total_need = total_need.saturating_add(w.need);
                     batch.push((w.id, w.need));
+                }
+            }
+
+            if st.cached_next >= base
+                && st.cached_end < limit
+                && (st.cached_end as i64) - (st.cached_next as i64) + 1 >= total_need
+            {
+                let mut cur_first = st.cached_next;
+                let block_end = st.cached_end;
+                for (wid, wneed) in batch {
+                    if let Some(w) = st.queue.iter_mut().find(|x| x.id == wid) {
+                        w.result = Some(Ok((cur_first, block_end)));
+                    }
+                    cur_first = (cur_first as i64 + wneed) as SizeType;
+                }
+                st.cached_next = cur_first;
+                self.cv.notify_all();
+                continue;
+            }
+
+            st.cached_next = 0;
+            st.cached_end = -1;
+            st.leader_active = true;
+            let hint_raw = st.last_vm_raw;
+            let min_blk = self
+                .min_block_size
+                .load(std::sync::atomic::Ordering::Acquire);
+            let mut alloc_need = total_need;
+            if min_blk > alloc_need {
+                let floor = hint_raw
+                    .map(|hb| (SizeType::from_le_bytes(hb) as i64 + 1).max(base as i64))
+                    .unwrap_or(base as i64);
+                let avail = (limit as i64).saturating_sub(floor);
+                if avail >= total_need {
+                    alloc_need = min_blk.min(avail).max(total_need);
                 }
             }
             drop(st);
@@ -147,19 +248,30 @@ impl VmReservationCoalescer {
                 }
             }
             let mut guard = LeaderReset(self, true);
-            let rpc_res = reserve_strided_range(db, base, limit, total_need, 1, 0);
+            let mut rpc_res =
+                reserve_strided_range_with_hint(db, base, limit, alloc_need, 1, 0, hint_raw);
+            if matches!(rpc_res, Err(ErrorCode::KeyOverFlow)) && alloc_need > total_need {
+                rpc_res =
+                    reserve_strided_range_with_hint(db, base, limit, total_need, 1, 0, None);
+            }
 
             st = self.mu.lock();
             match rpc_res {
-                Ok((mut cur_first, last_vid)) => {
+                Ok((mut cur_first, last_vid, _retries)) => {
+                    st.last_vm_raw = Some(last_vid.to_le_bytes());
                     for (wid, wneed) in batch {
                         if let Some(w) = st.queue.iter_mut().find(|x| x.id == wid) {
                             w.result = Some(Ok((cur_first, last_vid)));
                         }
                         cur_first = (cur_first as i64 + wneed) as SizeType;
                     }
+                    if (cur_first as i64) <= (last_vid as i64) {
+                        st.cached_next = cur_first;
+                        st.cached_end = last_vid;
+                    }
                 }
                 Err(e) => {
+                    st.last_vm_raw = None;
                     for (wid, _) in batch {
                         if let Some(w) = st.queue.iter_mut().find(|x| x.id == wid) {
                             w.result = Some(Err(e));
@@ -218,12 +330,65 @@ pub(crate) fn with_insert_request(
             hash.update(value.to_le_bytes());
         }
     }
+    with_insert_request_digest(
+        db,
+        request_id,
+        vectors.len(),
+        dimension,
+        value_type,
+        hash.finalize().into(),
+        apply,
+    )
+}
+
+pub(crate) fn with_insert_request_flat(
+    db: &dyn KeyValueIO,
+    request_id: &str,
+    flat_f32: &[f32],
+    count: usize,
+    dimension: usize,
+    value_type: VectorValueType,
+    apply: impl FnOnce(&[String]) -> SptagResult<Vec<SizeType>>,
+) -> SptagResult<Vec<SizeType>> {
+    if count == 0 {
+        return Err(ErrorCode::EmptyData);
+    }
+    if dimension == 0 || count.checked_mul(dimension) != Some(flat_f32.len()) {
+        return Err(ErrorCode::DimensionSizeMismatch);
+    }
+    let mut hash = Sha256::new();
+    #[cfg(target_endian = "little")]
+    hash.update(bytemuck::cast_slice::<f32, u8>(flat_f32));
+    #[cfg(target_endian = "big")]
+    for value in flat_f32 {
+        hash.update(value.to_le_bytes());
+    }
+    with_insert_request_digest(
+        db,
+        request_id,
+        count,
+        dimension,
+        value_type,
+        hash.finalize().into(),
+        apply,
+    )
+}
+
+fn with_insert_request_digest(
+    db: &dyn KeyValueIO,
+    request_id: &str,
+    count: usize,
+    dimension: usize,
+    value_type: VectorValueType,
+    digest: [u8; 32],
+    apply: impl FnOnce(&[String]) -> SptagResult<Vec<SizeType>>,
+) -> SptagResult<Vec<SizeType>> {
     let mut receipt = RequestReceipt {
         identity: RequestIdentity {
-            count: vectors.len(),
+            count,
             dimension,
             value_type: value_type as u8,
-            digest: hash.finalize().into(),
+            digest,
         },
         vids: None,
     };
@@ -234,7 +399,7 @@ pub(crate) fn with_insert_request(
         .map_err(receipt_io_error)?;
     let valid_vids = |vids: &[SizeType]| {
         let mut seen = HashSet::with_capacity(vids.len());
-        vids.len() == vectors.len() && vids.iter().all(|&vid| vid >= 0 && seen.insert(vid))
+        vids.len() == count && vids.iter().all(|&vid| vid >= 0 && seen.insert(vid))
     };
     if !cas.swapped {
         if cas.actual_not_exist {
@@ -254,7 +419,7 @@ pub(crate) fn with_insert_request(
     }
 
     // NUL is reserved in the external key space; caller item keys cannot alias these.
-    let keys: Vec<_> = (0..vectors.len())
+    let keys: Vec<_> = (0..count)
         .map(|i| format!("{request_id}\0{i}"))
         .collect();
     let vids = apply(&keys)?;

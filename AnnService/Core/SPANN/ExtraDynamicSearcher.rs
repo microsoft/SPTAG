@@ -1555,9 +1555,19 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         if !Arc::ptr_eq(&prev_db, &self.baseline_db) {
             prev_db.shut_down();
         }
+        self.vm_coalescer.clear_cached_block();
         let Some(w) = router else {
+            self.vm_coalescer.set_min_block_size(0);
             return Ok(());
         };
+        let n_workers = w.num_worker_nodes();
+        self.vm_coalescer.set_min_block_size(if n_workers >= 64 {
+            4096
+        } else if n_workers > 4 {
+            1024
+        } else {
+            0
+        });
 
         let opts = self.parent.get_options_snapshot();
         self.remote_lease_table
@@ -1908,7 +1918,8 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
 
         // 6. Replay pending receiver BatchAppendWAL (including scale-in orphaned shards)
         drop(binding);
-        self.recover_receiver_wal(&w);
+        let init_ring_sig = (w.grant_epoch(), w.hash_ring().nodes().clone());
+        let init_evac_clean = init_ring_sig.1.len() > 0 && self.recover_receiver_wal(&w);
 
         // 7. Start head-sharded StructuralJournal background scanner
         if self.structural_journal.read().is_some() {
@@ -1917,15 +1928,37 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             let me = Arc::clone(self);
             let stop = Arc::clone(&self.structural_stop);
             let scan = Arc::clone(&self.structural_scan);
+            let mut last_clean_evac: Option<(u32, std::collections::BTreeSet<i32>)> =
+                init_evac_clean.then_some(init_ring_sig);
             let handle = thread::Builder::new()
                 .name(format!("sptag-sj-{}", w.worker_node_index()))
                 .spawn(move || {
-                    let mut next_scan = Instant::now() + Duration::from_secs(5);
+                    let mut next_retry = Instant::now() + Duration::from_secs(2);
                     while !stop.load(Ordering::Acquire) {
-                        let has_ring = w.hash_ring().node_count() > 0 && w.has_healthy_grant();
-                        if has_ring && Instant::now() >= next_scan {
-                            me.recover_receiver_wal(&w);
-                            next_scan = Instant::now() + Duration::from_secs(5);
+                        let ring = w.hash_ring();
+                        let has_ring = ring.node_count() > 0 && w.has_healthy_grant();
+                        if has_ring {
+                            let cur_epoch = w.grant_epoch();
+                            let ring_changed = last_clean_evac
+                                .as_ref()
+                                .is_none_or(|(ep, nodes)| *ep != cur_epoch || nodes != ring.nodes());
+                            let need_local = me.layer == 0 && w.has_pending_local_wal();
+                            if ring_changed || (need_local && Instant::now() >= next_retry) {
+                                if ring_changed {
+                                    let sig = (cur_epoch, ring.nodes().clone());
+                                    if me.recover_receiver_wal(&w) {
+                                        last_clean_evac = Some(sig);
+                                    } else {
+                                        last_clean_evac = None;
+                                        next_retry = Instant::now() + Duration::from_secs(2);
+                                    }
+                                } else if need_local {
+                                    if let Err(e) = w.recover_pending_batch_append_wal() {
+                                        tracing::warn!(?e, "receiver WAL replay deferred");
+                                    }
+                                    next_retry = Instant::now() + Duration::from_secs(2);
+                                }
+                            }
                         }
                         if has_ring && scan.swap(false, Ordering::AcqRel) && !me.recover_structural()
                         {
@@ -1941,18 +1974,24 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         Ok(())
     }
 
-    fn recover_receiver_wal(self: &Arc<Self>, w: &WorkerNode) {
-        if self.layer == 0 {
+    fn recover_receiver_wal(self: &Arc<Self>, w: &WorkerNode) -> bool {
+        let mut local_ok = true;
+        if self.layer == 0 && w.has_pending_local_wal() {
             if let Err(e) = w.recover_pending_batch_append_wal() {
                 tracing::warn!(?e, "receiver WAL replay deferred");
+                local_ok = false;
             }
         }
-        if let Err(e) = self.recover_evacuated_peer_batch_wal(w) {
-            tracing::warn!(?e, "evacuated receiver WAL replay deferred");
+        match self.recover_evacuated_peer_batch_wal(w) {
+            Ok(evac_clean) => local_ok && evac_clean,
+            Err(e) => {
+                tracing::warn!(?e, "evacuated receiver WAL replay deferred");
+                false
+            }
         }
     }
 
-    fn recover_evacuated_peer_batch_wal(self: &Arc<Self>, w: &WorkerNode) -> SptagResult<()> {
+    fn recover_evacuated_peer_batch_wal(self: &Arc<Self>, w: &WorkerNode) -> SptagResult<bool> {
         let Some(wal) = w.batch_append_wal() else {
             return Err(ErrorCode::KeyConflict);
         };
@@ -1960,6 +1999,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         let ring = w.hash_ring();
         let my_worker_idx = w.worker_node_index();
         let my_epoch = w.grant_epoch();
+        let mut all_clean = true;
 
         for (entry_epoch, recv_worker_idx, batch_id, mut cur_blob) in all_entries {
             if entry_epoch == my_epoch && recv_worker_idx == my_worker_idx {
@@ -2002,6 +2042,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             self.return_bg_ws(ws);
             if let Err(e) = result {
                 tracing::warn!(?e, batch_id, "evacuated batch retained for retry");
+                all_clean = false;
                 continue;
             }
 
@@ -2044,7 +2085,7 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 }
             }
         }
-        Ok(())
+        Ok(all_clean)
     }
 
     #[inline]
@@ -2998,6 +3039,69 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                         for (hid, payload) in keys.into_iter().zip(values.into_iter()) {
                             let append_num = payload.len() / vec_info_size;
                             self.append(ws_ref, hid, append_num, &payload, 0, disable_split)?;
+                        }
+                    }
+                    Err(ErrorCode::KeyConflict)
+                        if sync_head_miss
+                            && self
+                                .worker
+                                .read()
+                                .as_ref()
+                                .is_some_and(|w| w.has_healthy_grant()) =>
+                    {
+                        for (hid, payload) in keys.into_iter().zip(values.into_iter()) {
+                            let g = loop {
+                                let wg = self.rw_locks.write(hid);
+                                if !self
+                                    .remote_lease_table
+                                    .is_locked(FineGrainedRWLock::slot_of(hid))
+                                {
+                                    break wg;
+                                }
+                                drop(wg);
+                                if Instant::now() >= deadline {
+                                    return Err(ErrorCode::KeyConflict);
+                                }
+                                thread::sleep(Duration::from_millis(2));
+                            };
+                            if !self.parent.contain_sample_in_layer(hid, self.layer + 1) {
+                                drop(g);
+                                missing_sync_heads.push(hid);
+                                continue;
+                            }
+                            let db_k = self.db_key(hid);
+                            match self.db().multi_merge_dedup(
+                                &[db_k],
+                                std::slice::from_ref(&payload),
+                                vec_info_size,
+                                timeout,
+                            ) {
+                                Ok(sizes) => {
+                                    drop(g);
+                                    let pbytes = sizes[0];
+                                    let pvecs = pbytes / vec_info_size;
+                                    if pvecs > posting_limit && !disable_split {
+                                        self.stats
+                                            .append_triggered_split
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        self.split_async(hid, pvecs as i32);
+                                    }
+                                    self.total_append_count.fetch_add(1, Ordering::Relaxed);
+                                    self.stats.append_task_num.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(ErrorCode::KeyConflict)
+                                    if self
+                                        .worker
+                                        .read()
+                                        .as_ref()
+                                        .is_some_and(|w| w.has_healthy_grant())
+                                        && self.db().get(db_k, timeout)?.is_none() =>
+                                {
+                                    drop(g);
+                                    missing_sync_heads.push(hid);
+                                }
+                                Err(e) => return Err(e),
+                            }
                         }
                     }
                     Err(err) => return Err(err),
