@@ -3,6 +3,8 @@
 
 #[path = "ClusterDaemon.rs"]
 pub mod cluster_daemon;
+#[path = "ImportFileIo.rs"]
+pub mod import_fileio;
 #[path = "KvServer.rs"]
 pub mod kv_server;
 
@@ -13,4 +15,5 @@ pub use cluster_daemon::{
     run_with_stop_signal, BinInsertRequest, BinInsertResponse, BinSearchRequest,
     BinSearchResponse, DistributedCli, LeaseAction, SubCommand,
 };
+pub use import_fileio::{run_import_fileio, ImportFileioConfig, ImportFileioReport};
 pub use kv_server::{run_kv_server, KvFaultConfig, KvServerConfig, KvServerHandle};

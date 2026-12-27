@@ -500,6 +500,13 @@ impl Tikv for MockTikvSvc {
         Ok(Response::new(kvrpcpb::RawCoprocessorResponse::default()))
     }
 
+    async fn split_region(
+        &self,
+        _req: Request<kvrpcpb::SplitRegionRequest>,
+    ) -> Result<Response<kvrpcpb::SplitRegionResponse>, Status> {
+        Err(Status::unimplemented("mini mock uses single region"))
+    }
+
     type BatchCommandsStream = tokio_stream::wrappers::UnboundedReceiverStream<
         Result<sptag::Core::SPANN::kvproto::tikvpb::BatchCommandsResponse, Status>,
     >;
@@ -2179,6 +2186,7 @@ fn test_stateless_distributed_base_spb1_and_production_daemon_cli() {
                     http_addr: Some(disp_http),
                     stateless_gateway: false,
                     http_threads: Some(4),
+                    auto_failover_grace_ms: 0,
                 },
             },
             Some(disp_stop_c),
@@ -2424,6 +2432,7 @@ fn test_stateless_distributed_base_spb1_and_production_daemon_cli() {
                     http_addr: Some(disp2_http),
                     stateless_gateway: true,
                     http_threads: Some(4),
+                    auto_failover_grace_ms: 0,
                 },
             },
             Some(disp2_stop_c),
@@ -2493,13 +2502,39 @@ fn test_stateless_distributed_base_spb1_and_production_daemon_cli() {
     let bs_resp = sptag::DistributedCluster::decode_bin_search_response(&bs_body).unwrap();
     assert_eq!(bs_resp.results[0].0, bi_resp.vids[0]);
 
+    // Verify ZERO-LAG per-epoch HTTP endpoint sync on stateless Dispatcher #2 immediately after reconfigure!
+    w_stops[1].store(true, Ordering::Release);
+    w_handles.pop().unwrap().join().unwrap();
+    let rec_e2 = http_post(
+        &disp_http_port,
+        "/v1/admin/reconfigure",
+        &serde_json::json!({
+            "expected_epoch": 1,
+            "slots": [format!("127.0.0.1:{w0_port}"), "", ""],
+            "worker_http_endpoints": [format!("127.0.0.1:{}", w_http_ports[0]), "", ""],
+            "vnodes": 64,
+            "timeout_sec": 10
+        })
+        .to_string(),
+    );
+    assert!(rec_e2.contains("200 OK"), "reconfigure epoch 2 failed: {rec_e2}");
+    // Immediate single-shot `/v1/status` read on stateless Dispatcher #2 (NO sleep/polling!) MUST
+    // already reflect Epoch 2's exact `worker_http_endpoints`!
+    let st2_raw = http_get(&disp2_http_port, "/v1/status").unwrap();
+    let st2_json: serde_json::Value =
+        serde_json::from_str(st2_raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(st2_json["dispatcher_epoch"], 2);
+    assert_eq!(st2_json["active_ring_nodes"], 1);
+    assert_eq!(
+        st2_json["worker_http_endpoints"],
+        serde_json::json!([format!("127.0.0.1:{}", w_http_ports[0]), "", ""])
+    );
+
     disp2_stop.store(true, Ordering::Release);
     disp2_handle.join().unwrap();
 
     // 5. Trigger graceful worker shutdown (`ws.store(true)`) and verify slot leases are COOPERATIVELY surrendered!
-    for ws in &w_stops {
-        ws.store(true, Ordering::Release);
-    }
+    w_stops[0].store(true, Ordering::Release);
     for wh in w_handles {
         wh.join().unwrap();
     }
@@ -2509,9 +2544,8 @@ fn test_stateless_distributed_base_spb1_and_production_daemon_cli() {
     let check_db = cluster.connect_io(prefix);
     let check_auth = MembershipLease::new(check_db as Arc<dyn KeyValueIO>);
     assert!(
-        check_auth.read_slot_lease(1, 1).unwrap().surrendered
-            && check_auth.read_slot_lease(1, 2).unwrap().surrendered,
-        "Graceful daemon shutdown must cooperatively surrender both slot leases for 0-wait handover!"
+        check_auth.read_slot_lease(2, 1).unwrap().surrendered,
+        "Graceful daemon shutdown must cooperatively surrender active slot lease for 0-wait handover!"
     );
 }
 
@@ -2730,6 +2764,22 @@ fn test_optional_real_tikv_cluster_end_to_end() {
         .unwrap()
         .as_millis();
     let prefix = format!("rust_real_{}_{}", std::process::id(), now_ms);
+
+    // Verify `TikvIo::split_sharded_regions` (`SplitRegionRequest` with `is_raw_kv = true`)
+    // against live 3-store `pingcap/tikv:v8.5.5`!
+    {
+        let split_io = TikvIo::from_config(TikvIoConfig {
+            pd_addresses: real_pd.clone(),
+            key_prefix: prefix.clone(),
+            use_multi_chunk_posting: false,
+            ..TikvIoConfig::default()
+        })
+        .expect("connect real TikvIo for SplitRegion");
+        let n_regs = split_io
+            .split_sharded_regions(16, Duration::from_secs(30))
+            .expect("real TiKV SplitRegion(is_raw_kv = true)");
+        assert!(n_regs >= 16, "expected >= 16 split RawKV regions, got {n_regs}");
+    }
 
     let base_vecs = make_clustered_vectors(180, 2029);
     let seed_dir = dir.path().join("seed_index");
@@ -3279,3 +3329,428 @@ fn test_mixed_precision_int8_head_rabitq_2bit_distributed_cluster_split_and_head
     workers[1].shutdown();
     disp.shutdown();
 }
+
+// ============================================================================
+// 11. `distributed import-fileio` (Compressed + CRC32 + DeletedIDs + RawKV SplitRegion + SPB1)
+//     & Leader-Elected Auto-Failover / Auto-Rejoin Watchdog (`--auto-failover-grace-ms`)!
+// ============================================================================
+
+#[test]
+fn test_import_fileio_and_leader_elected_auto_failover_rejoin() {
+    use sptag::DistributedCluster::{
+        run_import_fileio, run_with_stop_signal, DistributedCli, ImportFileioConfig,
+        KvServerConfig, KvServerHandle, LeaseAction, SubCommand,
+    };
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let dir = ScopedDir::new("import_fileio_and_auto_failover");
+    let kv = KvServerHandle::start(KvServerConfig {
+        pd_listen: "127.0.0.1:0".to_string(),
+        tikv_listen: "127.0.0.1:0".to_string(),
+        advertise_pd: None,
+        advertise_tikv: None,
+        http_listen: None,
+        data_dir: None,
+    })
+    .expect("start split-capable KvServer");
+    let pd_addr = kv.pd_addr.to_string();
+    let prefix = "imp_af";
+
+    // 1. Build a real `Storage::FILEIO` SPANN index with CRC32 checksums + zstd dict compression,
+    //    AND delete VID `5` in `FILEIO` before saving so `DeletedIDs.bin_0` has a cold tombstone
+    //    while all live entries carry `LocalVersionMap`'s `0x00` version byte!
+    let fileio_dir = dir.path().join("fileio_src");
+    fs::create_dir_all(&fileio_dir).unwrap();
+    let n_base = 160usize;
+    let base_vecs = make_clustered_vectors(n_base, 4242);
+    {
+        let mut opts = Options::default();
+        opts.value_type = sptag::Core::VectorValueType::Float;
+        opts.dist_calc_method = DistCalcMethod::L2;
+        opts.index_algo_type = IndexAlgoType::BKT;
+        opts.dim = DIM as i32;
+        opts.index_directory = fileio_dir.to_string_lossy().into_owned();
+        opts.select_head = true;
+        opts.ratio = 0.15;
+        opts.select_head_number_of_threads = 2;
+        opts.build_head = true;
+        opts.enable_ssd = true;
+        opts.build_ssd_index = true;
+        opts.storage = Storage::FILEIO;
+        opts.update = true;
+        opts.in_place = false;
+        opts.checksum_check = true;
+        opts.enable_data_compression = true;
+        opts.enable_dict_training = false;
+        opts.zstd_compress_level = 1;
+        opts.posting_page_limit = 1;
+        opts.posting_vector_limit = 16;
+        opts.replica_count = 2;
+        opts.internal_result_num = 16;
+        opts.search_internal_result_num = 16;
+        opts.ssd_number_of_threads = 2;
+
+        let builder = SpannIndex::<f32>::from_options(opts);
+        builder
+            .build_index(bytemuck::cast_slice(&base_vecs), n_base as SizeType, DIM as i32, false)
+            .expect("build compressed FILEIO SPANN");
+        builder.delete_index_by_id(5).expect("delete cold VID 5 in FILEIO");
+        builder.save_index_to_folder(&fileio_dir).expect("save FILEIO SPANN");
+    }
+
+    // 2. Run 2-shard `import-fileio` with `pre_split_regions = 16` + `publish_spb1_shards = 2`!
+    let w0_tikv_dir = dir.path().join("w0_tikv_idx");
+    let rep0 = run_import_fileio(ImportFileioConfig {
+        source_dir: fileio_dir.clone(),
+        output_dir: Some(w0_tikv_dir.clone()),
+        pd: pd_addr.clone(),
+        pd_http: None,
+        prefix: prefix.to_string(),
+        shard: 0,
+        num_shards: 2,
+        threads: 4,
+        pre_split_regions: 16,
+        balance_stores: false,
+        verify_samples: 16,
+        publish_spb1_shards: 2,
+    })
+    .expect("import-fileio shard 0");
+    let rep1 = run_import_fileio(ImportFileioConfig {
+        source_dir: fileio_dir.clone(),
+        output_dir: None,
+        pd: pd_addr.clone(),
+        pd_http: None,
+        prefix: prefix.to_string(),
+        shard: 1,
+        num_shards: 2,
+        threads: 4,
+        pre_split_regions: 0,
+        balance_stores: false,
+        verify_samples: 16,
+        publish_spb1_shards: 0,
+    })
+    .expect("import-fileio shard 1");
+
+    assert_eq!(rep0.synced_nondefault_versions, 1, "cold deleted VID 5 must sync to TikvVersionMap");
+    assert!(rep0.published_spb1);
+    assert_eq!(
+        rep0.imported_postings + rep1.imported_postings,
+        rep0.total_mapping_rows as u64
+    );
+
+    // 3. Bootstrap Epoch 1 on `[w0, w1]`, start TWO competing Dispatchers with `auto_failover_grace_ms = 450`,
+    //    `w0` from `w0_tikv_dir`, and `w1` statelessly from `--open-base-dir` (`SPB1`)!
+    let disp1_port = reserve_free_port();
+    let disp1_http_port = reserve_free_port();
+    let disp2_http_port = reserve_free_port();
+    let w_ports = [reserve_free_port(), reserve_free_port()];
+    let w_http_ports = [reserve_free_port(), reserve_free_port()];
+    let slots_csv = format!("127.0.0.1:{},127.0.0.1:{}", w_ports[0], w_ports[1]);
+    let http_csv = format!("127.0.0.1:{},127.0.0.1:{}", w_http_ports[0], w_http_ports[1]);
+
+    run_with_stop_signal(
+        DistributedCli {
+            command: SubCommand::Lease {
+                pd: pd_addr.clone(),
+                prefix: prefix.to_string(),
+                lease_ttl_ms: 800,
+                guard_band_ms: 150,
+                action: LeaseAction::Bootstrap {
+                    slots: slots_csv.clone(),
+                    vnodes: 64,
+                },
+            },
+        },
+        None,
+    )
+    .unwrap();
+
+    let d1_stop = Arc::new(AtomicBool::new(false));
+    let d1_stop_c = Arc::clone(&d1_stop);
+    let pd_d1 = pd_addr.clone();
+    let slots_d1 = slots_csv.clone();
+    let http_d1 = http_csv.clone();
+    let d1_listen = format!("127.0.0.1:{disp1_port}");
+    let d1_http = format!("127.0.0.1:{disp1_http_port}");
+    let d1_handle = thread::spawn(move || {
+        run_with_stop_signal(
+            DistributedCli {
+                command: SubCommand::Dispatcher {
+                    listen: d1_listen,
+                    workers: slots_d1,
+                    worker_http_endpoints: Some(http_d1),
+                    pd: pd_d1,
+                    prefix: prefix.to_string(),
+                    vnodes: 64,
+                    lease_ttl_ms: 800,
+                    guard_band_ms: 150,
+                    heartbeat_ms: 200,
+                    request_timeout_ms: 3_000,
+                    http_addr: Some(d1_http),
+                    stateless_gateway: false,
+                    http_threads: Some(2),
+                    auto_failover_grace_ms: 800,
+                },
+            },
+            Some(d1_stop_c),
+        )
+        .unwrap();
+    });
+
+    let d2_stop = Arc::new(AtomicBool::new(false));
+    let d2_stop_c = Arc::clone(&d2_stop);
+    let pd_d2 = pd_addr.clone();
+    let slots_d2 = slots_csv.clone();
+    let d2_http = format!("127.0.0.1:{disp2_http_port}");
+    let d2_handle = thread::spawn(move || {
+        run_with_stop_signal(
+            DistributedCli {
+                command: SubCommand::Dispatcher {
+                    listen: String::new(),
+                    workers: slots_d2,
+                    worker_http_endpoints: None,
+                    pd: pd_d2,
+                    prefix: prefix.to_string(),
+                    vnodes: 64,
+                    lease_ttl_ms: 800,
+                    guard_band_ms: 150,
+                    heartbeat_ms: 0,
+                    request_timeout_ms: 3_000,
+                    http_addr: Some(d2_http),
+                    stateless_gateway: true,
+                    http_threads: Some(2),
+                    auto_failover_grace_ms: 800,
+                },
+            },
+            Some(d2_stop_c),
+        )
+        .unwrap();
+    });
+
+    let spawn_worker = |wi: usize, use_spb1: bool, suffix: &str| {
+        let ws = Arc::new(AtomicBool::new(false));
+        let ws_c = Arc::clone(&ws);
+        let pd_w = pd_addr.clone();
+        let slots_w = slots_csv.clone();
+        let disp_ep = format!("127.0.0.1:{disp1_port}");
+        let h_addr = format!("127.0.0.1:{}", w_http_ports[wi]);
+        let idx_opt = (!use_spb1).then(|| w0_tikv_dir.clone());
+        let spb_opt = use_spb1.then(|| dir.path().join(format!("spb1_pod_{wi}_{suffix}")));
+        let wh = thread::spawn(move || {
+            run_with_stop_signal(
+                DistributedCli {
+                    command: SubCommand::Worker {
+                        worker_index: wi as i32,
+                        dispatcher: disp_ep,
+                        workers: slots_w,
+                        pd: pd_w,
+                        prefix: prefix.to_string(),
+                        value_type: "Float".to_string(),
+                        index_dir: idx_opt,
+                        open_base_dir: spb_opt,
+                        persistent_buffer_path: None,
+                        vnodes: 64,
+                        lease_ttl_ms: 800,
+                        renew_interval_ms: 150,
+                        guard_band_ms: 150,
+                        max_write_rpc_ms: 500,
+                        query_listen: None,
+                        index_name: "default".to_string(),
+                        query_threads: 2,
+                        max_concurrent_queries: 32,
+                        http_addr: Some(h_addr),
+                        http_threads: Some(2),
+                        enable_fault_injection: false,
+                        checkpoint_interval_sec: 0,
+                    },
+                },
+                Some(ws_c),
+            )
+            .unwrap();
+        });
+        (ws, wh)
+    };
+
+    let (w0_stop, w0_h) = spawn_worker(0, false, "init");
+    let (w1_stop, w1_h) = spawn_worker(1, true, "init");
+
+    let http_get_json_sync = |port: &str, path: &str| -> Option<(u16, serde_json::Value)> {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).ok()?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).ok()?;
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).ok()?;
+        let code: u16 = resp.lines().next()?.split_ascii_whitespace().nth(1)?.parse().ok()?;
+        let body = resp.split("\r\n\r\n").nth(1)?;
+        Some((code, serde_json::from_str(body).ok()?))
+    };
+    let http_post_sync = |port: &str, path: &str, body: &str| -> (u16, serde_json::Value) {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect post");
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let code: u16 = resp
+            .lines()
+            .next()
+            .unwrap()
+            .split_ascii_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let js = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        (code, js)
+    };
+
+    wait_until(
+        Duration::from_secs(10),
+        || {
+            http_get_json_sync(&w_http_ports[0], "/healthz").is_some_and(|(c, _)| c == 200)
+                && http_get_json_sync(&w_http_ports[1], "/healthz").is_some_and(|(c, _)| c == 200)
+                && http_get_json_sync(&disp1_http_port, "/healthz").is_some_and(|(c, _)| c == 200)
+                && http_get_json_sync(&disp2_http_port, "/healthz").is_some_and(|(c, _)| c == 200)
+        },
+        "both imported workers and dual dispatchers healthy",
+    );
+
+    // Verify cold deleted VID 5 returns 404 vector_not_found, while live cold VID 0 is searchable!
+    let (del5_code, del5_body) = http_post_sync(&disp2_http_port, "/v1/delete", r#"{"vid":5}"#);
+    assert_eq!((del5_code, del5_body["code"].as_str()), (404, Some("vector_not_found")));
+
+    let q0_json = serde_json::json!({
+        "query": &base_vecs[0..DIM],
+        "k": 5
+    })
+    .to_string();
+    let (s0_code, s0_body) = http_post_sync(&disp2_http_port, "/v1/search", &q0_json);
+    assert_eq!(s0_code, 200);
+    assert_eq!(s0_body["results"][0]["vid"], 0);
+
+    // 4. Verify ControllerLease mutual exclusion: EXACTLY ONE of {disp1, disp2} is `watchdog_leader`!
+    wait_until(
+        Duration::from_secs(5),
+        || {
+            let l1 = http_get_json_sync(&disp1_http_port, "/v1/status")
+                .and_then(|(_, j)| j["watchdog_leader"].as_bool())
+                .unwrap_or(false);
+            let l2 = http_get_json_sync(&disp2_http_port, "/v1/status")
+                .and_then(|(_, j)| j["watchdog_leader"].as_bool())
+                .unwrap_or(false);
+            l1 ^ l2
+        },
+        "exactly one watchdog leader elected across two dispatchers",
+    );
+
+    // Stop `disp1` so `disp2` (`--stateless-gateway`) MUST win/hold `ControllerLease` leadership!
+    d1_stop.store(true, Ordering::Release);
+    d1_handle.join().unwrap();
+    wait_until(
+        Duration::from_secs(5),
+        || {
+            http_get_json_sync(&disp2_http_port, "/v1/status")
+                .and_then(|(_, j)| j["watchdog_leader"].as_bool())
+                == Some(true)
+        },
+        "stateless disp2 takes over watchdog leadership after disp1 stops",
+    );
+
+    // 5. Stop `w1` WITHOUT calling `/v1/admin/reconfigure` -> Watchdog on `disp2` MUST automatically
+    //    evict `w1` (`ep -> ep + 1`, `active_ring_nodes == 1`, `slots == [w0, ""]`)!
+    let ep_before_evict = http_get_json_sync(&disp2_http_port, "/v1/status")
+        .and_then(|(_, j)| j["dispatcher_epoch"].as_u64())
+        .unwrap();
+    let failovers_before_evict = http_get_json_sync(&disp2_http_port, "/v1/status")
+        .and_then(|(_, j)| j["auto_failovers_total"].as_u64())
+        .unwrap_or(0);
+    w1_stop.store(true, Ordering::Release);
+    w1_h.join().unwrap();
+
+    wait_until(
+        Duration::from_secs(10),
+        || {
+            http_get_json_sync(&disp2_http_port, "/v1/status").is_some_and(|(c, j)| {
+                c == 200
+                    && j["dispatcher_epoch"].as_u64() == Some(ep_before_evict + 1)
+                    && j["active_ring_nodes"] == 1
+                    && j["auto_failovers_total"].as_u64().unwrap_or(0) > failovers_before_evict
+                    && j["worker_http_endpoints"]
+                        == serde_json::json!([format!("127.0.0.1:{}", w_http_ports[0]), ""])
+            })
+        },
+        "watchdog automatically evicted dead w1 onto next epoch",
+    );
+    let ep_after_evict = ep_before_evict + 1;
+
+    // Insert new vectors during `w1` outage via `disp2` (triggers splits on `0x00->0xff` imported cold postings too!)
+    let outage_vecs: Vec<Vec<f32>> = (0..24)
+        .map(|i| base_vecs[0..DIM].iter().map(|&v| v + (i as f32) * 0.01).collect())
+        .collect();
+    let (ins_code, ins_body) = http_post_sync(
+        &disp2_http_port,
+        "/v1/insert",
+        &serde_json::json!({
+            "request_id": "af-outage-ins",
+            "vectors": outage_vecs
+        })
+        .to_string(),
+    );
+    assert_eq!(ins_code, 200, "insert during w1 outage failed: {ins_body}");
+    let new_vid0 = ins_body["vids"][0].as_i64().unwrap();
+
+    // 6. Restart a fresh `w1` process while slot 1 is currently evacuated (`""`):
+    //    `w1` binds its HTTP port immediately (`503` unbound), and Watchdog on `disp2` MUST
+    //    automatically re-admit `w1` (`ep_after_evict -> ep_after_evict + 1`, `active_ring_nodes == 2`)!
+    let (w1_re_stop, w1_re_h) = spawn_worker(1, true, "rejoin");
+    let expected_rejoin_ep = ep_after_evict + 1;
+    wait_until(
+        Duration::from_secs(12),
+        || {
+            http_get_json_sync(&disp2_http_port, "/v1/status").is_some_and(|(c, j)| {
+                c == 200
+                    && j["dispatcher_epoch"].as_u64() == Some(expected_rejoin_ep)
+                    && j["active_ring_nodes"] == 2
+            }) && http_get_json_sync(&w_http_ports[1], "/healthz")
+                .is_some_and(|(c, j)| c == 200 && j["grant_epoch"].as_u64() == Some(expected_rejoin_ep))
+        },
+        "watchdog automatically re-admitted recovered w1 onto next epoch",
+    );
+
+    // Verify re-admitted `w1` finds vectors inserted during its outage!
+    let (re_s_code, re_s_body) = http_post_sync(
+        &disp2_http_port,
+        "/v1/search",
+        &serde_json::json!({
+            "query": &outage_vecs[0],
+            "k": 10,
+            "target_worker": 1,
+            "allow_failover": false
+        })
+        .to_string(),
+    );
+    assert_eq!(re_s_code, 200);
+    let w1_vids: Vec<i64> = re_s_body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["vid"].as_i64().unwrap())
+        .collect();
+    assert!(
+        w1_vids.contains(&new_vid0),
+        "rejoined w1 missing outage VID {new_vid0}: {w1_vids:?}"
+    );
+
+    w0_stop.store(true, Ordering::Release);
+    w1_re_stop.store(true, Ordering::Release);
+    w0_h.join().unwrap();
+    w1_re_h.join().unwrap();
+    d2_stop.store(true, Ordering::Release);
+    d2_handle.join().unwrap();
+}
+

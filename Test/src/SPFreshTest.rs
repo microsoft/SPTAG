@@ -1259,6 +1259,13 @@ impl Tikv for MiniTikvSvc {
         Err(Status::unimplemented("raw_coprocessor not used"))
     }
 
+    async fn split_region(
+        &self,
+        _req: Request<kvrpcpb::SplitRegionRequest>,
+    ) -> Result<Response<kvrpcpb::SplitRegionResponse>, Status> {
+        Err(Status::unimplemented("mini mock uses single region"))
+    }
+
     type BatchCommandsStream = tokio_stream::wrappers::UnboundedReceiverStream<
         Result<sptag::Core::SPANN::kvproto::tikvpb::BatchCommandsResponse, Status>,
     >;

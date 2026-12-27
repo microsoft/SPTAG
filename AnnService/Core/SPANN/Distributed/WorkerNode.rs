@@ -1357,6 +1357,11 @@ impl WorkerNode {
         self.inner.bound_epoch.load(Ordering::Acquire)
     }
 
+    #[inline]
+    pub fn is_rebinding(&self) -> bool {
+        self.inner.rebinding.load(Ordering::Acquire)
+    }
+
     /// Returns `true` when this worker holds an active, non-revoked slot lease (or is running
     /// in static non-leased mode without a bound `LeaseGuardedPostingIO`).
     pub fn has_healthy_grant(&self) -> bool {

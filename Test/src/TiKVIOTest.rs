@@ -807,6 +807,13 @@ impl Tikv for MockTikvService {
         Err(Status::unimplemented("raw_coprocessor not used"))
     }
 
+    async fn split_region(
+        &self,
+        _request: Request<kvrpcpb::SplitRegionRequest>,
+    ) -> Result<Response<kvrpcpb::SplitRegionResponse>, Status> {
+        Err(Status::unimplemented("split_region not used in static 3-region mock"))
+    }
+
     type BatchCommandsStream = tokio_stream::wrappers::UnboundedReceiverStream<
         Result<sptag::Core::SPANN::kvproto::tikvpb::BatchCommandsResponse, Status>,
     >;

@@ -197,3 +197,19 @@ message RawCoprocessorResponse {
     string error = 2;
     bytes data = 3;
 }
+
+// ---- SplitRegion (RawKV-aware region pre-splitting) ----
+message SplitRegionRequest {
+    Context context = 1;
+    bytes split_key = 2;
+    repeated bytes split_keys = 3;
+    // When true, TiKV splits directly at raw unencoded key boundaries (no 0xFF memcomparable encoding).
+    bool is_raw_kv = 4;
+}
+
+message SplitRegionResponse {
+    errorpb.Error region_error = 1;
+    metapb.Region left = 2;
+    metapb.Region right = 3;
+    repeated metapb.Region regions = 4;
+}

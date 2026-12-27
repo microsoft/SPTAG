@@ -21,6 +21,7 @@ service Tikv {
     rpc RawCompareAndSwap(kvrpcpb.RawCASRequest) returns (kvrpcpb.RawCASResponse) {}
     rpc RawScan(kvrpcpb.RawScanRequest) returns (kvrpcpb.RawScanResponse) {}
     rpc RawCoprocessor(kvrpcpb.RawCoprocessorRequest) returns (kvrpcpb.RawCoprocessorResponse) {}
+    rpc SplitRegion(kvrpcpb.SplitRegionRequest) returns (kvrpcpb.SplitRegionResponse) {}
 
     // Multiplexed bidirectional streaming RawKV batching (wire-compatible with upstream pingcap/kvproto).
     rpc BatchCommands(stream BatchCommandsRequest) returns (stream BatchCommandsResponse) {}

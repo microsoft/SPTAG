@@ -1682,8 +1682,15 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                             return me.put_expected_posting(head_id, prev.as_deref(), &next, me.io_timeout());
                         }
                         let mut ws = me.rent_bg_ws();
-                        let was_missing =
+                        let mut was_missing =
                             !me.parent.contain_sample_in_layer(head_id, me.layer + 1);
+                        if was_missing && fencing_token == 0 && head_vec.is_none() {
+                            if let Some(hs) = me.head_sync_log.read().clone() {
+                                let _ = hs.catch_up();
+                            }
+                            was_missing =
+                                !me.parent.contain_sample_in_layer(head_id, me.layer + 1);
+                        }
                         if was_missing {
                             if fencing_token == 0 && head_vec.is_none() {
                                 // `I1` / `I4` head miss on non-fenced single-record reroute:
@@ -3288,10 +3295,26 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         };
 
         // Synchronous fallback placement for retired/unreplicated heads during AddIndex / PeerBatch (`I1`, `I4`)
+        if !missing_sync_heads.is_empty() {
+            if let Some(hs) = self.head_sync_log.read().clone() {
+                let _ = hs.catch_up();
+            }
+        }
         for retired in missing_sync_heads {
             let Some(posting) = head_appends.get(&retired) else {
                 continue;
             };
+            if self.parent.contain_sample_in_layer(retired, self.layer + 1)
+                && self.is_remote_owned_head(retired).is_none()
+            {
+                let append_num = posting.len() / vec_info_size;
+                if self
+                    .append_with_flags(ws, retired, append_num, posting, 0, disable_split, false, true)
+                    .is_ok()
+                {
+                    continue;
+                }
+            }
             for record in posting.chunks_exact(vec_info_size) {
                 let (vid, ver, vec_slice) = parse_entry(record, vec_data_size);
                 let cur_ver = self.checked_version(vid)?;
@@ -3304,6 +3327,11 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
                 }
                 let mut placed_all = false;
                 for reroute_attempt in 0..8u64 {
+                    if reroute_attempt > 0 {
+                        if let Some(hs) = self.head_sync_log.read().clone() {
+                            let _ = hs.catch_up();
+                        }
+                    }
                     let (_, selections) = self.rng_selection(ws, vec_slice, -1)?;
                     if selections.is_empty() {
                         return Err(ErrorCode::Fail);

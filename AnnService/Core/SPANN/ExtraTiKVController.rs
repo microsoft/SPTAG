@@ -1497,6 +1497,100 @@ impl CoreState {
     }
 
     /// Scans `[start_key, end_key)` across regions and pages up to `max_results` (`0` = unlimited).
+    async fn split_prefixed_keys_raw(
+        &self,
+        mut split_keys: Vec<Vec<u8>>,
+        timeout: Duration,
+    ) -> SptagResult<usize> {
+        split_keys.retain(|k| !k.is_empty());
+        split_keys.sort_unstable();
+        split_keys.dedup();
+        if split_keys.is_empty() {
+            return Ok(0);
+        }
+
+        let deadline = effective_timeout(timeout);
+        let max_retries = self.config.max_retries.max(2);
+        let mut pending = split_keys;
+        let mut total_regions = 0usize;
+
+        for attempt in 0..=max_retries {
+            if pending.is_empty() {
+                break;
+            }
+            let mut groups: std::collections::BTreeMap<u64, (RegionInfo, Vec<Vec<u8>>)> =
+                std::collections::BTreeMap::new();
+            let mut unresolved = Vec::new();
+            for key in &pending {
+                match self.resolve_region(key).await {
+                    Ok(reg) => {
+                        // If `key` is already an exact `start_key` of a region, no split needed for it!
+                        if reg.start_key == *key {
+                            continue;
+                        }
+                        groups
+                            .entry(reg.region_id)
+                            .or_insert_with(|| (reg, Vec::new()))
+                            .1
+                            .push(key.clone());
+                    }
+                    Err(_) => unresolved.push(key.clone()),
+                }
+            }
+            if groups.is_empty() && unresolved.is_empty() {
+                break;
+            }
+
+            let mut retry_keys = unresolved;
+            for (_rid, (reg, rkeys)) in groups {
+                let Ok(mut client) = self.store_cache.get_or_create_client(&reg.leader_addr) else {
+                    retry_keys.extend(rkeys);
+                    continue;
+                };
+                let mut req = Request::new(kvrpcpb::SplitRegionRequest {
+                    context: Some(reg.to_context()),
+                    split_key: Vec::new(),
+                    split_keys: rkeys.clone(),
+                    is_raw_kv: true,
+                });
+                req.set_timeout(deadline);
+                match tokio::time::timeout(deadline, client.split_region(req)).await {
+                    Ok(Ok(resp)) => {
+                        let inner = resp.into_inner();
+                        if let Some(ref reg_err) = inner.region_error {
+                            self.handle_region_error(&rkeys[0], reg_err, attempt).await;
+                            retry_keys.extend(rkeys);
+                        } else {
+                            total_regions += inner.regions.len().max(2);
+                            for k in &rkeys {
+                                self.region_cache.invalidate_key(k);
+                            }
+                        }
+                    }
+                    Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => {
+                        // Single-region lightweight mock server without SplitRegion support: no-op.
+                        return Ok(1);
+                    }
+                    _ => {
+                        self.handle_transport_error(&rkeys[0], &reg.leader_addr, attempt)
+                            .await;
+                        retry_keys.extend(rkeys);
+                    }
+                }
+            }
+
+            pending = retry_keys;
+            if !pending.is_empty() {
+                if attempt >= max_retries {
+                    return Err(ErrorCode::Fail);
+                }
+                self.retry_backoff(attempt).await;
+            }
+        }
+
+        Ok(total_regions.max(1))
+    }
+
     async fn raw_scan_prefixed(
         &self,
         start_key: &[u8],
@@ -2645,6 +2739,33 @@ impl TikvIo {
     #[inline]
     pub fn make_count_key(&self, head_id: SizeType) -> Vec<u8> {
         self.core.make_count_key(head_id)
+    }
+
+    /// Pre-splits the RawKV hash-sharded keyspace (`{prefix}_s/00/ .. {prefix}_s/ff/`) into
+    /// `num_regions` evenly spaced RawKV regions (`is_raw_kv = true`, power of two in `2..=256`),
+    /// avoiding PD `0xFF` memcomparable key-encoding mismatches on RawKV clusters.
+    pub fn split_sharded_regions(
+        &self,
+        num_regions: usize,
+        timeout: Duration,
+    ) -> SptagResult<usize> {
+        if !self.available() {
+            return Err(ErrorCode::Fail);
+        }
+        if num_regions <= 1 {
+            return Ok(1);
+        }
+        if num_regions > 256 || !num_regions.is_power_of_two() {
+            return Err(ErrorCode::Undefined);
+        }
+        let step = 256 / num_regions;
+        let mut boundaries = Vec::with_capacity(num_regions + 1);
+        boundaries.push(self.core.make_prefixed_key(b"s/00/"));
+        for b in (step..256).step_by(step) {
+            boundaries.push(self.core.make_prefixed_key(format!("s/{b:02x}/").as_bytes()));
+        }
+        boundaries.push(self.core.make_prefixed_key(b"s/fg/"));
+        self.block_on(self.core.split_prefixed_keys_raw(boundaries, timeout))
     }
 
     // ---- Explicit batch & range operations ----

@@ -16,6 +16,7 @@ use crate::Core::{
     DistCalcMethod, ErrorCode, IndexAlgoType, KeyValueIO, QueryResult, SizeType, Storage,
     VectorElement, VectorIndex, VectorValueType,
 };
+use crate::DistributedCluster::import_fileio::{run_import_fileio, ImportFileioConfig};
 use crate::DistributedCluster::kv_server::{run_kv_server, KvServerConfig};
 use crate::Server::search_service::{SearchService, ServiceContext, ServiceSettings};
 use clap::{Parser, Subcommand};
@@ -94,6 +95,37 @@ pub enum SubCommand {
         value_type: String,
     },
 
+    /// Streamingly import a local `FILEIO` SPANN index into hash-sharded `UNIFIED_SHARDED_V1`
+    /// TiKV postings (`s/<hex>/p/0/<head>`), pre-splitting & store-balancing RawKV regions,
+    /// normalizing `LocalVersionMap` cold versions, verifying payloads, and optionally writing
+    /// a ready-to-serve `TIKVIO` index directory + `SPB1` manifest.
+    ImportFileio {
+        #[arg(long)]
+        source_dir: PathBuf,
+        #[arg(long)]
+        output_dir: Option<PathBuf>,
+        #[arg(long)]
+        pd: String,
+        #[arg(long)]
+        pd_http: Option<String>,
+        #[arg(long)]
+        prefix: String,
+        #[arg(long, default_value_t = 0)]
+        shard: usize,
+        #[arg(long, default_value_t = 1)]
+        num_shards: usize,
+        #[arg(long, default_value_t = 16)]
+        threads: usize,
+        #[arg(long, default_value_t = 64)]
+        pre_split_regions: usize,
+        #[arg(long, default_value_t = true)]
+        balance_stores: bool,
+        #[arg(long, default_value_t = 64)]
+        verify_samples: usize,
+        #[arg(long, default_value_t = 0)]
+        publish_spb1_shards: i32,
+    },
+
     /// Inspect or transition cluster `MembershipLease` epochs, or purge expired `insert/item/*` receipts.
     Lease {
         #[arg(long)]
@@ -144,6 +176,11 @@ pub enum SubCommand {
         /// Optional Tokio worker thread count for the HTTP/binary gateway runtime.
         #[arg(long)]
         http_threads: Option<usize>,
+        /// Optional unhealthy-slot grace period in ms (`0` = disabled). When `> 0`, Dispatchers
+        /// elect a single active watchdog leader via TiKV CAS lease (`membership/v2/controller_lease`)
+        /// to auto-evict dead workers (`scale-in`) and auto-rejoin recovered workers (`scale-out`).
+        #[arg(long, default_value_t = 0)]
+        auto_failover_grace_ms: u64,
     },
 
     /// Run a production `WorkerNode` + `SpannIndex` (from local `--index-dir` OR stateless empty-disk `--open-base-dir`),
@@ -1202,24 +1239,310 @@ pub fn decode_bin_insert_response(body: &[u8]) -> Result<BinInsertResponse, Stri
     })
 }
 
-fn save_shared_http_endpoints(db: &dyn KeyValueIO, eps: &[String], overwrite: bool) {
+fn save_shared_http_endpoints_for_epoch(
+    db: &dyn KeyValueIO,
+    epoch: u32,
+    eps: &[String],
+    overwrite_default: bool,
+) {
     if eps.is_empty() {
         return;
     }
     let payload = eps.join(",");
     let timeout = Duration::from_secs(2);
-    if overwrite {
+    if epoch > 0 {
+        let ep_key = format!("{SHARED_HTTP_EPS_KEY}/{epoch}");
+        if overwrite_default {
+            let _ = db.put_str(&ep_key, payload.as_bytes(), timeout);
+        } else {
+            let _ = db.compare_and_swap(&ep_key, payload.as_bytes(), true, &[], timeout);
+        }
+    }
+    if overwrite_default {
         let _ = db.put_str(SHARED_HTTP_EPS_KEY, payload.as_bytes(), timeout);
     } else {
         let _ = db.compare_and_swap(SHARED_HTTP_EPS_KEY, payload.as_bytes(), true, &[], timeout);
     }
 }
 
-fn load_shared_http_endpoints(db: &dyn KeyValueIO) -> Option<Vec<String>> {
-    let raw = db.get_str(SHARED_HTTP_EPS_KEY, Duration::from_secs(2)).ok()??;
+fn stage_shared_http_endpoints_for_epoch(db: &dyn KeyValueIO, epoch: u32, eps: &[String]) {
+    if epoch == 0 || eps.is_empty() {
+        return;
+    }
+    let payload = eps.join(",");
+    let ep_key = format!("{SHARED_HTTP_EPS_KEY}/{epoch}");
+    let _ = db.put_str(&ep_key, payload.as_bytes(), Duration::from_secs(2));
+}
+
+fn load_shared_http_endpoints_for_epoch(db: &dyn KeyValueIO, epoch: u32) -> Option<(Vec<String>, bool)> {
+    let timeout = Duration::from_secs(2);
+    if epoch > 0 {
+        let ep_key = format!("{SHARED_HTTP_EPS_KEY}/{epoch}");
+        if let Ok(Some(raw)) = db.get_str(&ep_key, timeout) {
+            if let Ok(text) = std::str::from_utf8(&raw) {
+                let parsed: Vec<String> = text.split(',').map(normalize_http_slot).collect();
+                if !parsed.is_empty() {
+                    return Some((parsed, true));
+                }
+            }
+        }
+    }
+    let raw = db.get_str(SHARED_HTTP_EPS_KEY, timeout).ok()??;
     let text = std::str::from_utf8(&raw).ok()?;
     let parsed: Vec<String> = text.split(',').map(normalize_http_slot).collect();
-    (!parsed.is_empty()).then_some(parsed)
+    (!parsed.is_empty()).then_some((parsed, false))
+}
+
+fn sync_http_table_for_epoch(
+    db: &dyn KeyValueIO,
+    cur_ep: u32,
+    whttp: &parking_lot::RwLock<Vec<String>>,
+    wgen: &std::sync::atomic::AtomicU64,
+    synced_ep: &std::sync::atomic::AtomicU32,
+) {
+    if cur_ep == 0 {
+        return;
+    }
+    if synced_ep.load(Ordering::Acquire) == cur_ep && !whttp.read().is_empty() {
+        return;
+    }
+    if let Some((eps, exact_epoch)) = load_shared_http_endpoints_for_epoch(db, cur_ep) {
+        if exact_epoch || whttp.read().is_empty() {
+            let mut wg = whttp.write();
+            if *wg != eps {
+                *wg = eps;
+                wgen.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        if exact_epoch {
+            synced_ep.store(cur_ep, Ordering::Release);
+        }
+    }
+}
+
+const CONTROLLER_LEASE_KEY: &str = "membership/v2/controller_lease";
+const DESIRED_TOPOLOGY_KEY: &str = "membership/v2/desired_topology";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DesiredTopology {
+    vnodes: u32,
+    rpc_slots: Vec<String>,
+    http_slots: Vec<String>,
+}
+
+fn save_desired_topology(db: &dyn KeyValueIO, topo: &DesiredTopology, overwrite: bool) {
+    let Ok(bytes) = serde_json::to_vec(topo) else {
+        return;
+    };
+    let timeout = Duration::from_secs(2);
+    if overwrite {
+        let _ = db.put_str(DESIRED_TOPOLOGY_KEY, &bytes, timeout);
+    } else {
+        let cas = db.compare_and_swap(DESIRED_TOPOLOGY_KEY, &bytes, true, &[], timeout);
+        if let Ok(c) = cas {
+            if !c.swapped && !topo.http_slots.is_empty() {
+                if let Ok(mut existing) = serde_json::from_slice::<DesiredTopology>(&c.actual_value) {
+                    if existing.http_slots.is_empty() && existing.rpc_slots == topo.rpc_slots {
+                        existing.http_slots = topo.http_slots.clone();
+                        if let Ok(updated) = serde_json::to_vec(&existing) {
+                            let _ = db.compare_and_swap(
+                                DESIRED_TOPOLOGY_KEY,
+                                &updated,
+                                false,
+                                &c.actual_value,
+                                timeout,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn load_desired_topology(db: &dyn KeyValueIO) -> Option<DesiredTopology> {
+    let raw = db.get_str(DESIRED_TOPOLOGY_KEY, Duration::from_secs(2)).ok()??;
+    serde_json::from_slice(&raw).ok()
+}
+
+struct ControllerElection {
+    my_id: String,
+    leader_until: Option<Instant>,
+    watched_other: Option<(String, u64, u64, Instant)>,
+}
+
+impl ControllerElection {
+    fn new(my_id: String) -> Self {
+        Self {
+            my_id,
+            leader_until: None,
+            watched_other: None,
+        }
+    }
+
+    fn decode_record(raw: &[u8]) -> Option<(u64, u64, String)> {
+        let s = std::str::from_utf8(raw).ok()?;
+        let mut it = s.split_ascii_whitespace();
+        if it.next()? != "SPTAG-CTRL1" {
+            return None;
+        }
+        let term: u64 = it.next()?.parse().ok()?;
+        let seq: u64 = it.next()?.parse().ok()?;
+        let holder = it.next()?.to_string();
+        (term > 0 && !holder.is_empty()).then_some((term, seq, holder))
+    }
+
+    fn step(&mut self, db: &dyn KeyValueIO, lease_cfg: MembershipLeaseConfig) -> bool {
+        let ttl = lease_cfg.lease_ttl.max(Duration::from_millis(800));
+        let guard = lease_cfg.guard_band.max(Duration::from_millis(100));
+        let grant_window = ttl
+            .saturating_sub(guard)
+            .max(Duration::from_millis(300));
+        let takeover_wait = ttl + guard;
+        let timeout = Duration::from_secs(2);
+        let now = Instant::now();
+
+        match db.get_str(CONTROLLER_LEASE_KEY, timeout) {
+            Ok(None) => {
+                let proposal = format!("SPTAG-CTRL1 1 1 {}", self.my_id);
+                if let Ok(cas) =
+                    db.compare_and_swap(CONTROLLER_LEASE_KEY, proposal.as_bytes(), true, &[], timeout)
+                {
+                    if cas.swapped || cas.actual_value == proposal.as_bytes() {
+                        self.leader_until = Some(Instant::now() + grant_window);
+                        self.watched_other = None;
+                    }
+                }
+            }
+            Ok(Some(raw)) => {
+                if let Some((term, seq, holder)) = Self::decode_record(&raw) {
+                    if holder == self.my_id {
+                        let next_rec =
+                            format!("SPTAG-CTRL1 {} {} {}", term, seq.saturating_add(1), self.my_id);
+                        if let Ok(cas) = db.compare_and_swap(
+                            CONTROLLER_LEASE_KEY,
+                            next_rec.as_bytes(),
+                            false,
+                            &raw,
+                            timeout,
+                        ) {
+                            if cas.swapped || cas.actual_value == next_rec.as_bytes() {
+                                self.leader_until = Some(Instant::now() + grant_window);
+                                self.watched_other = None;
+                            } else {
+                                self.leader_until = None;
+                            }
+                        }
+                    } else {
+                        self.leader_until = None;
+                        let expired = match &self.watched_other {
+                            Some((oh, ot, os, since))
+                                if oh == &holder && *ot == term && *os == seq =>
+                            {
+                                now.duration_since(*since) >= takeover_wait
+                            }
+                            _ => {
+                                self.watched_other = Some((holder, term, seq, now));
+                                false
+                            }
+                        };
+                        if expired {
+                            let takeover =
+                                format!("SPTAG-CTRL1 {} 1 {}", term.saturating_add(1), self.my_id);
+                            if let Ok(cas) = db.compare_and_swap(
+                                CONTROLLER_LEASE_KEY,
+                                takeover.as_bytes(),
+                                false,
+                                &raw,
+                                timeout,
+                            ) {
+                                if cas.swapped || cas.actual_value == takeover.as_bytes() {
+                                    self.leader_until = Some(Instant::now() + grant_window);
+                                    self.watched_other = None;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+
+        self.leader_until.is_some_and(|dl| Instant::now() < dl)
+    }
+}
+
+async fn ensure_worker_epoch_ready(
+    w: &Arc<WorkerNode>,
+    h: &Arc<Box<dyn TypedWorkerHandle>>,
+) {
+    if w.has_healthy_grant() {
+        return;
+    }
+    let w_chk = Arc::clone(w);
+    let h_chk = Arc::clone(h);
+    let _ = tokio::task::spawn_blocking(move || {
+        let wait_dl = Instant::now() + Duration::from_millis(800);
+        while w_chk.is_rebinding() && Instant::now() < wait_dl {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !w_chk.has_healthy_grant() && w_chk.prepare_rebind_if_epoch_advanced() {
+            if let Err(e) = h_chk.rebind_worker(&w_chk) {
+                tracing::error!(%e, "worker rebind failed");
+            }
+        }
+    })
+    .await;
+}
+
+async fn verify_active_workers_http_ready(
+    eps_snap: &[String],
+    target_ep: u32,
+    deadline: Instant,
+) -> Result<(), Option<usize>> {
+    let probe_sem = Arc::new(tokio::sync::Semaphore::new(128));
+    let mut probe_set = tokio::task::JoinSet::new();
+    for (slot, ep) in eps_snap
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.is_empty())
+        .map(|(i, s)| (i, s.clone()))
+    {
+        let sem_c = Arc::clone(&probe_sem);
+        probe_set.spawn(async move {
+            loop {
+                if Instant::now() >= deadline {
+                    return Err(slot);
+                }
+                let _permit = sem_c.acquire().await.ok();
+                let ok = matches!(
+                    http_get_json(&ep, "/healthz", Duration::from_millis(400)).await,
+                    Ok((200, ref j))
+                        if j.get("grant_epoch").and_then(|v| v.as_u64()) == Some(target_ep as u64)
+                            && j["worker_index"].as_u64() == Some(slot as u64)
+                );
+                drop(_permit);
+                if ok {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+    }
+    while let Some(joined) = probe_set.join_next().await {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(failed_slot)) => {
+                probe_set.abort_all();
+                return Err(Some(failed_slot));
+            }
+            Err(_) => {
+                probe_set.abort_all();
+                return Err(None);
+            }
+        }
+    }
+    Ok(())
 }
 
 impl UpstreamHttpPool {
@@ -2062,14 +2385,36 @@ fn open_typed_worker<T: VectorElement>(
     };
 
     let handle = TypedSpannHandle { idx };
+    let slot = worker.worker_node_index() as usize;
+    let (host, port) = worker.local_endpoint();
+    let self_ep = MembershipLease::format_endpoint(&host, &port);
     let deadline = Instant::now() + Duration::from_secs(300);
-    while !handle.prepare_epoch(worker).map_err(|e| format!("worker preparation failed: {e:?}"))? {
+    loop {
+        let in_roster = worker
+            .authority()
+            .and_then(|a| a.read().ok())
+            .is_some_and(|(r, _)| r.slots.get(slot) == Some(&self_ep));
+        if !in_roster {
+            break;
+        }
+        match handle.prepare_epoch(worker) {
+            Ok(true) => match handle.rebind_worker(worker) {
+                Ok(()) => break,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            },
+            Ok(false) => {}
+            Err(ErrorCode::KeyConflict | ErrorCode::DiskIOFail) if Instant::now() < deadline => {}
+            Err(e) => return Err(format!("worker preparation failed: {e:?}")),
+        }
         if Instant::now() >= deadline {
             return Err("worker did not receive an active grant".into());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    handle.rebind_worker(worker)?;
     Ok(Box::new(handle))
 }
 
@@ -2356,6 +2701,38 @@ pub fn run_with_stop_signal(
             Ok(())
         }
 
+        SubCommand::ImportFileio {
+            source_dir,
+            output_dir,
+            pd,
+            pd_http,
+            prefix,
+            shard,
+            num_shards,
+            threads,
+            pre_split_regions,
+            balance_stores,
+            verify_samples,
+            publish_spb1_shards,
+        } => {
+            let report = run_import_fileio(ImportFileioConfig {
+                source_dir,
+                output_dir,
+                pd,
+                pd_http,
+                prefix,
+                shard,
+                num_shards,
+                threads,
+                pre_split_regions,
+                balance_stores,
+                verify_samples,
+                publish_spb1_shards,
+            })?;
+            println!("{}", serde_json::to_string(&report).unwrap());
+            Ok(())
+        }
+
         SubCommand::Lease {
             pd,
             prefix,
@@ -2496,6 +2873,7 @@ pub fn run_with_stop_signal(
             http_addr,
             stateless_gateway,
             http_threads,
+            auto_failover_grace_ms,
         } => {
             let disp_addr = if stateless_gateway && listen.trim().is_empty() {
                 ("127.0.0.1".to_string(), "19000".to_string())
@@ -2503,23 +2881,11 @@ pub fn run_with_stop_signal(
                 parse_host_port(&listen)?
             };
             let worker_addrs = parse_worker_list(&workers)?;
+            let init_encoded_slots: Vec<String> = worker_addrs
+                .iter()
+                .map(|(h, p)| MembershipLease::format_endpoint(h, p))
+                .collect();
             let db = connect_control_io(&pd, &prefix)?;
-            let initial_http_eps: Vec<String> = match worker_http_endpoints {
-                Some(ref spec) => {
-                    let parsed: Vec<String> = spec.split(',').map(normalize_http_slot).collect();
-                    save_shared_http_endpoints(db.as_ref(), &parsed, false);
-                    parsed
-                }
-                None => load_shared_http_endpoints(db.as_ref()).unwrap_or_default(),
-            };
-            let worker_http_table = Arc::new(parking_lot::RwLock::new(initial_http_eps));
-            let worker_http_gen = Arc::new(std::sync::atomic::AtomicU64::new(1));
-            let active_cache = Arc::new(parking_lot::RwLock::new(CachedActiveWorkers {
-                ring_epoch: 0,
-                http_gen: 0,
-                slots: Arc::new(Vec::new()),
-            }));
-
             let cfg = MembershipLeaseConfig {
                 lease_ttl: Duration::from_millis(lease_ttl_ms.max(200)),
                 renew_interval: Duration::from_millis((lease_ttl_ms / 4).max(50)),
@@ -2530,9 +2896,43 @@ pub fn run_with_stop_signal(
                 Arc::clone(&db) as Arc<dyn KeyValueIO>,
                 cfg,
             ));
+            let init_ep = auth.read().map(|(r, _)| r.epoch).unwrap_or(1);
+            let initial_http_eps: Vec<String> = match worker_http_endpoints {
+                Some(ref spec) => {
+                    let parsed: Vec<String> = spec.split(',').map(normalize_http_slot).collect();
+                    save_shared_http_endpoints_for_epoch(db.as_ref(), init_ep, &parsed, false);
+                    parsed
+                }
+                None => load_shared_http_endpoints_for_epoch(db.as_ref(), init_ep)
+                    .map(|(eps, _)| eps)
+                    .unwrap_or_default(),
+            };
+            if init_encoded_slots.iter().any(|s| !s.is_empty()) {
+                save_desired_topology(
+                    db.as_ref(),
+                    &DesiredTopology {
+                        vnodes: vnodes.max(1) as u32,
+                        rpc_slots: init_encoded_slots,
+                        http_slots: initial_http_eps.clone(),
+                    },
+                    false,
+                );
+            }
+            let synced_http_epoch = Arc::new(std::sync::atomic::AtomicU32::new(
+                if initial_http_eps.is_empty() { 0 } else { init_ep },
+            ));
+            let worker_http_table = Arc::new(parking_lot::RwLock::new(initial_http_eps));
+            let worker_http_gen = Arc::new(std::sync::atomic::AtomicU64::new(1));
+            let active_cache = Arc::new(parking_lot::RwLock::new(CachedActiveWorkers {
+                ring_epoch: 0,
+                http_gen: 0,
+                slots: Arc::new(Vec::new()),
+            }));
+            let watchdog_leader = Arc::new(AtomicBool::new(false));
+            let auto_failovers_total = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
             let disp = Arc::new(
-                DispatcherNode::initialize(disp_addr, worker_addrs, vnodes)
+                DispatcherNode::initialize(disp_addr.clone(), worker_addrs, vnodes)
                     .map_err(|e| format!("DispatcherNode::initialize failed: {e:?}"))?,
             );
             disp.set_authority(Some(Arc::clone(&auth)));
@@ -2557,39 +2957,390 @@ pub fn run_with_stop_signal(
             let default_timeout = Duration::from_millis(request_timeout_ms.max(100));
 
             // Multi-active gateway watcher: keeps stateless and secondary Dispatchers synchronized
-            // with `MembershipLease` epoch cuts and `membership/v2/http_endpoints` in TiKV.
+            // with `MembershipLease` epoch cuts and per-epoch `membership/v2/http_endpoints/<ep>` in TiKV.
             {
                 let d_watch = Arc::clone(&disp);
                 let db_watch = Arc::clone(&db);
                 let whttp_watch = Arc::clone(&worker_http_table);
                 let wgen_watch = Arc::clone(&worker_http_gen);
+                let hsync_watch = Arc::clone(&synced_http_epoch);
                 let stop_watch = Arc::clone(&http_stop);
                 rt.spawn(async move {
-                    let mut seen_epoch = d_watch.current_ring_version();
                     while !stop_watch.load(Ordering::Acquire) {
                         let d_c = Arc::clone(&d_watch);
                         let db_c = Arc::clone(&db_watch);
                         let whttp_c = Arc::clone(&whttp_watch);
                         let wgen_c = Arc::clone(&wgen_watch);
-                        let prev_ep = seen_epoch;
-                        if let Ok(new_ep) = tokio::task::spawn_blocking(move || {
+                        let hsync_c = Arc::clone(&hsync_watch);
+                        let _ = tokio::task::spawn_blocking(move || {
                             let _ = d_c.ensure_authority();
                             let cur_ep = d_c.current_ring_version();
-                            if cur_ep != prev_ep || whttp_c.read().is_empty() {
-                                if let Some(shared_eps) = load_shared_http_endpoints(db_c.as_ref()) {
-                                    let mut wg = whttp_c.write();
-                                    if *wg != shared_eps {
-                                        *wg = shared_eps;
-                                        wgen_c.fetch_add(1, Ordering::AcqRel);
+                            sync_http_table_for_epoch(
+                                db_c.as_ref(),
+                                cur_ep,
+                                &whttp_c,
+                                &wgen_c,
+                                &hsync_c,
+                            );
+                        })
+                        .await;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                });
+            }
+
+            // Leader-elected Auto-Failover & Auto-Rejoin Watchdog (`--auto-failover-grace-ms > 0`)
+            if auto_failover_grace_ms > 0 {
+                let d_wd = Arc::clone(&disp);
+                let auth_wd = Arc::clone(&auth);
+                let db_wd = Arc::clone(&db);
+                let whttp_wd = Arc::clone(&worker_http_table);
+                let wgen_wd = Arc::clone(&worker_http_gen);
+                let hsync_wd = Arc::clone(&synced_http_epoch);
+                let leader_flag = Arc::clone(&watchdog_leader);
+                let failovers_cnt = Arc::clone(&auto_failovers_total);
+                let stop_wd = Arc::clone(&http_stop);
+                let ctrl_id = format!(
+                    "{}:{}:{}:{:016x}",
+                    disp_addr.0,
+                    http_addr.as_deref().unwrap_or(&disp_addr.1),
+                    std::process::id(),
+                    rand::random::<u64>()
+                );
+                let grace_dur = Duration::from_millis(auto_failover_grace_ms.max(100));
+
+                rt.spawn(async move {
+                    let mut election = ControllerElection::new(ctrl_id);
+                    let mut unhealthy_since: BTreeMap<usize, Instant> = BTreeMap::new();
+                    let mut rejoin_streaks: BTreeMap<usize, u32> = BTreeMap::new();
+                    let mut rpc_lease_watch: BTreeMap<usize, (u64, Instant)> = BTreeMap::new();
+                    let mut staged_stuck: Option<(u32, Instant)> = None;
+                    let mut tracked_epoch = 0u32;
+
+                    while !stop_wd.load(Ordering::Acquire) {
+                        let db_step = Arc::clone(&db_wd);
+                        let lcfg = auth_wd.config();
+                        let (elect_out, is_leader) = tokio::task::spawn_blocking(move || {
+                            let ok = election.step(db_step.as_ref(), lcfg);
+                            (election, ok)
+                        })
+                        .await
+                        .unwrap_or_else(|_| (ControllerElection::new("err".into()), false));
+                        election = elect_out;
+                        leader_flag.store(is_leader, Ordering::Release);
+
+                        if is_leader {
+                            let auth_r = Arc::clone(&auth_wd);
+                            let db_r = Arc::clone(&db_wd);
+                            let state_snap = tokio::task::spawn_blocking(move || {
+                                let (r, _) = auth_r.read().ok()?;
+                                let desired = load_desired_topology(db_r.as_ref());
+                                let active_slots: Vec<u32> = r
+                                    .slots
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(i, s)| (!s.is_empty()).then_some((i + 1) as u32))
+                                    .collect();
+                                let leases = auth_r
+                                    .read_slot_leases_batch(r.epoch, &active_slots)
+                                    .unwrap_or_default();
+                                Some((r, desired, active_slots, leases))
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+
+                            if let Some((r, desired_opt, active_slot_nos, slot_leases)) = state_snap {
+                                if !r.active {
+                                    // Recover interrupted staged transition if previous leader died mid-handover (`E2`).
+                                    let stuck = match staged_stuck {
+                                        Some((ep, since)) if ep == r.epoch => {
+                                            since.elapsed() >= Duration::from_secs(3)
+                                        }
+                                        _ => {
+                                            staged_stuck = Some((r.epoch, Instant::now()));
+                                            false
+                                        }
+                                    };
+                                    if stuck {
+                                        let auth_act = Arc::clone(&auth_wd);
+                                        let d_act = Arc::clone(&d_wd);
+                                        let target_ep = r.epoch;
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            if auth_act
+                                                .wait_for_ready_epoch(
+                                                    target_ep,
+                                                    Instant::now() + Duration::from_secs(15),
+                                                )
+                                                .is_ok()
+                                            {
+                                                let _ = d_act.refresh_authority();
+                                            }
+                                        })
+                                        .await;
+                                        staged_stuck = None;
+                                    }
+                                } else {
+                                    staged_stuck = None;
+                                    if r.epoch != tracked_epoch {
+                                        tracked_epoch = r.epoch;
+                                        unhealthy_since.clear();
+                                        rejoin_streaks.clear();
+                                        rpc_lease_watch.clear();
+                                    }
+
+                                    let cur_http = whttp_wd.read().clone();
+                                    let desired = desired_opt.unwrap_or_else(|| DesiredTopology {
+                                        vnodes: r.vnodes,
+                                        rpc_slots: r.slots.clone(),
+                                        http_slots: cur_http.clone(),
+                                    });
+                                    let max_len = r.slots.len().max(desired.rpc_slots.len());
+
+                                    let mut lease_map: BTreeMap<usize, Option<crate::Core::SPANN::Distributed::SlotLease>> = BTreeMap::new();
+                                    for (s_no, l_opt) in active_slot_nos.into_iter().zip(slot_leases) {
+                                        lease_map.insert((s_no - 1) as usize, l_opt);
+                                    }
+
+                                    let sem = Arc::new(tokio::sync::Semaphore::new(128));
+                                    let mut probes = tokio::task::JoinSet::new();
+                                    for i in 0..max_len {
+                                        let is_active =
+                                            r.slots.get(i).is_some_and(|s| !s.is_empty());
+                                        let want_desired = desired
+                                            .rpc_slots
+                                            .get(i)
+                                            .is_some_and(|s| !s.is_empty());
+                                        if is_active {
+                                            let ep = cur_http
+                                                .get(i)
+                                                .filter(|s| !s.is_empty())
+                                                .or_else(|| {
+                                                    desired.http_slots.get(i).filter(|s| !s.is_empty())
+                                                })
+                                                .cloned();
+                                            if let Some(http_ep) = ep {
+                                                let sem_c = Arc::clone(&sem);
+                                                let exp_ep = r.epoch as u64;
+                                                probes.spawn(async move {
+                                                    let _p = sem_c.acquire().await.ok();
+                                                    let ok = matches!(
+                                                        http_get_json(
+                                                            &http_ep,
+                                                            "/healthz",
+                                                            Duration::from_millis(450),
+                                                        )
+                                                        .await,
+                                                        Ok((200, ref j))
+                                                            if j.get("healthy").and_then(|v| v.as_bool()) == Some(true)
+                                                                && j.get("grant_epoch").and_then(|v| v.as_u64()) == Some(exp_ep)
+                                                                && j["worker_index"].as_u64() == Some(i as u64)
+                                                    );
+                                                    (i, true, ok)
+                                                });
+                                            }
+                                        } else if want_desired {
+                                            if let Some(http_ep) = desired
+                                                .http_slots
+                                                .get(i)
+                                                .filter(|s| !s.is_empty())
+                                                .cloned()
+                                            {
+                                                let sem_c = Arc::clone(&sem);
+                                                probes.spawn(async move {
+                                                    let _p = sem_c.acquire().await.ok();
+                                                    // Evacuated/restarted worker must respond as this slot's worker
+                                                    // AND have already revoked/cleared any prior stale grant (`healthy == false`).
+                                                    let ready_rejoin = matches!(
+                                                        http_get_json(
+                                                            &http_ep,
+                                                            "/healthz",
+                                                            Duration::from_millis(450),
+                                                        )
+                                                        .await,
+                                                        Ok((200 | 503, ref j))
+                                                            if j.get("role").and_then(|v| v.as_str()) == Some("worker")
+                                                                && j["worker_index"].as_u64() == Some(i as u64)
+                                                                && j.get("healthy").and_then(|v| v.as_bool()) == Some(false)
+                                                    );
+                                                    (i, false, ready_rejoin)
+                                                });
+                                            }
+                                        }
+                                    }
+
+                                    let mut active_http_results: BTreeMap<usize, bool> = BTreeMap::new();
+                                    let mut rejoin_http_results: BTreeMap<usize, bool> = BTreeMap::new();
+                                    while let Some(Ok((slot_i, was_active, ok))) = probes.join_next().await {
+                                        if was_active {
+                                            active_http_results.insert(slot_i, ok);
+                                        } else {
+                                            rejoin_http_results.insert(slot_i, ok);
+                                        }
+                                    }
+
+                                    let now = Instant::now();
+                                    let mut evict_slots: HashSet<usize> = HashSet::new();
+                                    let mut healthy_active_count = 0usize;
+
+                                    for i in 0..r.slots.len() {
+                                        if r.slots[i].is_empty() {
+                                            continue;
+                                        }
+                                        let slot_ok = if let Some(&http_ok) = active_http_results.get(&i) {
+                                            http_ok
+                                        } else {
+                                            // RPC-only fallback using SlotLease monotonic seq advancement
+                                            match lease_map.get(&i).and_then(|x| x.as_ref()) {
+                                                Some(l) if !l.surrendered => {
+                                                    match rpc_lease_watch.get(&i) {
+                                                        Some(&(prev_seq, quiet_since))
+                                                            if prev_seq == l.seq =>
+                                                        {
+                                                            now.duration_since(quiet_since)
+                                                                < auth_wd.config().lease_ttl
+                                                        }
+                                                        _ => {
+                                                            rpc_lease_watch
+                                                                .insert(i, (l.seq, now));
+                                                            true
+                                                        }
+                                                    }
+                                                }
+                                                _ => false,
+                                            }
+                                        };
+                                        if slot_ok {
+                                            unhealthy_since.remove(&i);
+                                            healthy_active_count += 1;
+                                        } else {
+                                            let since = *unhealthy_since.entry(i).or_insert(now);
+                                            if now.duration_since(since) >= grace_dur {
+                                                evict_slots.insert(i);
+                                            } else {
+                                                healthy_active_count += 1;
+                                            }
+                                        }
+                                    }
+
+                                    let mut rejoin_slots: Vec<usize> = Vec::new();
+                                    for (slot_i, ready) in rejoin_http_results {
+                                        if ready {
+                                            let cnt = rejoin_streaks.entry(slot_i).or_insert(0);
+                                            *cnt += 1;
+                                            if *cnt >= 2 {
+                                                rejoin_slots.push(slot_i);
+                                            }
+                                        } else {
+                                            rejoin_streaks.remove(&slot_i);
+                                        }
+                                    }
+
+                                    if (!evict_slots.is_empty() && healthy_active_count + rejoin_slots.len() >= 1)
+                                        || !rejoin_slots.is_empty()
+                                    {
+                                        let mut next_rpc = vec![String::new(); max_len];
+                                        let mut next_http = vec![String::new(); max_len];
+                                        for i in 0..r.slots.len() {
+                                            next_rpc[i] = r.slots[i].clone();
+                                            if let Some(ep) = cur_http.get(i) {
+                                                next_http[i] = ep.clone();
+                                            }
+                                        }
+                                        if healthy_active_count + rejoin_slots.len() >= 1 {
+                                            for &ev in &evict_slots {
+                                                next_rpc[ev].clear();
+                                                next_http[ev].clear();
+                                            }
+                                        }
+                                        for &rj in &rejoin_slots {
+                                            if let Some(rpc_ep) = desired.rpc_slots.get(rj) {
+                                                next_rpc[rj] = rpc_ep.clone();
+                                            }
+                                            if let Some(http_ep) = desired.http_slots.get(rj) {
+                                                next_http[rj] = http_ep.clone();
+                                            }
+                                        }
+
+                                        let has_http_cfg = next_http.iter().any(|s| !s.is_empty())
+                                            || cur_http.iter().any(|s| !s.is_empty());
+                                        let valid_pair = !has_http_cfg
+                                            || next_http
+                                                .iter()
+                                                .zip(&next_rpc)
+                                                .all(|(h, rp)| h.is_empty() == rp.is_empty());
+
+                                        if next_rpc != r.slots
+                                            && valid_pair
+                                            && MembershipLease::valid_slots(&next_rpc, r.vnodes)
+                                        {
+                                            let target_ep = r.epoch + 1;
+                                            let dl = Instant::now() + Duration::from_secs(20);
+                                            let auth_tx = Arc::clone(&auth_wd);
+                                            let db_tx = Arc::clone(&db_wd);
+                                            let next_rpc_c = next_rpc.clone();
+                                            let next_http_c = next_http.clone();
+                                            let vnodes_u = r.vnodes;
+                                            let expected_ep = r.epoch;
+
+                                            let activated = tokio::task::spawn_blocking(move || {
+                                                auth_tx.authorize(expected_ep, &next_rpc_c, vnodes_u)?;
+                                                if has_http_cfg {
+                                                    stage_shared_http_endpoints_for_epoch(
+                                                        db_tx.as_ref(),
+                                                        target_ep,
+                                                        &next_http_c,
+                                                    );
+                                                }
+                                                auth_tx.wait_for_ready_epoch(target_ep, dl)
+                                            })
+                                            .await
+                                            .ok()
+                                            .and_then(|res| res.ok())
+                                            .is_some();
+
+                                            if activated {
+                                                let http_ready = if has_http_cfg {
+                                                    verify_active_workers_http_ready(
+                                                        &next_http, target_ep, dl,
+                                                    )
+                                                    .await
+                                                    .is_ok()
+                                                } else {
+                                                    true
+                                                };
+                                                if http_ready {
+                                                    let db_fin = Arc::clone(&db_wd);
+                                                    let d_fin = Arc::clone(&d_wd);
+                                                    let next_http_fin = next_http.clone();
+                                                    let _ = tokio::task::spawn_blocking(move || {
+                                                        if has_http_cfg {
+                                                            save_shared_http_endpoints_for_epoch(
+                                                                db_fin.as_ref(),
+                                                                target_ep,
+                                                                &next_http_fin,
+                                                                true,
+                                                            );
+                                                        }
+                                                        let _ = d_fin.refresh_authority();
+                                                    })
+                                                    .await;
+                                                    if has_http_cfg {
+                                                        *whttp_wd.write() = next_http;
+                                                        hsync_wd.store(target_ep, Ordering::Release);
+                                                        wgen_wd.fetch_add(1, Ordering::AcqRel);
+                                                    }
+                                                    failovers_cnt.fetch_add(1, Ordering::Relaxed);
+                                                    unhealthy_since.clear();
+                                                    rejoin_streaks.clear();
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
-                            cur_ep
-                        })
-                        .await
-                        {
-                            seen_epoch = new_ep;
                         }
+
                         tokio::time::sleep(Duration::from_millis(150)).await;
                     }
                 });
@@ -2604,6 +3355,9 @@ pub fn run_with_stop_signal(
                 let db_ref = Arc::clone(&db);
                 let whttp_ref = Arc::clone(&worker_http_table);
                 let wgen_ref = Arc::clone(&worker_http_gen);
+                let hsync_ref = Arc::clone(&synced_http_epoch);
+                let wd_leader_ref = Arc::clone(&watchdog_leader);
+                let wd_cnt_ref = Arc::clone(&auto_failovers_total);
                 let acache_ref = Arc::clone(&active_cache);
                 let rr_ref = Arc::clone(&rr_cursor);
                 let pool_ref = Arc::clone(&upstream_pool);
@@ -2622,6 +3376,9 @@ pub fn run_with_stop_signal(
                         let db_c = Arc::clone(&db_ref);
                         let whttp = Arc::clone(&whttp_ref);
                         let wgen = Arc::clone(&wgen_ref);
+                        let hsync = Arc::clone(&hsync_ref);
+                        let wd_leader = Arc::clone(&wd_leader_ref);
+                        let wd_cnt = Arc::clone(&wd_cnt_ref);
                         let acache = Arc::clone(&acache_ref);
                         let rr = Arc::clone(&rr_ref);
                         let pool = Arc::clone(&pool_ref);
@@ -2637,18 +3394,49 @@ pub fn run_with_stop_signal(
                                 };
 
                                 async {
-                                    let authoritative = if matches!(path.as_str(), "/healthz" | "/") {
+                                    let authoritative = if matches!(
+                                        path.as_str(),
+                                        "/healthz" | "/" | "/v1/status"
+                                    ) {
                                         let d_chk = Arc::clone(&d);
-                                        tokio::task::spawn_blocking(move || d_chk.refresh_authority())
-                                            .await
-                                            .unwrap_or(false)
+                                        let db_chk = Arc::clone(&db_c);
+                                        let whttp_chk = Arc::clone(&whttp);
+                                        let wgen_chk = Arc::clone(&wgen);
+                                        let hsync_chk = Arc::clone(&hsync);
+                                        tokio::task::spawn_blocking(move || {
+                                            let ok = d_chk.refresh_authority();
+                                            sync_http_table_for_epoch(
+                                                db_chk.as_ref(),
+                                                d_chk.current_ring_version(),
+                                                &whttp_chk,
+                                                &wgen_chk,
+                                                &hsync_chk,
+                                            );
+                                            ok
+                                        })
+                                        .await
+                                        .unwrap_or(false)
                                     } else if let Some(ok) = d.cached_authority_state() {
                                         ok
                                     } else {
                                         let d_chk = Arc::clone(&d);
-                                        tokio::task::spawn_blocking(move || d_chk.ensure_authority())
-                                            .await
-                                            .unwrap_or(false)
+                                        let db_chk = Arc::clone(&db_c);
+                                        let whttp_chk = Arc::clone(&whttp);
+                                        let wgen_chk = Arc::clone(&wgen);
+                                        let hsync_chk = Arc::clone(&hsync);
+                                        tokio::task::spawn_blocking(move || {
+                                            let ok = d_chk.ensure_authority();
+                                            sync_http_table_for_epoch(
+                                                db_chk.as_ref(),
+                                                d_chk.current_ring_version(),
+                                                &whttp_chk,
+                                                &wgen_chk,
+                                                &hsync_chk,
+                                            );
+                                            ok
+                                        })
+                                        .await
+                                        .unwrap_or(false)
                                     };
                                     if !authoritative
                                         && matches!(
@@ -2714,10 +3502,12 @@ pub fn run_with_stop_signal(
                                 }
                                 ("GET", "/metrics") => {
                                     let m = format!(
-                                        "sptag_dispatcher_ring_epoch {}\nsptag_dispatcher_active_nodes {}\nsptag_dispatcher_all_acked {}\n",
+                                        "sptag_dispatcher_ring_epoch {}\nsptag_dispatcher_active_nodes {}\nsptag_dispatcher_all_acked {}\nsptag_dispatcher_watchdog_leader {}\nsptag_dispatcher_auto_failovers_total {}\n",
                                         d.current_ring_version(),
                                         d.hash_ring().node_count(),
-                                        u8::from(d.all_workers_acked())
+                                        u8::from(d.all_workers_acked()),
+                                        u8::from(wd_leader.load(Ordering::Acquire)),
+                                        wd_cnt.load(Ordering::Relaxed),
                                     );
                                     write_http_response(
                                         &mut stream,
@@ -2747,6 +3537,8 @@ pub fn run_with_stop_signal(
                                             "status": "ok",
                                             "dispatcher_epoch": d.current_ring_version(),
                                             "active_ring_nodes": d.hash_ring().node_count(),
+                                            "watchdog_leader": wd_leader.load(Ordering::Acquire),
+                                            "auto_failovers_total": wd_cnt.load(Ordering::Relaxed),
                                             "worker_http_endpoints": *whttp.read(),
                                             "roster": roster_info,
                                         }),
@@ -2792,6 +3584,7 @@ pub fn run_with_stop_signal(
                                             &serde_json::json!({"status":"error","code":"invalid_endpoints"})).await;
                                         return;
                                     }
+                                    let target_ep = req.expected_epoch + 1;
                                     if let Err(e) = auth_c.authorize(
                                         req.expected_epoch,
                                         &encoded_slots,
@@ -2806,10 +3599,26 @@ pub fn run_with_stop_signal(
                                         .await;
                                         return;
                                     }
+                                    // Stage per-epoch HTTP endpoints BEFORE `wait_for_ready_epoch` activates
+                                    // `target_ep` so secondary/stateless gateways observe zero lag on activation!
+                                    stage_shared_http_endpoints_for_epoch(
+                                        db_c.as_ref(),
+                                        target_ep,
+                                        &eps_snap,
+                                    );
+                                    save_desired_topology(
+                                        db_c.as_ref(),
+                                        &DesiredTopology {
+                                            vnodes: req.vnodes,
+                                            rpc_slots: encoded_slots.clone(),
+                                            http_slots: eps_snap.clone(),
+                                        },
+                                        true,
+                                    );
                                     let deadline =
                                         Instant::now() + Duration::from_secs(req.timeout_sec.max(1));
                                     if let Err(e) = auth_c
-                                        .wait_for_ready_epoch(req.expected_epoch + 1, deadline)
+                                        .wait_for_ready_epoch(target_ep, deadline)
                                     {
                                         let (st, code) = classify_error_code(e);
                                         write_http_json(
@@ -2820,77 +3629,37 @@ pub fn run_with_stop_signal(
                                         .await;
                                         return;
                                     }
-                                    let target_ep = req.expected_epoch + 1;
                                     // Probe all active target workers concurrently (bounded at 128 in-flight)
                                     // so 1,000-worker epoch reconfigurations converge in a single parallel wave.
-                                    let probe_sem = Arc::new(tokio::sync::Semaphore::new(128));
-                                    let mut probe_set = tokio::task::JoinSet::new();
-                                    for (slot, ep) in eps_snap
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(_, s)| !s.is_empty())
-                                        .map(|(i, s)| (i, s.clone()))
+                                    if let Err(opt_slot) =
+                                        verify_active_workers_http_ready(&eps_snap, target_ep, deadline)
+                                            .await
                                     {
-                                        let sem_c = Arc::clone(&probe_sem);
-                                        probe_set.spawn(async move {
-                                            loop {
-                                                if Instant::now() >= deadline {
-                                                    return Err(slot);
-                                                }
-                                                let _permit = sem_c.acquire().await.ok();
-                                                let ok = matches!(
-                                                    http_get_json(
-                                                        &ep,
-                                                        "/healthz",
-                                                        Duration::from_millis(400),
-                                                    )
-                                                    .await,
-                                                    Ok((200, ref j))
-                                                        if j.get("grant_epoch").and_then(|v| v.as_u64())
-                                                            == Some(target_ep as u64)
-                                                            && j["worker_index"].as_u64()
-                                                                == Some(slot as u64)
-                                                );
-                                                drop(_permit);
-                                                if ok {
-                                                    return Ok(());
-                                                }
-                                                tokio::time::sleep(Duration::from_millis(50)).await;
-                                            }
-                                        });
-                                    }
-                                    while let Some(joined) = probe_set.join_next().await {
-                                        match joined {
-                                            Ok(Ok(())) => {}
-                                            Ok(Err(failed_slot)) => {
-                                                probe_set.abort_all();
-                                                write_http_json(
-                                                    &mut stream,
-                                                    "HTTP/1.1 503 Service Unavailable",
-                                                    &serde_json::json!({"status":"error","code":"unavailable","epoch":target_ep,"slot":failed_slot}),
-                                                )
-                                                .await;
-                                                return;
-                                            }
-                                            Err(_) => {
-                                                probe_set.abort_all();
-                                                write_http_json(
-                                                    &mut stream,
-                                                    "HTTP/1.1 503 Service Unavailable",
-                                                    &serde_json::json!({"status":"error","code":"unavailable","epoch":target_ep}),
-                                                )
-                                                .await;
-                                                return;
-                                            }
-                                        }
+                                        let err_json = match opt_slot {
+                                            Some(failed_slot) => serde_json::json!({"status":"error","code":"unavailable","epoch":target_ep,"slot":failed_slot}),
+                                            None => serde_json::json!({"status":"error","code":"unavailable","epoch":target_ep}),
+                                        };
+                                        write_http_json(
+                                            &mut stream,
+                                            "HTTP/1.1 503 Service Unavailable",
+                                            &err_json,
+                                        )
+                                        .await;
+                                        return;
                                     }
                                     if !d.refresh_authority() || d.current_ring_version() != target_ep {
                                         write_http_json(&mut stream, "HTTP/1.1 503 Service Unavailable",
                                             &serde_json::json!({"status":"error","code":"unavailable","epoch":target_ep})).await;
                                         return;
                                     }
-                                    save_shared_http_endpoints(db_c.as_ref(), &eps_snap, true);
+                                    save_shared_http_endpoints_for_epoch(
+                                        db_c.as_ref(),
+                                        target_ep,
+                                        &eps_snap,
+                                        true,
+                                    );
                                     *whttp.write() = eps_snap;
+                                    hsync.store(target_ep, Ordering::Release);
                                     wgen.fetch_add(1, Ordering::AcqRel);
                                     write_http_json(
                                         &mut stream,
@@ -3549,6 +4318,7 @@ pub fn run_with_stop_signal(
                 let stop_rebind = Arc::clone(&http_stop);
                 rt.spawn(async move {
                     while !stop_rebind.load(Ordering::Acquire) {
+                        let healthy_now = w_rebind.has_healthy_grant();
                         let w_chk = Arc::clone(&w_rebind);
                         let h_chk = Arc::clone(&h_rebind);
                         let _ = tokio::task::spawn_blocking(move || {
@@ -3563,7 +4333,8 @@ pub fn run_with_stop_signal(
                             }
                         })
                         .await;
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        tokio::time::sleep(Duration::from_millis(if healthy_now { 100 } else { 40 }))
+                            .await;
                     }
                 });
             }
@@ -3602,18 +4373,7 @@ pub fn run_with_stop_signal(
                                 async {
                                     match (method.as_str(), path.as_str()) {
                                 ("GET", "/healthz") | ("GET", "/") => {
-                                    if !w.has_healthy_grant() {
-                                        let w_chk = Arc::clone(&w);
-                                        let h_chk = Arc::clone(&h);
-                                        let _ = tokio::task::spawn_blocking(move || {
-                                            if w_chk.prepare_rebind_if_epoch_advanced() {
-                                                if let Err(e) = h_chk.rebind_worker(&w_chk) {
-                                                    tracing::error!(%e, "health check rebind failed");
-                                                }
-                                            }
-                                        })
-                                        .await;
-                                    }
+                                    ensure_worker_epoch_ready(&w, &h).await;
                                     let healthy = w.has_healthy_grant();
                                     let status = if healthy {
                                         "HTTP/1.1 200 OK"
@@ -3655,6 +4415,18 @@ pub fn run_with_stop_signal(
                                 }
                                 ("POST", "/v1/search") | ("POST", "/v1/bin/search") => {
                                     let is_bin = path == "/v1/bin/search";
+                                    if w.authority().is_some() && w.grant_epoch() == 0 {
+                                        ensure_worker_epoch_ready(&w, &h).await;
+                                        if w.grant_epoch() == 0 {
+                                            write_http_json(
+                                                &mut stream,
+                                                "HTTP/1.1 503 Service Unavailable",
+                                                &serde_json::json!({"status": "error", "code": "unavailable", "worker": worker_index}),
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                    }
                                     if let Some(act) =
                                         hit_fault("worker.search.admission", worker_index as i64)
                                     {
@@ -3798,18 +4570,7 @@ pub fn run_with_stop_signal(
                                 }
                                 ("POST", "/v1/insert") | ("POST", "/v1/bin/insert") => {
                                     let is_bin = path == "/v1/bin/insert";
-                                    if !w.has_healthy_grant() {
-                                        let w_chk = Arc::clone(&w);
-                                        let h_chk = Arc::clone(&h);
-                                        let _ = tokio::task::spawn_blocking(move || {
-                                            if w_chk.prepare_rebind_if_epoch_advanced() {
-                                                if let Err(e) = h_chk.rebind_worker(&w_chk) {
-                                                    tracing::error!(%e, "insert rebind failed");
-                                                }
-                                            }
-                                        })
-                                        .await;
-                                    }
+                                    ensure_worker_epoch_ready(&w, &h).await;
                                     if !w.has_healthy_grant() {
                                         write_http_json(
                                             &mut stream,
@@ -3936,18 +4697,7 @@ pub fn run_with_stop_signal(
                                     }
                                 }
                                 ("POST", "/v1/delete") => {
-                                    if !w.has_healthy_grant() {
-                                        let w_chk = Arc::clone(&w);
-                                        let h_chk = Arc::clone(&h);
-                                        let _ = tokio::task::spawn_blocking(move || {
-                                            if w_chk.prepare_rebind_if_epoch_advanced() {
-                                                if let Err(e) = h_chk.rebind_worker(&w_chk) {
-                                                    tracing::error!(%e, "delete rebind failed");
-                                                }
-                                            }
-                                        })
-                                        .await;
-                                    }
+                                    ensure_worker_epoch_ready(&w, &h).await;
                                     if !w.has_healthy_grant() {
                                         write_http_json(
                                             &mut stream,

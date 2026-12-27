@@ -76,6 +76,8 @@ pub struct SharedKvState {
     advertise_pd: RwLock<String>,
     advertise_tikv: RwLock<String>,
     kv: RwLock<BTreeMap<Vec<u8>, Vec<u8>>>,
+    regions: RwLock<Vec<metapb::Region>>,
+    next_region_id: AtomicU64,
     data_dir: Option<PathBuf>,
     pd_quorum_lost: AtomicBool,
     fail_all_reads: AtomicBool,
@@ -110,6 +112,8 @@ impl SharedKvState {
             advertise_pd: RwLock::new(advertise_pd),
             advertise_tikv: RwLock::new(advertise_tikv),
             kv: RwLock::new(initial_kv),
+            regions: RwLock::new(vec![Self::region_meta()]),
+            next_region_id: AtomicU64::new(2),
             data_dir,
             pd_quorum_lost: AtomicBool::new(false),
             fail_all_reads: AtomicBool::new(false),
@@ -245,6 +249,17 @@ impl SharedKvState {
             ..Default::default()
         }
     }
+    fn region_for_key(&self, key: &[u8]) -> metapb::Region {
+        let g = self.regions.read();
+        for r in g.iter() {
+            let ge_start = r.start_key.is_empty() || key >= r.start_key.as_slice();
+            let lt_end = r.end_key.is_empty() || key < r.end_key.as_slice();
+            if ge_start && lt_end {
+                return r.clone();
+            }
+        }
+        Self::region_meta()
+    }
 }
 
 struct PdService {
@@ -284,19 +299,21 @@ impl Pd for PdService {
 
     async fn get_region(
         &self,
-        _req: Request<pdpb::GetRegionRequest>,
+        req: Request<pdpb::GetRegionRequest>,
     ) -> Result<Response<pdpb::GetRegionResponse>, Status> {
         self.state.maybe_delay().await;
         if self.state.pd_quorum_lost.load(Ordering::Acquire) {
             self.state.injected_faults.fetch_add(1, Ordering::Relaxed);
             return Err(Status::unavailable("simulated PD quorum loss"));
         }
+        let inner = req.into_inner();
+        let region = self.state.region_for_key(&inner.region_key);
         Ok(Response::new(pdpb::GetRegionResponse {
             header: Some(pdpb::ResponseHeader {
                 cluster_id: CLUSTER_ID,
                 error: None,
             }),
-            region: Some(SharedKvState::region_meta()),
+            region: Some(region),
             leader: Some(metapb::Peer {
                 id: 11,
                 store_id: 1,
@@ -685,6 +702,76 @@ impl Tikv for TikvService {
         _req: Request<kvrpcpb::RawCoprocessorRequest>,
     ) -> Result<Response<kvrpcpb::RawCoprocessorResponse>, Status> {
         Err(Status::unimplemented("raw_coprocessor not supported"))
+    }
+
+    async fn split_region(
+        &self,
+        req: Request<kvrpcpb::SplitRegionRequest>,
+    ) -> Result<Response<kvrpcpb::SplitRegionResponse>, Status> {
+        self.state.maybe_delay().await;
+        let inner = req.into_inner();
+        let mut keys = inner.split_keys;
+        if keys.is_empty() && !inner.split_key.is_empty() {
+            keys.push(inner.split_key);
+        }
+        keys.retain(|k| !k.is_empty());
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.is_empty() {
+            return Ok(Response::new(kvrpcpb::SplitRegionResponse::default()));
+        }
+
+        let mut g = self.state.regions.write();
+        let mut created = Vec::new();
+        for sk in keys {
+            let Some(pos) = g.iter().position(|r| {
+                (r.start_key.is_empty() || sk.as_slice() > r.start_key.as_slice())
+                    && (r.end_key.is_empty() || sk.as_slice() < r.end_key.as_slice())
+            }) else {
+                continue;
+            };
+            let orig = g[pos].clone();
+            let next_ver = orig
+                .region_epoch
+                .as_ref()
+                .map_or(1, |e| e.version.saturating_add(1));
+            let left = metapb::Region {
+                id: self.state.next_region_id.fetch_add(1, Ordering::Relaxed),
+                start_key: orig.start_key.clone(),
+                end_key: sk.clone(),
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: next_ver,
+                }),
+                peers: orig.peers.clone(),
+                ..Default::default()
+            };
+            let right = metapb::Region {
+                id: orig.id,
+                start_key: sk,
+                end_key: orig.end_key,
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: next_ver,
+                }),
+                peers: orig.peers,
+                ..Default::default()
+            };
+            g[pos] = left.clone();
+            g.insert(pos + 1, right.clone());
+            created = vec![left, right];
+        }
+        let regions_snap = if created.is_empty() {
+            g.clone()
+        } else {
+            g.clone()
+        };
+        Ok(Response::new(kvrpcpb::SplitRegionResponse {
+            region_error: None,
+            left: created.first().cloned(),
+            right: created.get(1).cloned(),
+            regions: regions_snap,
+        }))
     }
 
     type BatchCommandsStream = tokio_stream::wrappers::UnboundedReceiverStream<
