@@ -1,24 +1,24 @@
-## Same-Host Pre-PR (Base) vs Post-PR SIFT10M FILEIO Layer-1 & Layer-2 Evidence — `PASS` (perf gate: `hard`)
+## Same-Host Pre-PR (Base) vs Post-PR SIFT10M FILEIO Layer-1 & Layer-2 Evidence — `PASS` (perf gate: `warn`)
 
 | Profile | Metric | Base | Candidate (PR) | Delta / Ratio |
 | --- | --- | ---: | ---: | ---: |
-| `sift10m-fileio-layer1-matched` | Final Recall@5 | 0.9581 | 0.9583 | +0.0002 |
-| `sift10m-fileio-layer1-matched` | Search Mean Latency (ms) | 5.634 | 5.536 | 0.983x |
-| `sift10m-fileio-layer1-matched` | Search P50 Latency (ms) | 5.607 | 5.555 | 0.991x |
-| `sift10m-fileio-layer1-matched` | Search P95 Latency (ms) | 7.098 | 6.666 | 0.939x |
-| `sift10m-fileio-layer1-matched` | Search P99 Latency (ms) | 7.836 | 7.156 | 0.913x |
-| `sift10m-fileio-layer1-matched` | Latency Breakdown: Head / DiskRead / Comp (ms) | 2.00 / 3.23 / 0.36 | 1.78 / 3.35 / 0.35 | - |
-| `sift10m-fileio-layer1-matched` | Final QPS | 5602.8 | 5712.8 | 1.020x |
-| `sift10m-fileio-layer1-matched` | Insert (vec/s) | 3424.0 | 6000.9 | 1.753x |
-| `sift10m-fileio-layer1-matched` | De-noised 11-Phase Median (MeanLat / P95 / QPS) | - | - | 0.987x (0/11 slower) · 0.963x · 1.014x (0/11 lower) |
-| `sift10m-fileio-layer1-matched` | De-noised 10-Batch Median Insert | - | - | 1.278x (0/10 lower) |
-| `sift10m-fileio-layer2` | Final Recall@5 | 0.9517 | 0.9519 | +0.0003 |
-| `sift10m-fileio-layer2` | Search Mean Latency (ms) | 10.540 | 10.314 | 0.979x |
-| `sift10m-fileio-layer2` | Search P50 Latency (ms) | 10.569 | 10.376 | 0.982x |
-| `sift10m-fileio-layer2` | Search P95 Latency (ms) | 12.292 | 11.857 | 0.965x |
-| `sift10m-fileio-layer2` | Search P99 Latency (ms) | 13.166 | 12.545 | 0.953x |
-| `sift10m-fileio-layer2` | Latency Breakdown: Head / DiskRead / Comp (ms) | 1.97 / 7.56 / 0.87 | 1.72 / 7.68 / 0.76 | - |
-| `sift10m-fileio-layer2` | Final QPS | 3017.5 | 3065.8 | 1.016x |
-| `sift10m-fileio-layer2` | Insert (vec/s) | 1285.4 | 1688.8 | 1.314x |
-| `sift10m-fileio-layer2` | De-noised 11-Phase Median (MeanLat / P95 / QPS) | - | - | 0.978x (0/11 slower) · 0.951x · 1.016x (0/11 lower) |
-| `sift10m-fileio-layer2` | De-noised 10-Batch Median Insert | - | - | 1.106x (0/10 lower) |
+| `sift10m-fileio-layer1-matched` | Final Recall@5 | 0.9583 | 0.9583 | +0.0001 |
+| `sift10m-fileio-layer1-matched` | Search Mean Latency (ms) | 5.549 | 5.561 | 1.002x |
+| `sift10m-fileio-layer1-matched` | Search P50 Latency (ms) | 5.556 | 5.567 | 1.002x |
+| `sift10m-fileio-layer1-matched` | Search P95 Latency (ms) | 6.701 | 6.733 | 1.005x |
+| `sift10m-fileio-layer1-matched` | Search P99 Latency (ms) | 7.241 | 7.206 | 0.995x |
+| `sift10m-fileio-layer1-matched` | Latency Breakdown: Head / DiskRead / Comp (ms) | 1.77 / 3.38 / 0.34 | 1.79 / 3.36 / 0.35 | - |
+| `sift10m-fileio-layer1-matched` | Final QPS | 5711.9 | 5704.2 | 0.999x |
+| `sift10m-fileio-layer1-matched` | Insert (vec/s) | 5932.2 | 5954.1 | 1.004x |
+| `sift10m-fileio-layer1-matched` | De-noised 11-Phase Median (MeanLat / P95 / QPS) | - | - | 0.999x (0/11 slower) · 1.003x · 0.999x (0/11 lower) |
+| `sift10m-fileio-layer1-matched` | De-noised 10-Batch Median Insert | - | - | 1.002x (5/10 lower) |
+| `sift10m-fileio-layer2` | Final Recall@5 | 0.9520 | 0.9519 | -0.0001 |
+| `sift10m-fileio-layer2` | Search Mean Latency (ms) | 10.339 | 10.294 | 0.996x |
+| `sift10m-fileio-layer2` | Search P50 Latency (ms) | 10.384 | 10.359 | 0.998x |
+| `sift10m-fileio-layer2` | Search P95 Latency (ms) | 11.718 | 11.808 | 1.008x |
+| `sift10m-fileio-layer2` | Search P99 Latency (ms) | 12.372 | 12.445 | 1.006x |
+| `sift10m-fileio-layer2` | Latency Breakdown: Head / DiskRead / Comp (ms) | 1.68 / 7.77 / 0.74 | 1.77 / 7.58 / 0.79 | - |
+| `sift10m-fileio-layer2` | Final QPS | 3066.9 | 3034.8 | 0.990x |
+| `sift10m-fileio-layer2` | Insert (vec/s) | 1659.4 | 1644.6 | 0.991x |
+| `sift10m-fileio-layer2` | De-noised 11-Phase Median (MeanLat / P95 / QPS) | - | - | 1.000x (0/11 slower) · 1.004x · 0.999x (1/11 lower) |
+| `sift10m-fileio-layer2` | De-noised 10-Batch Median Insert | - | - | 0.988x (6/10 lower) |

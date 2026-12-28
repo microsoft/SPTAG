@@ -1,21 +1,22 @@
 {
   "schema_version": 2,
   "comparison_mode": "same-host-base-vs-pr",
-  "recorded_at_utc": "2026-12-20T14:48:09Z",
-  "base_commit": "1c0a3b69b6fd8c799c14ee52077ab1248f9f401c",
-  "base_source_tree_sha256": "1caf5c31ef09ef3969bd814e1a4ee3f8cf097ddf50e37575b988ee22ebd2a33a",
-  "base_binary_sha256": "f2a568d48cd92224aee1878995344b309b375cebdbeae4d6dde9465425193765",
-  "source_tree_sha256": "35adbfe0a1782ae9b31fd305cbf56338174e233b327799e0f77b0911e25ae41f",
+  "recorded_at_utc": "2026-12-28T11:49:46Z",
+  "base_commit": "a405288ce5ffbb9fbfd38d29746c4acc5d3793eb",
+  "base_source_tree_sha256": "35adbfe0a1782ae9b31fd305cbf56338174e233b327799e0f77b0911e25ae41f",
+  "base_binary_sha256": "f613a4324327af3ac33fd29940c7a9d502fc88eb37e18caaac8508208b4173b6",
+  "source_tree_sha256": "05a4f567685bc2b221fe3b4d81868a7d049e9dc52005b380a580cbe803144fe7",
   "engine_paths": [
     "AnnService",
     "Cargo.toml",
     "Cargo.lock",
+    "rust-toolchain.toml",
     "ThirdParty/kvproto",
     "CMakeLists.txt",
     "GPUSupport",
     "Wrappers"
   ],
-  "engine_file_count": 102,
+  "engine_file_count": 125,
   "profiles": [
     "sift10m-fileio-layer1-matched",
     "sift10m-fileio-layer2"
@@ -26,11 +27,12 @@
     "logical_cpus": 128,
     "ram_gib": 125.5
   },
-  "binary_sha256": "1ce66f740829d7a69059f8f2f053a8d36d0ebb283ef8d0fb99b874ac38f5bef6",
-  "count_checker_sha256": "13787c2195c8df8d3c6f7c66f2b68189fe463e4dff248d8854a5dc5bed7ae554",
+  "binary_sha256": "2fc2315f4574bffce82276ee5c27ec36468c8f11bcfc4a1e91c095670b2b423a",
+  "count_checker_sha256": "0737be457d2d7218cce234125b2b0c137bc48f3bcf269d5557fcfbfd0b953626",
   "input_checksums": {
     "native_base_sha256": "3f92342f582ebe3aa50751be105791e11894c4caac5b9d3321999457c56b054d",
     "native_queries_sha256": "eca755831fc9a8004e14886df48b81109a8ed3bfc6b632509c93c0460a30d552",
     "phase_truth_sha256": "2cfad2347ac180705e701d43e9fd5a46cbc9e4cd4bd2695b8fe4959dfc287c1b"
-  }
+  },
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.1\nLLVM version: 23.1.5"
 }

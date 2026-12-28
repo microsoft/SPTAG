@@ -3,6 +3,10 @@
 
 use crate::Core::SPANN::id_meta_allocator::IdMetaAllocator;
 use crate::Core::SPANN::extra_dynamic_searcher::ExtraDynamicSearcher;
+use crate::Core::SPANN::head_generation::{
+    install_head_snapshot as hg_install_snapshot, persist_head_suffix as hg_persist_suffix,
+    HeadGenTracker,
+};
 use crate::Core::SPANN::options::Options;
 use crate::Core::SPANN::stats::SearchStats;
 use crate::Core::SPANN::iextra_searcher::{IExtraSearcher, SpannParentOps};
@@ -56,6 +60,7 @@ pub struct SharedIndexState<T: VectorElement> {
     pub shared_db: RwLock<Option<Arc<dyn KeyValueIO>>>,
     pub extra_searchers: ReadMostly<Vec<Arc<dyn IExtraSearcher>>>,
     pub dynamic_searchers: ReadMostly<Vec<Option<Arc<ExtraDynamicSearcher<T>>>>>,
+    pub head_gen: Mutex<HeadGenTracker>,
     pub workspace_pool: WorkSpacePool<ExtraWorkSpace>,
     pub ready: AtomicBool,
 
@@ -121,6 +126,7 @@ impl<T: VectorElement> SharedIndexState<T> {
             shared_db: RwLock::new(None),
             extra_searchers: ReadMostly::new(Vec::new()),
             dynamic_searchers: ReadMostly::new(Vec::new()),
+            head_gen: Mutex::new(HeadGenTracker::default()),
             workspace_pool: WorkSpacePool::with_factory(0, ExtraWorkSpace::default),
             ready: AtomicBool::new(false),
             _marker: PhantomData,
@@ -194,13 +200,24 @@ impl<T: VectorElement> SharedIndexState<T> {
 
     /// Rebuilds `top_global_to_local_id` from `top_local_to_global_id` under writer lock.
     pub fn rebuild_top_global_to_local(&self, count: SizeType) {
+        use rayon::prelude::*;
         let _wg = self.top_local_to_global_write_lock.lock();
         self.top_global_to_local_id.clear();
         let rows = count.min(self.top_local_to_global_id.rows());
-        for i in 0..rows {
-            if let Some(gid) = self.top_local_to_global_id.with_row(i, |r| r[0]) {
-                if gid >= 0 {
-                    self.top_global_to_local_id.insert(gid, i);
+        if rows >= 65_536 {
+            (0..rows).into_par_iter().for_each(|i| {
+                if let Some(gid) = self.top_local_to_global_id.with_row(i, |r| r[0]) {
+                    if gid >= 0 {
+                        self.top_global_to_local_id.insert(gid, i);
+                    }
+                }
+            });
+        } else {
+            for i in 0..rows {
+                if let Some(gid) = self.top_local_to_global_id.with_row(i, |r| r[0]) {
+                    if gid >= 0 {
+                        self.top_global_to_local_id.insert(gid, i);
+                    }
                 }
             }
         }
@@ -297,6 +314,13 @@ impl<T: VectorElement> SharedIndexState<T> {
             let setup_latency_ms = setup_start.elapsed().as_secs_f64() * 1000.0;
 
             local_results.reset();
+            ex_ws.pending_head_candidates.clear();
+            ex_ws.prefetched_head_versions.clear();
+            if is_target_layer && storage == Storage::TIKVIO && !head_candidates.is_empty() {
+                ex_ws
+                    .pending_head_candidates
+                    .extend_from_slice(&head_candidates);
+            }
             let step_res = searcher.search_index(
                 ex_ws,
                 &mut local_results,
@@ -305,6 +329,7 @@ impl<T: VectorElement> SharedIndexState<T> {
                 None,
                 is_target_layer,
             );
+            ex_ws.pending_head_candidates.clear();
             if let Err(err) = step_res {
                 if let Some(rented) = owned_ws {
                     self.return_extra_workspace(rented);
@@ -349,15 +374,51 @@ impl<T: VectorElement> SharedIndexState<T> {
                     }
                 }
                 if !unchecked_heads.is_empty() {
-                    let head_ids: Vec<SizeType> = unchecked_heads.iter().map(|h| h.vid).collect();
-                    let alive_flags =
-                        searchers[to_layer].contain_samples(&head_ids, ex_ws.version_read_policy);
-                    for (head, &alive) in unchecked_heads.iter().zip(alive_flags.iter()) {
-                        if alive != 0 {
-                            query_add_point(&mut local_results, head.vid, head.dist);
+                    if storage == Storage::TIKVIO {
+                        let mut missing_heads: Vec<BasicResult> = Vec::new();
+                        for head in unchecked_heads {
+                            if let Some(&(_, ver)) = ex_ws
+                                .prefetched_head_versions
+                                .iter()
+                                .find(|&&(id, _)| id == head.vid)
+                            {
+                                if ver != crate::Core::VERSION_DELETED {
+                                    query_add_point(&mut local_results, head.vid, head.dist);
+                                }
+                            } else {
+                                missing_heads.push(head);
+                            }
+                        }
+                        if !missing_heads.is_empty() {
+                            let head_ids: Vec<SizeType> =
+                                missing_heads.iter().map(|h| h.vid).collect();
+                            let dynamic = self
+                                .dynamic_searchers
+                                .load()
+                                .get(to_layer)
+                                .and_then(Option::as_ref)
+                                .ok_or(ErrorCode::EmptyIndex)?;
+                            let alive_flags =
+                                dynamic.try_contain_samples(&head_ids, ex_ws.version_read_policy)?;
+                            for (head, &alive) in missing_heads.iter().zip(alive_flags.iter()) {
+                                if alive != 0 {
+                                    query_add_point(&mut local_results, head.vid, head.dist);
+                                }
+                            }
+                        }
+                    } else {
+                        let head_ids: Vec<SizeType> =
+                            unchecked_heads.iter().map(|h| h.vid).collect();
+                        let alive_flags =
+                            searchers[to_layer].contain_samples(&head_ids, ex_ws.version_read_policy);
+                        for (head, &alive) in unchecked_heads.iter().zip(alive_flags.iter()) {
+                            if alive != 0 {
+                                query_add_point(&mut local_results, head.vid, head.dist);
+                            }
                         }
                     }
                 }
+                ex_ws.prefetched_head_versions.clear();
             }
         }
 
@@ -391,15 +452,44 @@ impl<T: VectorElement> SharedIndexState<T> {
     }
 
     /// Builds one socket-local `HeadIndex` replica per online NUMA node (`MPOL_PREFERRED` + `MADV_HUGEPAGE`)
-    /// when multi-socket topology and ample free system memory are detected.
+    /// when multi-socket topology, multi-node CPU affinity, and ample free system memory are detected.
     pub fn refresh_numa_top_replicas(&self) {
         let Some(primary) = self.top_index.load().clone() else {
             self.numa_top_replicas.store(Vec::new());
             return;
         };
         let topo = crate::Core::Common::numa_utils::NumaTopology::get();
+        let multi_socket_allowed = {
+            #[cfg(target_os = "linux")]
+            {
+                let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+                if unsafe {
+                    libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut mask)
+                } == 0
+                {
+                    let max_cpus = std::mem::size_of::<libc::cpu_set_t>() * 8;
+                    let active_nodes = topo
+                        .nodes()
+                        .iter()
+                        .filter(|n| {
+                            n.cpus
+                                .iter()
+                                .any(|&c| c < max_cpus && unsafe { libc::CPU_ISSET(c, &mask) })
+                        })
+                        .count();
+                    active_nodes >= 2
+                } else {
+                    topo.is_multi_node()
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                topo.is_multi_node()
+            }
+        };
         let mem_bytes = primary.estimated_memory_bytes();
         if !topo.is_multi_node()
+            || !multi_socket_allowed
             || mem_bytes < 16 * 1024 * 1024
             || !crate::Core::Common::numa_utils::should_replicate_head_across_numa(
                 mem_bytes,
@@ -1005,15 +1095,15 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
         if local_id < 0 {
             return None;
         }
-        let top = self.top_index.read().clone()?;
-        top.get_sample_bytes(local_id)
+        let top_guard = self.top_index.load();
+        top_guard.as_ref()?.get_sample_bytes(local_id)
     }
 
     fn contain_sample_in_layer(&self, vid: SizeType, layer: usize) -> bool {
         if vid < 0 {
             return false;
         }
-        let searchers = self.extra_searchers.read();
+        let searchers = self.extra_searchers.load();
         if layer < searchers.len() {
             return searchers[layer].contain_sample(vid);
         }
@@ -1022,7 +1112,7 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
             return false;
         };
         self.top_index
-            .read()
+            .load()
             .as_ref()
             .is_some_and(|top| top.contain_sample(local_id))
     }
@@ -1105,12 +1195,8 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
             .top_index
             .load()
             .as_ref()
+            .cloned()
             .ok_or(ErrorCode::EmptyIndex)?;
-
-        if let Some(local_id) = self.top_global_to_local_id.get(&vid).map(|v| *v) {
-            let _ = top.reset_index_by_id(local_id);
-            return Ok(());
-        }
 
         let converted_buf: Vec<u8>;
         let (head_bytes, stored_dim): (&[u8], DimensionType) = if top.get_quantizer().is_some() {
@@ -1120,9 +1206,20 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
                 .as_ref()
                 .map(|q| q.num_subvectors())
                 .unwrap_or(dim);
+            let expected_bytes = sub.max(1) as usize;
+            if vector_bytes.len() != expected_bytes {
+                return Err(ErrorCode::DimensionSizeMismatch);
+            }
             (vector_bytes, sub)
         } else if let Some(q) = self.quantizer.load().as_ref() {
             let feat_dim = top.get_feature_dim().max(dim).max(1) as usize;
+            let elem_sz = match top.get_vector_value_type() {
+                VectorValueType::Float => 4usize,
+                VectorValueType::Int16 => 2usize,
+                VectorValueType::Int8 | VectorValueType::UInt8 => 1usize,
+                VectorValueType::Undefined => 0usize,
+            };
+            let expected_raw_bytes = feat_dim * elem_sz;
             if vector_bytes.len() == q.num_subvectors().max(1) as usize {
                 let mut rec_f32 = vec![0.0_f32; feat_dim];
                 q.reconstruct_vector(vector_bytes, bytemuck::cast_slice_mut(&mut rec_f32));
@@ -1148,19 +1245,27 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
                     _ => bytemuck::cast_slice(&rec_f32).to_vec(),
                 };
                 (&converted_buf, feat_dim as DimensionType)
-            } else {
+            } else if expected_raw_bytes > 0 && vector_bytes.len() == expected_raw_bytes {
                 (vector_bytes, feat_dim as DimensionType)
+            } else {
+                return Err(ErrorCode::DimensionSizeMismatch);
             }
         } else {
+            let expected_bytes = self.stored_vector_bytes();
+            if expected_bytes > 0 && vector_bytes.len() != expected_bytes {
+                return Err(ErrorCode::DimensionSizeMismatch);
+            }
             (vector_bytes, dim)
         };
         let (begin, end, replica_ranges) = {
             let _wg = self.top_local_to_global_write_lock.lock();
             if let Some(local_id) = self.top_global_to_local_id.get(&vid).map(|v| *v) {
-                let _ = top.reset_index_by_id(local_id);
-                let reps = self.numa_top_replicas.load();
-                for rep in reps.iter().skip(1) {
-                    let _ = rep.reset_index_by_id(local_id);
+                if !top.contain_sample(local_id) {
+                    top.reset_index_by_id(local_id)?;
+                    let reps = self.numa_top_replicas.load();
+                    for rep in reps.iter().skip(1) {
+                        let _ = rep.reset_index_by_id(local_id);
+                    }
                 }
                 return Ok(());
             }
@@ -1233,6 +1338,10 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
         res
     }
 
+    fn has_disk_layer(&self, layer: usize) -> bool {
+        layer < self.extra_searchers.load().len()
+    }
+
     fn search_head_index(
         &self,
         query: &mut QueryResult,
@@ -1250,6 +1359,61 @@ impl<T: VectorElement> SpannParentOps for SharedIndexState<T> {
         max_check: i32,
     ) -> SptagResult<()> {
         self.search_head_index_internal_mc(query, to_layer, ws, max_check)
+    }
+
+    fn loaded_head_cut(&self) -> crate::Core::SPANN::Distributed::HeadSyncCursors {
+        self.head_gen.lock().loaded_cut.clone()
+    }
+
+    fn install_head_snapshot(
+        &self,
+        entries: &[crate::Core::SPANN::Distributed::VersionedHeadSyncEntry],
+        cut: &crate::Core::SPANN::Distributed::HeadSyncCursors,
+        _version: u64,
+        checkpoint_only: bool,
+    ) -> bool {
+        let mut hg = self.head_gen.lock();
+        let opts = self.options.read().clone();
+        let Some(cur_top) = self.top_index.load().clone() else {
+            return false;
+        };
+        let cur_l2g = self.snapshot_top_local_to_global_slots();
+        let quantizer = self.quantizer.load().clone();
+        let stored_dim = if let Some(ref q) = quantizer {
+            q.num_subvectors()
+        } else {
+            opts.dim
+        };
+        let stored_bytes = self.stored_vector_bytes();
+        let Some((staged_top, new_l2g)) = hg_install_snapshot(
+            &opts,
+            &cur_top,
+            &cur_l2g,
+            &mut hg,
+            entries,
+            cut,
+            stored_dim,
+            stored_bytes,
+            checkpoint_only,
+            quantizer.as_ref(),
+        ) else {
+            return false;
+        };
+        if !checkpoint_only {
+            self.replace_top_local_to_global_slots(&new_l2g);
+            self.numa_top_replicas.store(Vec::new());
+            self.top_index.store(Some(staged_top));
+        }
+        true
+    }
+
+    fn persist_head_suffix(
+        &self,
+        entries: &[crate::Core::SPANN::Distributed::VersionedHeadSyncEntry],
+        count: usize,
+    ) -> bool {
+        let mut hg = self.head_gen.lock();
+        hg_persist_suffix(&mut hg, entries, count)
     }
 }
 
@@ -1457,6 +1621,11 @@ impl<T: VectorElement> SpannParentOps for WeakParentOps<T> {
             .delete_in_layer(vid, layer)
     }
 
+    fn has_disk_layer(&self, layer: usize) -> bool {
+        self.upgrade()
+            .is_some_and(|s| s.has_disk_layer(layer))
+    }
+
     fn search_head_index(
         &self,
         query: &mut QueryResult,
@@ -1478,5 +1647,32 @@ impl<T: VectorElement> SpannParentOps for WeakParentOps<T> {
         self.upgrade()
             .ok_or(ErrorCode::EmptyIndex)?
             .search_head_index_with_max_check(query, to_layer, ws, max_check)
+    }
+
+    fn loaded_head_cut(&self) -> crate::Core::SPANN::Distributed::HeadSyncCursors {
+        self.upgrade()
+            .map(|s| s.loaded_head_cut())
+            .unwrap_or_default()
+    }
+
+    fn install_head_snapshot(
+        &self,
+        entries: &[crate::Core::SPANN::Distributed::VersionedHeadSyncEntry],
+        cut: &crate::Core::SPANN::Distributed::HeadSyncCursors,
+        version: u64,
+        checkpoint_only: bool,
+    ) -> bool {
+        self.upgrade().is_some_and(|s| {
+            s.install_head_snapshot(entries, cut, version, checkpoint_only)
+        })
+    }
+
+    fn persist_head_suffix(
+        &self,
+        entries: &[crate::Core::SPANN::Distributed::VersionedHeadSyncEntry],
+        count: usize,
+    ) -> bool {
+        self.upgrade()
+            .is_some_and(|s| s.persist_head_suffix(entries, count))
     }
 }

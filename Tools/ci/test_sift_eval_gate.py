@@ -313,6 +313,7 @@ SiftLifecycleTest
                     "linux-baseline": "success",
                     "linux-asan": "success",
                     "linux-feature-matrix": "failure",
+                    "linux-distributed-containers": "success",
                     "sift10m-perf-evidence-gate": "success",
                 }),
                 "--reports-dir", str(reports_dir),
@@ -337,6 +338,7 @@ SiftLifecycleTest
                         "linux-baseline": "success",
                         "linux-asan": "success",
                         "linux-feature-matrix": "success",
+                        "linux-distributed-containers": "success",
                         "sift10m-perf-evidence-gate": "success",
                     }),
                     "--reports-dir", str(reports_dir),
@@ -368,6 +370,7 @@ SiftLifecycleTest
                     "linux-baseline": "success",
                     "linux-asan": "success",
                     "linux-feature-matrix": "success",
+                    "linux-distributed-containers": "success",
                     "sift10m-perf-evidence-gate": "success",
                 }),
                 "--reports-dir", str(reports_dir),
@@ -395,6 +398,21 @@ SiftLifecycleTest
             called_cmd = sub_mock.call_args[0][0]
             self.assertEqual(called_cmd, ["/usr/bin/copilot", "-s", "--no-ask-user"])
             self.assertNotIn("COPILOT_GITHUB_TOKEN", sub_mock.call_args[1]["env"])
+
+            # 5. Sensitive CI policy diffs are collected from trusted base/head checkouts
+            base_co = root / "base-policy"
+            head_co = root / "pr-src"
+            (base_co / "Tools/ci").mkdir(parents=True)
+            (head_co / "Tools/ci").mkdir(parents=True)
+            (base_co / "Tools/ci/gate-policy.json").write_text('{"required_jobs": ["linux-baseline"]}\n')
+            (head_co / "Tools/ci/gate-policy.json").write_text(
+                '{"required_jobs": ["linux-baseline", "linux-distributed-containers"]}\n'
+            )
+            diffs = ai_merge_gate.collect_sensitive_policy_diffs(
+                ["Tools/ci/gate-policy.json"], base_dir=base_co, head_dir=head_co
+            )
+            self.assertIn("Tools/ci/gate-policy.json", diffs)
+            self.assertIn("linux-distributed-containers", diffs["Tools/ci/gate-policy.json"])
 
     def test_sift10m_ini_matches_published_evaluation_templates_exactly(self):
         profiles = gate.load_profiles()
@@ -507,6 +525,11 @@ SiftLifecycleTest
             self.assertEqual(paired["num_query_phases"], 11)
             self.assertEqual(paired["num_insert_batches"], 10)
             self.assertAlmostEqual(paired["phase_median_mean_latency_ratio"], 1.0)
+
+            pin = fake_repo / "rust-toolchain.toml"
+            pin.write_text('[toolchain]\nchannel = "1.100.1"\n', encoding="utf-8")
+            self.assertNotEqual(gate.compute_source_tree_sha256(fake_repo)[0], src_sha)
+            pin.unlink()
 
             # 2. Editing even 1 byte of AnnService/ without re-running SIFT10M fails immediately!
             cpp_file.write_text("int x = 2;\n", encoding="utf-8")

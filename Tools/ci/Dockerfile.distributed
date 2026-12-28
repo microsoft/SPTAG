@@ -1,0 +1,15 @@
+# Lightweight Ubuntu 24.04 runtime container for SPTAG Distributed SPFresh multi-container CI & deployment.
+# Expects `target/release/distributed` built on Ubuntu 24.04 host (zero redundant Cargo compilation per container).
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libstdc++6 \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /var/lib/sptag
+
+COPY target/release/distributed /usr/local/bin/distributed
+RUN chmod +x /usr/local/bin/distributed
+
+ENTRYPOINT ["/usr/local/bin/distributed"]

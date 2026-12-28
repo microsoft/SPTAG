@@ -1,0 +1,162 @@
+name: sptag-dist-ci
+
+services:
+  kv-store:
+    image: ${SPTAG_DIST_IMAGE:-sptag-distributed:ci}
+    command:
+      - kv-server
+      - --pd-listen=0.0.0.0:2379
+      - --tikv-listen=0.0.0.0:20160
+      - --advertise-pd=kv-store:2379
+      - --advertise-tikv=kv-store:20160
+      - --http-addr=0.0.0.0:9109
+      - --data-dir=/var/lib/sptag/kv
+    ports:
+      - "${KV_HTTP_PORT:-19109}:9109"
+    networks:
+      - sptag_dist_net
+
+  bootstrap:
+    image: ${SPTAG_DIST_IMAGE:-sptag-distributed:ci}
+    depends_on:
+      - kv-store
+    entrypoint: ["/bin/bash", "-lc"]
+    command:
+      - |
+        set -euo pipefail
+        for i in $$(seq 1 40); do
+          /usr/local/bin/distributed build-cold --index-dir /tmp/cold_base --pd kv-store:2379 --prefix dist_ci --shards 4 --initial-vectors 180 --dim 16 --posting-vector-limit 18 --publish-spb1 && break
+          sleep 0.25
+        done
+        /usr/local/bin/distributed lease --pd kv-store:2379 --prefix dist_ci --lease-ttl-ms 2000 --guard-band-ms 400 bootstrap --slots "worker-0:19001,worker-1:19001,worker-2:19001" --vnodes 64
+    networks:
+      - sptag_dist_net
+
+  dispatcher:
+    image: ${SPTAG_DIST_IMAGE:-sptag-distributed:ci}
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    command:
+      - dispatcher
+      - --listen=0.0.0.0:19000
+      - --workers=worker-0:19001,worker-1:19001,worker-2:19001
+      - --worker-http-endpoints=worker-0:9101,worker-1:9101,worker-2:9101
+      - --pd=kv-store:2379
+      - --prefix=dist_ci
+      - --vnodes=64
+      - --lease-ttl-ms=2000
+      - --guard-band-ms=400
+      - --heartbeat-ms=200
+      - --request-timeout-ms=5000
+      - --http-addr=0.0.0.0:9100
+    ports:
+      - "${DISP_HTTP_PORT:-19100}:9100"
+    networks:
+      - sptag_dist_net
+
+  worker-0:
+    image: ${SPTAG_DIST_IMAGE:-sptag-distributed:ci}
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    command:
+      - worker
+      - --worker-index=0
+      - --dispatcher=dispatcher:19000
+      - --workers=worker-0:19001,worker-1:19001,worker-2:19001
+      - --pd=kv-store:2379
+      - --prefix=dist_ci
+      - --open-base-dir=/var/lib/sptag/w0
+      - --vnodes=64
+      - --lease-ttl-ms=2000
+      - --renew-interval-ms=300
+      - --guard-band-ms=400
+      - --max-write-rpc-ms=800
+      - --max-concurrent-queries=4
+      - --http-addr=0.0.0.0:9101
+      - --enable-fault-injection
+    ports:
+      - "${W0_HTTP_PORT:-19101}:9101"
+    networks:
+      - sptag_dist_net
+
+  worker-1:
+    image: ${SPTAG_DIST_IMAGE:-sptag-distributed:ci}
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    command:
+      - worker
+      - --worker-index=1
+      - --dispatcher=dispatcher:19000
+      - --workers=worker-0:19001,worker-1:19001,worker-2:19001
+      - --pd=kv-store:2379
+      - --prefix=dist_ci
+      - --open-base-dir=/var/lib/sptag/w1
+      - --vnodes=64
+      - --lease-ttl-ms=2000
+      - --renew-interval-ms=300
+      - --guard-band-ms=400
+      - --max-write-rpc-ms=800
+      - --max-concurrent-queries=4
+      - --http-addr=0.0.0.0:9101
+      - --enable-fault-injection
+    ports:
+      - "${W1_HTTP_PORT:-19102}:9101"
+    networks:
+      - sptag_dist_net
+
+  worker-2:
+    image: ${SPTAG_DIST_IMAGE:-sptag-distributed:ci}
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    command:
+      - worker
+      - --worker-index=2
+      - --dispatcher=dispatcher:19000
+      - --workers=worker-0:19001,worker-1:19001,worker-2:19001
+      - --pd=kv-store:2379
+      - --prefix=dist_ci
+      - --open-base-dir=/var/lib/sptag/w2
+      - --vnodes=64
+      - --lease-ttl-ms=2000
+      - --renew-interval-ms=300
+      - --guard-band-ms=400
+      - --max-write-rpc-ms=800
+      - --max-concurrent-queries=4
+      - --http-addr=0.0.0.0:9101
+      - --enable-fault-injection
+    ports:
+      - "${W2_HTTP_PORT:-19103}:9101"
+    networks:
+      - sptag_dist_net
+
+  worker-3:
+    image: ${SPTAG_DIST_IMAGE:-sptag-distributed:ci}
+    profiles: ["scaleout"]
+    command:
+      - worker
+      - --worker-index=3
+      - --dispatcher=dispatcher:19000
+      - --workers=worker-0:19001,,,worker-3:19001
+      - --pd=kv-store:2379
+      - --prefix=dist_ci
+      - --open-base-dir=/var/lib/sptag/w3
+      - --vnodes=64
+      - --lease-ttl-ms=2000
+      - --renew-interval-ms=300
+      - --guard-band-ms=400
+      - --max-write-rpc-ms=800
+      - --max-concurrent-queries=4
+      - --http-addr=0.0.0.0:9101
+      - --enable-fault-injection
+    ports:
+      - "${W3_HTTP_PORT:-19104}:9101"
+    networks:
+      - sptag_dist_net
+
+networks:
+  sptag_dist_net:
+    driver: bridge

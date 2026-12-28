@@ -1,0 +1,73 @@
+{
+  "kind": "custom-command",
+  "description": "SIFT10M (10,000,000 x 128D UInt8 L2) Distributed SPFresh 1-Worker -> Multi-Worker Online Scale-Out, Search QPS & Insert Scaling, and Recall@5 Gate",
+  "suites": ["sift10m-distributed"],
+  "min_free_gib": 80,
+  "command": [
+    "python3",
+    "{repo_root}/Tools/ci/run_sift10m_distributed_scaling.py",
+    "--bin-dir", "{bin_dir}",
+    "--sift-data-dir", "{sift_data_dir}",
+    "--cache-dir", "{cache_dir}",
+    "--work-dir", "{work_dir}/run",
+    "--metrics-json", "{metrics_json}"
+  ],
+  "rules": [
+    {
+      "metric": "recall_1w_at_5",
+      "op": ">=",
+      "value": 0.950,
+      "severity": "block",
+      "description": "SIFT10M 1-Worker distributed Recall@5 fell below 0.950"
+    },
+    {
+      "metric": "recall_nw_at_5",
+      "op": ">=",
+      "value": 0.950,
+      "severity": "block",
+      "description": "SIFT10M Multi-Worker post-100K-insert distributed Recall@5 fell below 0.950"
+    },
+    {
+      "metric": "min_per_worker_recall_at_5",
+      "op": ">=",
+      "value": 0.948,
+      "severity": "block",
+      "description": "Individual worker Recall@5 (allow_failover=false) degraded after online scale-out + 100K dynamic inserts"
+    },
+    {
+      "metric": "final_total_samples",
+      "op": ">=",
+      "value": 10000000,
+      "severity": "block",
+      "description": "Final distributed SIFT10M vector count did not reach 10,000,000"
+    },
+    {
+      "metric": "head_divergence",
+      "op": "<=",
+      "value": 0,
+      "severity": "block",
+      "description": "HeadSync topology diverged across distributed workers after SIFT10M splits"
+    },
+    {
+      "metric": "max_store_leader_skew",
+      "op": "<=",
+      "value": 4,
+      "severity": "block",
+      "description": "Pre-split RawKV Raft Region leaders were not evenly balanced across TiKV stores"
+    },
+    {
+      "metric": "search_qps_scaling_ratio",
+      "op": ">=",
+      "value": 1.50,
+      "severity": "block",
+      "description": "SIFT10M distributed Search QPS failed to scale across 2x workers (expected >= 1.50x)"
+    },
+    {
+      "metric": "insert_vps_scaling_ratio",
+      "op": ">=",
+      "value": 1.15,
+      "severity": "perf",
+      "description": "SIFT10M distributed Insert throughput failed to scale positively across 2x workers"
+    }
+  ]
+}

@@ -247,6 +247,38 @@ impl KeyValueIO for MemoryKV {
         })
     }
 
+    fn compare_and_swap_posting(
+        &self,
+        key: SizeType,
+        value: &[u8],
+        previous_not_exist: bool,
+        previous_value: &[u8],
+        _timeout: Duration,
+    ) -> SptagResult<CasResult> {
+        self.check_available()?;
+        let mut g = self.int_map.write();
+        let (actual_not_exist, actual_value) = match g.get(&key) {
+            Some(cur) => (false, cur.clone()),
+            None => (true, Vec::new()),
+        };
+
+        let matched = if previous_not_exist {
+            actual_not_exist
+        } else {
+            !actual_not_exist && actual_value.as_slice() == previous_value
+        };
+
+        if matched {
+            g.insert(key, value.to_vec());
+        }
+
+        Ok(CasResult {
+            swapped: matched,
+            actual_not_exist,
+            actual_value,
+        })
+    }
+
     fn merge(&self, key: SizeType, value: &[u8], _timeout: Duration) -> SptagResult<usize> {
         self.check_available()?;
         let mut g = self.int_map.write();
@@ -274,6 +306,36 @@ impl KeyValueIO for MemoryKV {
         self.check_available()?;
         self.str_map.write().remove(key);
         Ok(())
+    }
+
+    fn multi_delete_str(&self, keys: &[String], _timeout: Duration) -> SptagResult<()> {
+        self.check_available()?;
+        let mut g = self.str_map.write();
+        for k in keys {
+            g.remove(k);
+        }
+        Ok(())
+    }
+
+    fn scan_prefix(
+        &self,
+        prefix: &str,
+        limit: usize,
+        _timeout: Duration,
+    ) -> SptagResult<Vec<(String, Vec<u8>)>> {
+        self.check_available()?;
+        let g = self.str_map.read();
+        let mut out = Vec::new();
+        for (k, v) in g.range(prefix.to_string()..) {
+            if !k.starts_with(prefix) {
+                break;
+            }
+            out.push((k.clone(), v.clone()));
+            if limit > 0 && out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     fn delete_range(&self, start: SizeType, end: SizeType) -> SptagResult<()> {

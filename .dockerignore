@@ -3,6 +3,11 @@
 .vscode
 build
 build-*
+target/*
+!target/release
+target/release/*
+!target/release/distributed
+.ci-local-out
 Release
 Debug
 **/_build

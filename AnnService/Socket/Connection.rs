@@ -8,12 +8,12 @@ use crate::Socket::packet::{
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use crate::Core::{ErrorCode, SptagResult};
-use std::net::{SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream as StdTcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::{mpsc, watch};
 
@@ -52,6 +52,45 @@ impl Drop for RuntimeOwner {
             }
         }
     }
+}
+
+fn is_fenced_append_packet(body: &[u8]) -> bool {
+    let id_sz = std::mem::size_of::<crate::Core::SizeType>();
+    let hv_off = 4 + id_sz;
+    if body.len() < hv_off + 4 {
+        return false;
+    }
+    let hv_len = u32::from_le_bytes([
+        body[hv_off],
+        body[hv_off + 1],
+        body[hv_off + 2],
+        body[hv_off + 3],
+    ]) as usize;
+    let post_len_off = hv_off + 4 + hv_len + 4;
+    if body.len() < post_len_off + 4 {
+        return false;
+    }
+    let post_len = u32::from_le_bytes([
+        body[post_len_off],
+        body[post_len_off + 1],
+        body[post_len_off + 2],
+        body[post_len_off + 3],
+    ]) as usize;
+    let tok_off = post_len_off + 4 + post_len + 4;
+    if body.len() < tok_off + 8 {
+        return false;
+    }
+    let tok = u64::from_le_bytes([
+        body[tok_off],
+        body[tok_off + 1],
+        body[tok_off + 2],
+        body[tok_off + 3],
+        body[tok_off + 4],
+        body[tok_off + 5],
+        body[tok_off + 6],
+        body[tok_off + 7],
+    ]);
+    tok != 0
 }
 
 struct WriteCommand {
@@ -316,6 +355,10 @@ impl Connection {
         mut stop_rx: watch::Receiver<bool>,
     ) {
         let mut header_buf = [0u8; PACKET_HEADER_BUFFER_SIZE];
+        let req_sem = Arc::new(tokio::sync::Semaphore::new(256));
+        let append_sem = Arc::new(tokio::sync::Semaphore::new(128));
+        let mut headsync_tx: Option<mpsc::UnboundedSender<(Arc<dyn Fn(ConnectionID, Packet) + Send + Sync>, Packet)>> = None;
+
         loop {
             let read_hdr = tokio::select! {
                 biased;
@@ -366,8 +409,9 @@ impl Connection {
             }
 
             let packet = Packet { header, body };
+            let pt = packet.header.packet_type;
             let mut found_handler = true;
-            match packet.header.packet_type {
+            match pt {
                 PacketType::HeartbeatRequest => conn.handle_heartbeat_request(&packet),
                 PacketType::HeartbeatResponse => {}
                 PacketType::RegisterRequest => conn.handle_register_request(&packet),
@@ -377,8 +421,68 @@ impl Connection {
                 }
             }
 
-            if let Some(handler) = conn.handler_map.get(&packet.header.packet_type) {
-                handler(conn.connection_id, packet);
+            if let Some(handler) = conn.handler_map.get(&pt).cloned() {
+                let cid = conn.connection_id;
+                let run_inline = pt.is_response_packet()
+                    || matches!(
+                        pt,
+                        PacketType::HeartbeatRequest
+                            | PacketType::RegisterRequest
+                            | PacketType::NodeRegisterRequest
+                            | PacketType::RingUpdate
+                            | PacketType::RingUpdateACK
+                            | PacketType::RemoteLockRequest
+                    );
+                if run_inline {
+                    handler(cid, packet);
+                } else if pt == PacketType::HeadSyncRequest {
+                    let tx = headsync_tx.get_or_insert_with(|| {
+                        let (tx, mut rx) = mpsc::unbounded_channel::<(
+                            Arc<dyn Fn(ConnectionID, Packet) + Send + Sync>,
+                            Packet,
+                        )>();
+                        let rt = conn.rt_handle.clone();
+                        conn.rt_handle.spawn(async move {
+                            while let Some((h, pkt)) = rx.recv().await {
+                                let _ = rt.spawn_blocking(move || h(cid, pkt)).await;
+                            }
+                        });
+                        tx
+                    });
+                    let _ = tx.send((handler, packet));
+                } else if pt == PacketType::AppendRequest && is_fenced_append_packet(&packet.body) {
+                    conn.rt_handle.spawn_blocking(move || {
+                        handler(cid, packet);
+                    });
+                } else {
+                    let sem = if pt == PacketType::AppendRequest {
+                        &append_sem
+                    } else {
+                        &req_sem
+                    };
+                    match Arc::clone(sem).try_acquire_owned() {
+                        Ok(permit) => {
+                            conn.rt_handle.spawn_blocking(move || {
+                                let _p = permit;
+                                handler(cid, packet);
+                            });
+                        }
+                        Err(_) => {
+                            let sem_c = Arc::clone(sem);
+                            let rt = conn.rt_handle.clone();
+                            conn.rt_handle.spawn(async move {
+                                if let Ok(permit) = sem_c.acquire_owned().await {
+                                    let _ = rt
+                                        .spawn_blocking(move || {
+                                            let _p = permit;
+                                            handler(cid, packet);
+                                        })
+                                        .await;
+                                }
+                            });
+                        }
+                    }
+                }
             } else if !found_handler {
                 conn.handle_no_handler_response(&packet);
             }
@@ -500,17 +604,21 @@ impl SocketServer {
             .next()
             .ok_or(ErrorCode::SocketFailedResolveEndPoint)?;
 
-        let std_listener = StdTcpListener::bind(bind_addr).map_err(|_| ErrorCode::Fail)?;
-        std_listener
-            .set_nonblocking(true)
-            .map_err(|_| ErrorCode::Fail)?;
-        let local_addr = std_listener.local_addr().map_err(|_| ErrorCode::Fail)?;
-
         let rt_owner = RuntimeOwner::new(thread_num.max(1), "sptag-srv-io")?;
         let handle = rt_owner.handle().clone();
-        let listener = {
+        let (listener, local_addr) = {
             let _guard = handle.enter();
-            TcpListener::from_std(std_listener).map_err(|_| ErrorCode::Fail)?
+            let socket = if bind_addr.is_ipv4() {
+                tokio::net::TcpSocket::new_v4().map_err(|_| ErrorCode::Fail)?
+            } else {
+                tokio::net::TcpSocket::new_v6().map_err(|_| ErrorCode::Fail)?
+            };
+            #[cfg(unix)]
+            let _ = socket.set_reuseaddr(true);
+            socket.bind(bind_addr).map_err(|_| ErrorCode::Fail)?;
+            let lis = socket.listen(4096).map_err(|_| ErrorCode::Fail)?;
+            let laddr = lis.local_addr().map_err(|_| ErrorCode::Fail)?;
+            (lis, laddr)
         };
 
         let connection_manager = Arc::new(ConnectionManager::new());

@@ -13,6 +13,12 @@ latency without manual line-by-line policing.
 
 ## 1. Pipeline Overview (Two-Tier Gates + AI Auto-Merge)
 
+Release jobs, local Cargo builds and both sides of the SIFT comparison use
+Rust **1.100.1** from [rust-toolchain.toml](../rust-toolchain.toml). Run
+`rustup show active-toolchain` from the checkout to confirm the selection.
+Keep the Cargo minimum and release Docker image aligned with this pin.
+ASAN explicitly uses `cargo +nightly` because it requires `-Zbuild-std`.
+
 On every push and pull request, [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
 runs the following pipeline automatically:
 
@@ -20,8 +26,9 @@ runs the following pipeline automatically:
 | --- | --- | --- | --- |
 | **Tier 1: Correctness** | `documentation` | GitHub Cloud | Markdown link/heading/fence checks (`Tools/check-docs.mjs`), shell syntax, offline SHA256 & metric verification of published SIFT10M/1M reports, and CI unit tests |
 | **Tier 1: Correctness** | `linux-baseline` | GitHub Cloud | Release Cargo build (`-D warnings`), CLI cross-process reload (`Tools/quickstart.mjs`), `exact_truth` tie-breaking, **auto-discovered Rust unit suites**, `DedupCandidateTest`, and the **SPANN `FILEIO` dynamic `SPFreshTest` suite** |
-| **Tier 1: Correctness** | `linux-asan` | GitHub Cloud | Rust Nightly AddressSanitizer (`-Zsanitizer=address`) across concurrent maps, workspaces, and SPANN dynamic visibility suites |
-| **Tier 1: Correctness** | `linux-feature-matrix` | GitHub Cloud | Parallel verification for `tikv-mock` (`TiKVIOTest` + `SPFreshTest`) and `rabitq` (`RaBitQQuantizerTest` + `ReconstructIndexSimilarityTest`) |
+| **Tier 1: Correctness** | `linux-asan` | GitHub Cloud | Rust Nightly AddressSanitizer (`-Zsanitizer=address`) across concurrent maps, workspaces, SPANN dynamic visibility, and `DistributedTest` suites |
+| **Tier 1: Correctness** | `linux-feature-matrix` | GitHub Cloud | Parallel verification for `tikv-mock` (`TiKVIOTest` + `SPFreshTest`), `rabitq` (`RaBitQQuantizerTest` + `ReconstructIndexSimilarityTest`), and `distributed` (`DistributedTest` + `DistributedFaultRecoveryTest` + `MultiIndexExperiment` across 1-layer & 2-layer SPFresh, `Float`/`UInt8`/`Int8`/`Int16`, `L2`/`Cosine`/`IP`, metadata filtering, streaming iterators, and `SPB1`) |
+| **Tier 1: Correctness** | `linux-distributed-containers` | GitHub Cloud | Multi-container Docker distributed SPFresh & fault-injection suite (`C1–C5`: overload, storage outage, idempotency conflict, `docker pause` split-brain fencing, `SIGKILL`, empty-disk `SPB1` scale-out, graceful `SIGTERM` surrender) plus isolated 1-PD + 3-TiKV `SplitRegion` & payload verification (`Tools/ci/run_real_tikv_ci.sh`) |
 | **Tier 2: Performance Evidence** | `sift10m-perf-evidence-gate` | Committer host $\rightarrow$ Cloud verification | When core engine paths change, verifies `ci-evidence/sift10m-fileio/` (**same-host Pre-PR Base vs Post-PR Candidate** across `sift10m-fileio-layer1-matched` and `sift10m-fileio-layer2`): checks `base_source_tree_sha256` & `source_tree_sha256`, canonical BigANN 10M hashes, all 22 query rounds, 10 insert batches, and `check_count` 10M bijection |
 | **Final Audit & Merge** | `ai-merge-gate` | GitHub Cloud (`github-copilot-cli`) | Evaluates all job statuses and the 11-phase / 10-batch paired SIFT10M series against [`.github/ci-merge-instructions.md`](../.github/ci-merge-instructions.md): **filters isolated single-batch host jitter and rejects any genuine recall, search-latency, QPS, or insertion regression**, updating a sticky PR comment and auto-merging passing PRs |
 
@@ -35,7 +42,7 @@ runs the following pipeline automatically:
 
 ### Case A: Docs, Tests, or Tooling Only (No Core Engine Diff)
 
-If your PR does **not** touch `AnnService/`, `Cargo.toml`, `Cargo.lock`, or
+If your PR does **not** touch `AnnService/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, or
 `ThirdParty/kvproto/`, **no SIFT10M run is required**. Run the fast local check
 and open your PR:
 
@@ -45,7 +52,7 @@ and open your PR:
 ./Tools/ci/run_local_ci.sh --docker --suite quick
 ```
 
-### Case B: Core Engine Changes (`AnnService/`, `Cargo.toml`, `Cargo.lock`, `ThirdParty/kvproto/`)
+### Case B: Core Engine Changes (`AnnService/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `ThirdParty/kvproto/`)
 
 **Step 1 — Finalize code edits and run fast local correctness + ASAN checks**
 
@@ -79,7 +86,7 @@ This single command automatically:
    `source_tree_sha256`.
 
 > **Important**: Do **not** modify any files under `AnnService/`,
-> `Cargo.toml`, `Cargo.lock`, or `ThirdParty/kvproto/` after recording — even a
+> `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, or `ThirdParty/kvproto/` after recording — even a
 > 1-byte edit changes `source_tree_sha256` and fails cloud verification.
 
 **Step 3 — Commit `ci-evidence/sift10m-fileio/` with your code and push**
@@ -192,6 +199,8 @@ Run locally or in CI:
 
 ```bash
 ./Tools/ci/run_local_ci.sh --suite sift --profile my-custom-bench
+# Run the 10M-vector distributed SPFresh scale-out / scale-in + 3-store TiKV benchmark gate:
+./Tools/ci/run_local_ci.sh --suite sift10m-distributed --sift-data-dir /raid/$USER/sift10m-data --scratch-dir /raid/$USER/sift10m-ci
 ```
 
 ---

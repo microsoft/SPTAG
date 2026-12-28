@@ -2,6 +2,10 @@
 
 #[path = "Compressor.rs"]
 pub mod compressor;
+#[path = "Distributed/mod.rs"]
+pub mod Distributed;
+#[path = "DistributedBase.rs"]
+pub mod distributed_base;
 #[path = "ExtraDynamicSearcher.rs"]
 pub mod extra_dynamic_searcher;
 #[path = "ExtraFileController.rs"]
@@ -12,6 +16,8 @@ pub mod extra_static_searcher;
 pub mod extra_tikv_controller;
 #[path = "ExtraWorkSpace.rs"]
 pub mod extra_workspace;
+#[path = "HeadGeneration.rs"]
+pub mod head_generation;
 #[path = "IExtraSearcher.rs"]
 pub mod iextra_searcher;
 #[path = "IdMetaAllocator.rs"]
@@ -36,11 +42,16 @@ pub mod kvproto;
 
 pub use crate::Core::Common::{LocalVersionMap, TikvVersionMap, VersionLabel};
 pub use compressor::Compressor;
+pub use distributed_base::{open_distributed_base, publish_distributed_base};
 pub use extra_dynamic_searcher::ExtraDynamicSearcher;
 pub use extra_file_controller::{AddressType, CacheStats, FileIO, FileIOOptions};
 pub use extra_static_searcher::ExtraStaticSearcher;
 pub use extra_tikv_controller::{RegionCache, RegionInfo, StoreChannelCache, TikvIo, TikvIoConfig};
 pub use extra_workspace::{ExtraWorkSpace, IteratorLayerState};
+pub use head_generation::{
+    compute_generation_seal, install_head_snapshot, persist_head_suffix, try_load_installed_heads,
+    HeadGenTracker, LoadedHeadGeneration,
+};
 pub use id_meta_allocator::IdMetaAllocator;
 pub use iextra_searcher::{IExtraSearcher, SpannParentOps};
 pub use index::SpannIndex;

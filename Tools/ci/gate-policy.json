@@ -11,6 +11,7 @@
       "linux-baseline",
       "linux-asan",
       "linux-feature-matrix",
+      "linux-distributed-containers",
       "sift10m-perf-evidence-gate"
     ],
     "backend": "auto",

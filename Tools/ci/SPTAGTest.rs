@@ -110,7 +110,10 @@ fn run_cargo_selectors(run_filter: &str) -> i32 {
             .arg("--test")
             .arg(suite);
         if let Some(case_name) = case_opt {
-            cmd.arg(case_name).arg("--").arg("--exact");
+            cmd.arg(case_name).arg("--").arg("--exact").arg("--test-threads=1");
+        } else if matches!(suite, "DistributedFaultRecoveryTest" | "DistributedTest") {
+            // Distributed suites use process-global fault-injection hooks and multi-daemon clusters.
+            cmd.arg("--").arg("--test-threads=1");
         }
         let status = match cmd.status() {
             Ok(st) => st,
