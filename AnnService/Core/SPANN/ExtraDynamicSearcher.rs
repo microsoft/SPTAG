@@ -2688,11 +2688,15 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         let posting_limit = self.posting_limit();
         let buffer_limit = self.buffer_limit();
         let mut overflow_retries = 0usize;
+        let wait_deadline = Instant::now() + timeout;
 
         loop {
             if !skip_remote_bucket_wait {
                 let bkt = FineGrainedRWLock::bucket_index(head_id);
                 while self.remote_lease_table.is_locked(bkt) {
+                    if Instant::now() >= wait_deadline {
+                        return Err(ErrorCode::KeyConflict);
+                    }
                     thread::sleep(Duration::from_millis(2));
                 }
             }
@@ -3294,90 +3298,263 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
             }
         };
 
-        // Synchronous fallback placement for retired/unreplicated heads during AddIndex / PeerBatch (`I1`, `I4`)
+        // Synchronous batched fallback placement for retired/unreplicated heads during AddIndex / PeerBatch (`I1`, `I4`)
         if !missing_sync_heads.is_empty() {
             if let Some(hs) = self.head_sync_log.read().clone() {
                 let _ = hs.catch_up();
             }
-        }
-        for retired in missing_sync_heads {
-            let Some(posting) = head_appends.get(&retired) else {
-                continue;
-            };
-            if self.parent.contain_sample_in_layer(retired, self.layer + 1)
-                && self.is_remote_owned_head(retired).is_none()
-            {
-                let append_num = posting.len() / vec_info_size;
-                if self
-                    .append_with_flags(ws, retired, append_num, posting, 0, disable_split, false, true)
-                    .is_ok()
+            let max_replicas = self.parent.options_ref().replica_count.max(1) as usize;
+            let mut retired_set: HashSet<SizeType> = HashSet::with_capacity(missing_sync_heads.len());
+            let mut still_missing: Vec<SizeType> = Vec::new();
+            for hid in missing_sync_heads {
+                if self.parent.contain_sample_in_layer(hid, self.layer + 1)
+                    && self.is_remote_owned_head(hid).is_none()
                 {
-                    continue;
+                    let Some(posting) = head_appends.get(&hid) else {
+                        continue;
+                    };
+                    let append_num = posting.len() / vec_info_size;
+                    if self
+                        .append_with_flags(
+                            ws,
+                            hid,
+                            append_num,
+                            posting,
+                            0,
+                            disable_split,
+                            false,
+                            true,
+                        )
+                        .is_ok()
+                    {
+                        continue;
+                    }
                 }
+                retired_set.insert(hid);
+                still_missing.push(hid);
             }
-            for record in posting.chunks_exact(vec_info_size) {
-                let (vid, ver, vec_slice) = parse_entry(record, vec_data_size);
-                let cur_ver = self.checked_version(vid)?;
-                if cur_ver == VERSION_DELETED {
-                    return Err(ErrorCode::Fail);
+
+            if !still_missing.is_empty() {
+                struct RerouteItem {
+                    needed: usize,
+                    placed_count: usize,
+                    ver: u8,
+                    record: Vec<u8>,
+                    excluded: HashSet<SizeType>,
                 }
-                if cur_ver != ver {
-                    // `vid` was already reassigned to a newer live version (`I5`); stale copy can be skipped.
-                    continue;
+
+                let mut succeeded_counts: HashMap<SizeType, usize> = HashMap::new();
+                for (&hid, payload) in head_appends {
+                    if retired_set.contains(&hid) {
+                        continue;
+                    }
+                    for rec in payload.chunks_exact(vec_info_size) {
+                        let (vid, _, _) = parse_entry(rec, vec_data_size);
+                        if vid >= 0 {
+                            *succeeded_counts.entry(vid).or_insert(0) += 1;
+                        }
+                    }
                 }
-                let mut placed_all = false;
-                for reroute_attempt in 0..8u64 {
-                    if reroute_attempt > 0 {
+
+                let mut items: BTreeMap<SizeType, RerouteItem> = BTreeMap::new();
+                for &retired in &still_missing {
+                    let Some(posting) = head_appends.get(&retired) else {
+                        continue;
+                    };
+                    for rec in posting.chunks_exact(vec_info_size) {
+                        let (vid, ver, _) = parse_entry(rec, vec_data_size);
+                        if vid < 0 {
+                            continue;
+                        }
+                        let already_ok = succeeded_counts.get(&vid).copied().unwrap_or(0);
+                        let entry = items.entry(vid).or_insert_with(|| RerouteItem {
+                            needed: 0,
+                            placed_count: already_ok,
+                            ver,
+                            record: rec.to_vec(),
+                            excluded: retired_set.clone(),
+                        });
+                        if entry.placed_count + entry.needed < max_replicas {
+                            entry.needed += 1;
+                        }
+                        entry.excluded.insert(retired);
+                    }
+                }
+
+                let mut dead_vids = Vec::new();
+                for (&vid, item) in &items {
+                    let cur_ver = self.checked_version(vid)?;
+                    if cur_ver == VERSION_DELETED {
+                        return Err(ErrorCode::Fail);
+                    }
+                    if cur_ver != item.ver {
+                        // `vid` was already reassigned to a newer live version (`I5`).
+                        dead_vids.push(vid);
+                    }
+                }
+                for vid in dead_vids {
+                    items.remove(&vid);
+                }
+
+                for pass in 0..6u64 {
+                    if items.values().all(|it| it.needed == 0) {
+                        break;
+                    }
+                    if pass > 0 {
+                        thread::sleep(Duration::from_millis((8 * pass).min(40)));
                         if let Some(hs) = self.head_sync_log.read().clone() {
                             let _ = hs.catch_up();
                         }
                     }
-                    let (_, selections) = self.rng_selection(ws, vec_slice, -1)?;
-                    if selections.is_empty() {
-                        return Err(ErrorCode::Fail);
-                    }
-                    let mut attempt_ok = true;
-                    for sel in &selections {
-                        let head = sel.vid;
-                        if head == retired {
-                            attempt_ok = false;
-                            break;
+
+                    let mut local_plan: BTreeMap<SizeType, (Vec<u8>, Vec<SizeType>)> =
+                        BTreeMap::new();
+                    let remote_deliv = InsertDelivery::new();
+                    let mut remote_vids: Vec<(SizeType, SizeType)> = Vec::new();
+
+                    for (&vid, item) in &mut items {
+                        if item.needed == 0 {
+                            continue;
                         }
-                        let step_res = if let Some(owner) = self.is_remote_owned_head(head) {
-                            let w = self.worker.read().clone().ok_or(ErrorCode::Fail)?;
-                            w.send_fenced_remote_append(
-                                owner,
-                                self.layer as i32,
-                                head,
-                                None,
-                                1,
-                                record,
-                                0,
-                            )
+                        let (_, _, vec_slice) = parse_entry(&item.record, vec_data_size);
+                        let (_, selections) = self.rng_selection(ws, vec_slice, -1)?;
+                        if selections.is_empty() {
+                            return Err(ErrorCode::Fail);
+                        }
+                        let mut picked = 0usize;
+                        for sel in &selections {
+                            if picked >= item.needed {
+                                break;
+                            }
+                            let head = sel.vid;
+                            if item.excluded.contains(&head) {
+                                continue;
+                            }
+                            if let Some(owner) = self.is_remote_owned_head(head) {
+                                // Prevent unbounded PeerBatch <-> PeerBatch ping-pong if both peers lag simultaneously:
+                                // allow batched remote hop on AddIndex or pass >= 2 after HeadSync catch-up.
+                                if !peer_batch || pass >= 1 {
+                                    self.enqueue_remote_append(
+                                        owner,
+                                        head,
+                                        1,
+                                        item.record.clone(),
+                                        None,
+                                        Some(&remote_deliv),
+                                    );
+                                    remote_vids.push((vid, head));
+                                    picked += 1;
+                                }
+                            } else {
+                                let slot = local_plan.entry(head).or_default();
+                                slot.0.extend_from_slice(&item.record);
+                                slot.1.push(vid);
+                                picked += 1;
+                            }
+                        }
+                    }
+
+                    let worker_opt = self.worker.read().clone().filter(|w| w.is_enabled());
+                    let rem_ok = if remote_deliv.pending() > 0 {
+                        match worker_opt.as_ref() {
+                            Some(w_ref) => remote_deliv.flush(w_ref.as_ref()).is_ok(),
+                            None => false,
+                        }
+                    } else {
+                        true
+                    };
+                    if rem_ok {
+                        for (vid, head) in remote_vids {
+                            if let Some(it) = items.get_mut(&vid) {
+                                it.needed = it.needed.saturating_sub(1);
+                                it.placed_count += 1;
+                                it.excluded.insert(head);
+                            }
+                        }
+                    }
+
+                    if !local_plan.is_empty() {
+                        let lkeys: Vec<SizeType> = local_plan.keys().copied().collect();
+                        let guards = self.rw_locks.write_many_ordered(&lkeys);
+                        let all_live = lkeys.iter().all(|&h| {
+                            self.parent.contain_sample_in_layer(h, self.layer + 1)
+                                && !self
+                                    .remote_lease_table
+                                    .is_locked(FineGrainedRWLock::slot_of(h))
+                                && self.is_remote_owned_head(h).is_none()
+                        });
+                        if all_live && self.worker.read().is_some() && vec_info_size > 0 {
+                            let vals: Vec<Vec<u8>> =
+                                local_plan.values().map(|(b, _)| b.clone()).collect();
+                            let db_ks = self.db_keys(&lkeys);
+                            let res = self
+                                .db()
+                                .multi_merge_dedup(&db_ks, &vals, vec_info_size, timeout);
+                            drop(guards);
+                            if let Ok(sizes) = res {
+                                for ((&hid, (_, vlist)), &pbytes) in
+                                    local_plan.iter().zip(sizes.iter())
+                                {
+                                    let pvecs = pbytes / vec_info_size;
+                                    if pvecs > posting_limit && !disable_split {
+                                        self.stats
+                                            .append_triggered_split
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        self.split_async(hid, pvecs as i32);
+                                    }
+                                    for &vid in vlist {
+                                        if let Some(it) = items.get_mut(&vid) {
+                                            it.needed = it.needed.saturating_sub(1);
+                                            it.placed_count += 1;
+                                            it.excluded.insert(hid);
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                         } else {
-                            self.append_with_flags(
-                                ws,
-                                head,
-                                1,
-                                record,
-                                0,
-                                disable_split,
-                                false,
-                                true,
-                            )
-                        };
-                        if step_res.is_err() {
-                            attempt_ok = false;
-                            break;
+                            drop(guards);
+                        }
+
+                        // Per-head fallback when one of the candidate local heads retired mid-batch
+                        for (hid, (bytes, vlist)) in local_plan {
+                            let cnt = bytes.len() / vec_info_size;
+                            if self
+                                .append_with_flags(
+                                    ws,
+                                    hid,
+                                    cnt,
+                                    &bytes,
+                                    0,
+                                    disable_split,
+                                    false,
+                                    true,
+                                )
+                                .is_ok()
+                            {
+                                for vid in vlist {
+                                    if let Some(it) = items.get_mut(&vid) {
+                                        it.needed = it.needed.saturating_sub(1);
+                                        it.placed_count += 1;
+                                        it.excluded.insert(hid);
+                                    }
+                                }
+                            } else {
+                                for vid in vlist {
+                                    if let Some(it) = items.get_mut(&vid) {
+                                        it.excluded.insert(hid);
+                                    }
+                                }
+                            }
                         }
                     }
-                    if attempt_ok {
-                        placed_all = true;
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis((10 * (reroute_attempt + 1)).min(50)));
                 }
-                if !placed_all {
+
+                // Fail closed if ANY live record failed to land on at least one live replica (`I1`, `I4`)!
+                if items
+                    .values()
+                    .any(|it| it.placed_count == 0 && it.needed > 0)
+                {
                     return Err(ErrorCode::Fail);
                 }
             }
