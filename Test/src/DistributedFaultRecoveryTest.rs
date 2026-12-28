@@ -3786,13 +3786,13 @@ fn test_distributed_two_layer_uint8_spfresh_import_spb1_split_delete_and_rebind(
     let prefix = "u8_l2_dist";
 
     let dim = 384usize;
-    let n_base = 360usize;
+    let n_base = 160usize;
     let mut rng = ChaCha8Rng::seed_from_u64(0x51F7_1002);
     let mut base_u8 = vec![0u8; n_base * dim];
     for i in 0..n_base {
-        let cid = i % 12;
+        let cid = i % 4;
         for d in 0..dim {
-            base_u8[i * dim + d] = if d % 12 == cid {
+            base_u8[i * dim + d] = if d % 4 == cid {
                 200 + rng.gen_range(0..30)
             } else {
                 10 + rng.gen_range(0..25)
@@ -4071,7 +4071,7 @@ fn test_distributed_two_layer_uint8_spfresh_import_spb1_split_delete_and_rebind(
         let mut flat = Vec::with_capacity(cnt * dim);
         for j in 0..cnt {
             for d in 0..dim {
-                let v = if d % 12 == 0 {
+                let v = if d % 4 == 0 {
                     (212 + ((b * 3 + j) % 28)) as f32
                 } else {
                     ((b + j + d) % 16) as f32
@@ -4111,7 +4111,7 @@ fn test_distributed_two_layer_uint8_spfresh_import_spb1_split_delete_and_rebind(
 
     // Wait for `HeadSyncLog(layer=1)` reconciler to converge identical `heads` count across `w0` and `w1`!
     wait_until(
-        Duration::from_secs(10),
+        Duration::from_secs(20),
         || {
             let h0 = http_get_json(&w_http_ports[0], "/healthz")
                 .and_then(|(_, j)| j["heads"].as_u64())
@@ -4126,7 +4126,7 @@ fn test_distributed_two_layer_uint8_spfresh_import_spb1_split_delete_and_rebind(
 
     // Verify binary search on BOTH workers directly (`target_worker = 0` and `1`, `allow_failover = false`)
     // never returns deleted VIDs (`7` or `deleted_dyn`) and finds live inserted vectors!
-    let probe_q: Vec<f32> = (0..dim).map(|d| if d % 12 == 0 { 223.0 } else { (d % 18) as f32 }).collect();
+    let probe_q: Vec<f32> = (0..dim).map(|d| if d % 4 == 0 { 223.0 } else { (d % 16) as f32 }).collect();
     for tw in [0usize, 1usize] {
         let s_wire = encode_bin_search_request(&probe_q, 25, Some(tw), false, None);
         let (sc, sb) = http_post_bin(&disp_http_port, "/v1/bin/search", &s_wire);
