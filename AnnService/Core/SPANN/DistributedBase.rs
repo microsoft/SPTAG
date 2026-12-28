@@ -75,7 +75,7 @@ fn page_key(hash: &str, page_idx: usize) -> String {
     format!("hs/base/v1/blob/{hash}/{page_idx}")
 }
 
-fn read_version_metadata(db: &dyn KeyValueIO) -> Option<SizeType> {
+fn read_layer_version_metadata(db: &dyn KeyValueIO, layer: usize) -> Option<SizeType> {
     let get_sz = |key: &str| -> Option<SizeType> {
         let raw = db.get_str(key, BASE_TIMEOUT).ok()??;
         if raw.len() != std::mem::size_of::<SizeType>() {
@@ -85,14 +85,34 @@ fn read_version_metadata(db: &dyn KeyValueIO) -> Option<SizeType> {
         b.copy_from_slice(&raw);
         Some(SizeType::from_le_bytes(b))
     };
-    let initial = get_sz("vi:0")?;
-    let count = get_sz("vc:0")?;
-    let max_id = get_sz("vm:0")?;
-    if initial > 0 && count >= initial && max_id >= initial - 1 {
-        Some(initial)
+    let initial = get_sz(&format!("vi:{layer}"))?;
+    let count = get_sz(&format!("vc:{layer}"))?;
+    let max_id = get_sz(&format!("vm:{layer}"))?;
+    if layer == 0 {
+        (initial > 0 && count >= initial && max_id >= initial - 1).then_some(initial)
     } else {
-        None
+        (initial >= 0 && count >= initial && max_id >= initial - 1).then_some(initial)
     }
+}
+
+fn read_version_metadata(db: &dyn KeyValueIO) -> Option<SizeType> {
+    read_layer_version_metadata(db, 0)
+}
+
+fn connect_layer_tikv(pd: &str, prefix: &str, layer: usize, share_db: bool) -> Option<Arc<TikvIo>> {
+    let key_prefix = if share_db {
+        prefix.to_string()
+    } else {
+        format!("{prefix}_{layer}")
+    };
+    let io = TikvIo::from_config(TikvIoConfig {
+        pd_addresses: pd.to_string(),
+        key_prefix,
+        use_multi_chunk_posting: false,
+        ..TikvIoConfig::default()
+    })
+    .ok()?;
+    (io.available() && read_layer_version_metadata(&io, layer).is_some()).then(|| Arc::new(io))
 }
 
 fn connect_base_tikv(pd: &str, prefix: &str) -> Option<Arc<TikvIo>> {
@@ -161,7 +181,7 @@ fn validate_ini_schema<T: VectorElement>(
     if opts.value_type != T::VALUE_TYPE
         || opts.storage != Storage::TIKVIO
         || opts.tikv_key_prefix != expected_prefix
-        || opts.layers != 1
+        || !(1..=8).contains(&opts.layers)
         || !opts.distributed_version_map
         || opts.enable_wal
         || opts.recovery
@@ -198,6 +218,19 @@ pub fn publish_distributed_base<T: VectorElement>(
         return false;
     };
     let Some(initial) = read_version_metadata(db.as_ref()) else {
+        return false;
+    };
+    let num_layers = opts.layers.max(1) as usize;
+    for l in 1..num_layers {
+        if connect_layer_tikv(pd, prefix, l, opts.share_db).is_none() {
+            return false;
+        }
+    }
+    let Some(top_db) = (if num_layers == 1 || opts.share_db {
+        Some(Arc::clone(&db))
+    } else {
+        connect_layer_tikv(pd, prefix, num_layers - 1, false)
+    }) else {
         return false;
     };
 
@@ -264,7 +297,7 @@ pub fn publish_distributed_base<T: VectorElement>(
 
     // Ensure HeadSync shards are quiescent (`hs/v/<s>` absent) before initial base publication.
     for s in 0..shards {
-        match db.get_str(&format!("hs/v/{s}"), BASE_TIMEOUT) {
+        match top_db.get_str(&format!("hs/v/{s}"), BASE_TIMEOUT) {
             Ok(None) => {}
             _ => return false,
         }
@@ -407,7 +440,14 @@ pub fn open_distributed_base<T: VectorElement>(
     // generation from `HeadSyncLog::read_base_cut` (1:1 with `DistributedBase.inc:174-184`)!
     let has_active_gen = idx.shared_state().head_gen.lock().active_dir.is_some();
     if !has_active_gen {
-        let log = HeadSyncLog::new(db as Arc<dyn KeyValueIO>, 0, 5000);
+        let num_layers = idx.shared_state().options.read().layers.max(1) as usize;
+        let share_db = idx.shared_state().options.read().share_db;
+        let top_db: Arc<dyn KeyValueIO> = if num_layers == 1 || share_db {
+            db as Arc<dyn KeyValueIO>
+        } else {
+            connect_layer_tikv(pd, prefix, num_layers - 1, false)? as Arc<dyn KeyValueIO>
+        };
+        let log = HeadSyncLog::new(top_db, 0, 5000);
         let (cut, entries) = log.read_base_cut(shards)?;
         let latest = cut.values().copied().max().unwrap_or(0);
         if !crate::Core::SPANN::iextra_searcher::SpannParentOps::install_head_snapshot(

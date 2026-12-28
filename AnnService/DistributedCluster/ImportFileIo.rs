@@ -189,6 +189,7 @@ fn read_raw_posting_from_files(
 fn normalize_posting_versions(
     logical: &mut [u8],
     elem_bytes: usize,
+    layer: usize,
     explicit_versions: &HashMap<SizeType, u8>,
 ) -> Result<usize, String> {
     if elem_bytes <= META_BYTES || logical.len() % elem_bytes != 0 {
@@ -208,16 +209,28 @@ fn normalize_posting_versions(
             SizeType::from_le_bytes(vb)
         };
         let mut ver = logical[src_off + VID_BYTES];
-        if let Some(&override_v) = explicit_versions.get(&vid) {
-            if override_v == VERSION_DELETED || (ver != override_v && ver != 0x00) {
+        if layer == 0 {
+            if let Some(&override_v) = explicit_versions.get(&vid) {
+                if override_v == VERSION_DELETED || (ver != override_v && ver != 0x00) {
+                    continue;
+                }
+                ver = override_v;
+            } else if ver == 0x00 {
+                // Standard `FILEIO` cold build initializes `LocalVersionMap` to `0x00`;
+                // normalize unmodified cold entries to `VERSION_UNINIT` (`0xff`) so they
+                // match `TikvVersionMap`'s zero-key cold default without 213M per-VID keys!
+                ver = VERSION_UNINIT;
+            }
+        } else {
+            // Non-leaf layers (`layer > 0`) in `TikvVersionMap` default missing keys to `0xfe` (`VERSION_DELETED`).
+            // Keep only live upper-layer heads recorded in `explicit_versions`.
+            let Some(&live_v) = explicit_versions.get(&vid) else {
+                continue;
+            };
+            if live_v == VERSION_DELETED || (ver != live_v && ver != 0x00) {
                 continue;
             }
-            ver = override_v;
-        } else if ver == 0x00 {
-            // Standard `FILEIO` cold build initializes `LocalVersionMap` to `0x00`;
-            // normalize unmodified cold entries to `VERSION_UNINIT` (`0xff`) so they
-            // match `TikvVersionMap`'s zero-key cold default without 213M per-VID keys!
-            ver = VERSION_UNINIT;
+            ver = live_v;
         }
         if write_off != src_off {
             logical.copy_within(src_off..src_off + elem_bytes, write_off);
@@ -229,11 +242,12 @@ fn normalize_posting_versions(
     Ok(kept_elems)
 }
 
-/// Scans `{delete_id_file}_0` (`LocalVersionMap` binary file) in streaming fashion to collect
-/// ONLY non-default VID versions (deletions or post-split version bumps > 0).
-/// For pure unmodified cold builds (even at 213M+ scale), returns an empty map!
+/// Scans `{delete_id_file}_{layer}` (`LocalVersionMap` binary file) in streaming fashion:
+/// - For `layer == 0`, collects ONLY non-default VID versions (deletions or post-split version bumps > 0).
+/// - For `layer > 0` (where `TikvVersionMap` defaults absent keys to `0xfe`), collects every live head version `!= 0xfe`.
 fn scan_nondefault_local_versions(
     del_path: &Path,
+    layer: usize,
     vector_size: SizeType,
 ) -> Result<HashMap<SizeType, u8>, String> {
     if !del_path.is_file() || vector_size <= 0 {
@@ -252,6 +266,18 @@ fn scan_nondefault_local_versions(
             "truncated DeletedIDs file '{}': len={file_len} < expected={expected_bytes}",
             del_path.display()
         ));
+    }
+
+    if layer > 0 {
+        let mut live_upper: HashMap<SizeType, u8> = HashMap::new();
+        for _ in 0..saved_count {
+            let vid = read_size_type_le(&mut r)?;
+            let ver = r.read_u8().map_err(|e| e.to_string())?;
+            if vid >= 0 && ver != VERSION_DELETED && (ver <= VERSION_MASK || ver == VERSION_UNINIT) {
+                live_upper.insert(vid, ver);
+            }
+        }
+        return Ok(live_upper);
     }
 
     let all_present = saved_count == vector_size;
@@ -494,12 +520,46 @@ fn try_balance_presplit_regions_via_pd(
         let mut misplaced = 0usize;
         for (idx, (_sk, rid, cur_peers, leader_store)) in sharded_regs.iter().enumerate() {
             let target_store = up_stores[(idx * n_stores) / total_regs];
-            let settled = cur_peers.len() == 1
-                && cur_peers[0] == target_store
-                && *leader_store == Some(target_store);
+            let settled = cur_peers.contains(&target_store)
+                && *leader_store == Some(target_store)
+                && (cur_peers.len() == 1 || cur_peers.len() <= n_stores);
             if !settled {
                 misplaced += 1;
-                if cur_peers.len() == 1 && cur_peers[0] != target_store {
+                if cur_peers.len() == 1 {
+                    if cur_peers[0] != target_store {
+                        let _ = pd_http_json(
+                            pd_http_ep,
+                            "POST",
+                            "/pd/api/v1/operators",
+                            Some(&serde_json::json!({
+                                "name": "transfer-region",
+                                "region_id": rid,
+                                "to_store_ids": [target_store],
+                                "peer_roles": ["voter"]
+                            })),
+                        );
+                    }
+                } else if cur_peers.contains(&target_store) {
+                    if *leader_store != Some(target_store) {
+                        let _ = pd_http_json(
+                            pd_http_ep,
+                            "POST",
+                            "/pd/api/v1/operators",
+                            Some(&serde_json::json!({
+                                "name": "transfer-leader",
+                                "region_id": rid,
+                                "to_store_id": target_store
+                            })),
+                        );
+                    }
+                } else {
+                    let mut next_peers = cur_peers.clone();
+                    if let Some(slot) = next_peers.iter_mut().find(|&&mut s| Some(s) != *leader_store) {
+                        *slot = target_store;
+                    } else if !next_peers.is_empty() {
+                        next_peers[0] = target_store;
+                    }
+                    let roles = vec!["voter"; next_peers.len()];
                     let _ = pd_http_json(
                         pd_http_ep,
                         "POST",
@@ -507,8 +567,8 @@ fn try_balance_presplit_regions_via_pd(
                         Some(&serde_json::json!({
                             "name": "transfer-region",
                             "region_id": rid,
-                            "to_store_ids": [target_store],
-                            "peer_roles": ["voter"]
+                            "to_store_ids": next_peers,
+                            "peer_roles": roles
                         })),
                     );
                 }
@@ -642,6 +702,22 @@ fn materialize_tikvio_index_dir(
     tikv_opts.in_place = false;
 
     let mut ini_buf = Vec::with_capacity(2048);
+    let m_src = source_dir.join("metadata.bin");
+    let mi_src = source_dir.join("metadataIndex.bin");
+    if m_src.is_file() && mi_src.is_file() {
+        let m_dst = output_dir.join("metadata.bin");
+        let mi_dst = output_dir.join("metadataIndex.bin");
+        if copy_files_for_spb1 {
+            fs::copy(&m_src, &m_dst).map_err(|e| e.to_string())?;
+            fs::copy(&mi_src, &mi_dst).map_err(|e| e.to_string())?;
+        } else {
+            link_or_copy_entry(&m_src, &m_dst)?;
+            link_or_copy_entry(&mi_src, &mi_dst)?;
+        }
+        ini_buf.extend_from_slice(
+            b"[MetaData]\nMetaDataFilePath=metadata.bin\nMetaDataIndexPath=metadataIndex.bin\n\n",
+        );
+    }
     tikv_opts
         .save_config(&mut ini_buf, top_params)
         .map_err(|e| format!("save_config failed: {e:?}"))?;
@@ -703,43 +779,7 @@ pub fn run_import_fileio(cfg: ImportFileioConfig) -> Result<ImportFileioReport, 
         (opts.dim as usize) * value_type_bytes(opts.value_type)?
     };
     let elem_bytes = META_BYTES + vec_data_bytes;
-
-    let mapping_stem = format!("{}_0", opts.ssd_mapping_file);
-    let map_path = cfg.source_dir.join(&mapping_stem);
-    let post_path = cfg.source_dir.join(format!("{mapping_stem}_postings"));
-    let map_file = Arc::new(
-        File::open(&map_path).map_err(|e| format!("Failed opening '{}': {e}", map_path.display()))?,
-    );
-    let post_file = Arc::new(
-        File::open(&post_path)
-            .map_err(|e| format!("Failed opening '{}': {e}", post_path.display()))?,
-    );
-
-    let mut top_hdr = [0u8; 8];
-    read_exact_positioned(&map_file, &mut top_hdr, 0)?;
-    let total_rows = i32::from_le_bytes(top_hdr[0..4].try_into().unwrap()).max(0) as usize;
-    let cols = i32::from_le_bytes(top_hdr[4..8].try_into().unwrap()).max(0) as usize;
-    if cols < 2 {
-        return Err(format!("Invalid ssdmapping_0 cols={cols}"));
-    }
-
-    let compressor_opt: Option<Arc<Compressor>> = if opts.enable_data_compression {
-        let comp = Compressor::new(opts.zstd_compress_level, 4096);
-        if opts.enable_dict_training {
-            let dict_path = cfg.source_dir.join(format!("{mapping_stem}_dict"));
-            let dict_bytes = fs::read(&dict_path)
-                .map_err(|e| format!("Failed reading dictionary '{}': {e}", dict_path.display()))?;
-            comp.set_dict_buffer(&dict_bytes)
-                .map_err(|e| format!("Failed loading zstd dict: {e:?}"))?;
-        }
-        Some(Arc::new(comp))
-    } else {
-        None
-    };
-
-    let del_path = cfg.source_dir.join(format!("{}_0", opts.delete_id_file));
-    let explicit_versions = Arc::new(scan_nondefault_local_versions(&del_path, opts.vector_size)?);
-
+    let num_layers = opts.layers.max(1) as usize;
     let worker_threads = cfg.threads.max(1);
     let tikv = Arc::new(
         TikvIo::from_config(TikvIoConfig {
@@ -775,181 +815,270 @@ pub fn run_import_fileio(cfg: ImportFileioConfig) -> Result<ImportFileioReport, 
     };
     let bucket_div = 256 / num_region_groups;
 
-    let next_chunk = Arc::new(AtomicUsize::new(0));
     let done_postings = Arc::new(AtomicU64::new(0));
     let done_bytes = Arc::new(AtomicU64::new(0));
     let done_elems = Arc::new(AtomicU64::new(0));
+    let mut total_rows_all = 0usize;
+    let mut synced_nondefault_versions = 0usize;
+    let mut verified_postings = 0usize;
     const CHUNK_ROWS: usize = 4096;
 
     let enable_crc = opts.checksum_check;
     let enable_comp = opts.enable_data_compression;
     let use_dict = opts.enable_dict_training;
 
-    let mut handles = Vec::with_capacity(worker_threads);
-    for _ in 0..worker_threads {
-        let mf = Arc::clone(&map_file);
-        let pf = Arc::clone(&post_file);
-        let kv = Arc::clone(&tikv);
-        let nc = Arc::clone(&next_chunk);
-        let dp = Arc::clone(&done_postings);
-        let db = Arc::clone(&done_bytes);
-        let de = Arc::clone(&done_elems);
-        let comp_c = compressor_opt.clone();
-        let exp_v = Arc::clone(&explicit_versions);
-        let shard = cfg.shard;
-        let num_shards = cfg.num_shards;
+    let layers_cap = (num_layers as i64).max(1);
+    let max_id_safe = (opts.max_id.max(1) as i64).min((SizeType::MAX as i64) / layers_cap);
 
-        handles.push(thread::spawn(move || -> Result<(), String> {
-            let mut bk_keys: Vec<Vec<String>> =
-                (0..num_region_groups).map(|_| Vec::with_capacity(256)).collect();
-            let mut bk_vals: Vec<Vec<Vec<u8>>> =
-                (0..num_region_groups).map(|_| Vec::with_capacity(256)).collect();
-            let mut bk_bytes: Vec<usize> = vec![0; num_region_groups];
+    let mut explicit_by_layer: Vec<HashMap<SizeType, u8>> = Vec::with_capacity(num_layers);
+    for layer in 0..num_layers {
+        let del_path = cfg.source_dir.join(format!("{}_{layer}", opts.delete_id_file));
+        explicit_by_layer.push(scan_nondefault_local_versions(
+            &del_path,
+            layer,
+            opts.vector_size,
+        )?);
+    }
+    let explicit_by_layer = Arc::new(explicit_by_layer);
 
-            loop {
-                let start = nc.fetch_add(CHUNK_ROWS, Ordering::Relaxed);
-                if start >= total_rows {
-                    break;
-                }
-                let end = (start + CHUNK_ROWS).min(total_rows);
-                let mut local_p = 0u64;
-                let mut local_b = 0u64;
-                let mut local_e = 0u64;
+    let file_layers = if opts.share_db { 1 } else { num_layers };
+    for file_layer in 0..file_layers {
+        let mapping_stem = format!("{}_{file_layer}", opts.ssd_mapping_file);
+        let map_path = cfg.source_dir.join(&mapping_stem);
+        let post_path = cfg.source_dir.join(format!("{mapping_stem}_postings"));
+        let map_file = Arc::new(
+            File::open(&map_path)
+                .map_err(|e| format!("Failed opening '{}': {e}", map_path.display()))?,
+        );
+        let post_file = Arc::new(
+            File::open(&post_path)
+                .map_err(|e| format!("Failed opening '{}': {e}", post_path.display()))?,
+        );
 
-                for row in start..end {
-                    let row_bytes = cols * 8;
-                    let mut key_buf = [0u8; 8];
-                    read_exact_positioned(&mf, &mut key_buf, 8 + (row as u64) * (row_bytes as u64))?;
-                    let key_i64 = i64::from_le_bytes(key_buf);
-                    if key_i64 < 0 {
-                        continue;
-                    }
-                    let key = key_i64 as SizeType;
-                    if num_shards > 1 && owner_shard_for_key(key, num_shards) != shard {
-                        continue;
-                    }
-                    let region_idx = (tikv_shard_bucket(key) as usize) / bucket_div;
-                    let Some((_, mut val)) = read_raw_posting_from_files(
-                        &mf,
-                        &pf,
-                        cols,
-                        row,
-                        enable_crc,
-                        enable_comp,
-                        use_dict,
-                        comp_c.as_deref(),
-                    )?
-                    else {
-                        continue;
-                    };
-                    let kept = normalize_posting_versions(&mut val, elem_bytes, &exp_v)?;
-                    val.truncate(kept * elem_bytes);
-                    let vlen = val.len();
-                    local_p += 1;
-                    local_b += vlen as u64;
-                    local_e += kept as u64;
+        let mut top_hdr = [0u8; 8];
+        read_exact_positioned(&map_file, &mut top_hdr, 0)?;
+        let total_rows = i32::from_le_bytes(top_hdr[0..4].try_into().unwrap()).max(0) as usize;
+        let cols = i32::from_le_bytes(top_hdr[4..8].try_into().unwrap()).max(0) as usize;
+        if cols < 2 {
+            return Err(format!("Invalid {mapping_stem} cols={cols}"));
+        }
+        total_rows_all += total_rows;
 
-                    let skey = fenced_posting_sharded_key(0, key);
-                    let fval = encode_fenced_live_posting(&val);
-                    bk_keys[region_idx].push(skey);
-                    bk_vals[region_idx].push(fval);
-                    bk_bytes[region_idx] += vlen;
-
-                    if bk_bytes[region_idx] >= 1024 * 1024 || bk_keys[region_idx].len() >= 256 {
-                        flush_kv_batch(&kv, &mut bk_keys[region_idx], &mut bk_vals[region_idx])?;
-                        bk_bytes[region_idx] = 0;
-                    }
-                }
-
-                dp.fetch_add(local_p, Ordering::Relaxed);
-                db.fetch_add(local_b, Ordering::Relaxed);
-                de.fetch_add(local_e, Ordering::Relaxed);
+        let compressor_opt: Option<Arc<Compressor>> = if enable_comp {
+            let comp = Compressor::new(opts.zstd_compress_level, 4096);
+            if use_dict {
+                let dict_path = cfg.source_dir.join(format!("{mapping_stem}_dict"));
+                let dict_bytes = fs::read(&dict_path)
+                    .map_err(|e| format!("Failed reading dictionary '{}': {e}", dict_path.display()))?;
+                comp.set_dict_buffer(&dict_bytes)
+                    .map_err(|e| format!("Failed loading zstd dict: {e:?}"))?;
             }
+            Some(Arc::new(comp))
+        } else {
+            None
+        };
 
-            for r in 0..num_region_groups {
-                if !bk_keys[r].is_empty() {
-                    flush_kv_batch(&kv, &mut bk_keys[r], &mut bk_vals[r])?;
-                    bk_bytes[r] = 0;
+        let src_share_db = opts.share_db;
+        let next_chunk = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(worker_threads);
+        for _ in 0..worker_threads {
+            let mf = Arc::clone(&map_file);
+            let pf = Arc::clone(&post_file);
+            let kv = Arc::clone(&tikv);
+            let nc = Arc::clone(&next_chunk);
+            let dp = Arc::clone(&done_postings);
+            let db = Arc::clone(&done_bytes);
+            let de = Arc::clone(&done_elems);
+            let comp_c = compressor_opt.clone();
+            let exp_all = Arc::clone(&explicit_by_layer);
+            let shard = cfg.shard;
+            let num_shards = cfg.num_shards;
+
+            handles.push(thread::spawn(move || -> Result<(), String> {
+                let mut bk_keys: Vec<Vec<String>> =
+                    (0..num_region_groups).map(|_| Vec::with_capacity(256)).collect();
+                let mut bk_vals: Vec<Vec<Vec<u8>>> =
+                    (0..num_region_groups).map(|_| Vec::with_capacity(256)).collect();
+                let mut bk_bytes: Vec<usize> = vec![0; num_region_groups];
+
+                loop {
+                    let start = nc.fetch_add(CHUNK_ROWS, Ordering::Relaxed);
+                    if start >= total_rows {
+                        break;
+                    }
+                    let end = (start + CHUNK_ROWS).min(total_rows);
+                    let mut local_p = 0u64;
+                    let mut local_b = 0u64;
+                    let mut local_e = 0u64;
+
+                    for row in start..end {
+                        let row_bytes = cols * 8;
+                        let mut key_buf = [0u8; 8];
+                        read_exact_positioned(&mf, &mut key_buf, 8 + (row as u64) * (row_bytes as u64))?;
+                        let key_i64 = i64::from_le_bytes(key_buf);
+                        if key_i64 < 0 {
+                            continue;
+                        }
+                        let raw_key = key_i64 as SizeType;
+                        let (logical_layer, target_db_key) = if src_share_db {
+                            let l = ((raw_key as i64) / max_id_safe) as usize;
+                            if l >= num_layers {
+                                continue;
+                            }
+                            (l, raw_key)
+                        } else {
+                            let tk = ((max_id_safe * (file_layer as i64)) + (raw_key as i64)) as SizeType;
+                            (file_layer, tk)
+                        };
+
+                        if num_shards > 1 && owner_shard_for_key(target_db_key, num_shards) != shard {
+                            continue;
+                        }
+                        let region_idx = (tikv_shard_bucket(target_db_key) as usize) / bucket_div;
+                        let Some((_, mut val)) = read_raw_posting_from_files(
+                            &mf,
+                            &pf,
+                            cols,
+                            row,
+                            enable_crc,
+                            enable_comp,
+                            use_dict,
+                            comp_c.as_deref(),
+                        )?
+                        else {
+                            continue;
+                        };
+                        let kept = normalize_posting_versions(
+                            &mut val,
+                            elem_bytes,
+                            logical_layer,
+                            &exp_all[logical_layer],
+                        )?;
+                        val.truncate(kept * elem_bytes);
+                        let vlen = val.len();
+                        local_p += 1;
+                        local_b += vlen as u64;
+                        local_e += kept as u64;
+
+                        let skey = fenced_posting_sharded_key(logical_layer, target_db_key);
+                        let fval = encode_fenced_live_posting(&val);
+                        bk_keys[region_idx].push(skey);
+                        bk_vals[region_idx].push(fval);
+                        bk_bytes[region_idx] += vlen;
+
+                        if bk_bytes[region_idx] >= 1024 * 1024 || bk_keys[region_idx].len() >= 256 {
+                            flush_kv_batch(&kv, &mut bk_keys[region_idx], &mut bk_vals[region_idx])?;
+                            bk_bytes[region_idx] = 0;
+                        }
+                    }
+
+                    dp.fetch_add(local_p, Ordering::Relaxed);
+                    db.fetch_add(local_b, Ordering::Relaxed);
+                    de.fetch_add(local_e, Ordering::Relaxed);
                 }
+
+                for r in 0..num_region_groups {
+                    if !bk_keys[r].is_empty() {
+                        flush_kv_batch(&kv, &mut bk_keys[r], &mut bk_vals[r])?;
+                        bk_bytes[r] = 0;
+                    }
+                }
+                Ok(())
+            }));
+        }
+
+        for h in handles {
+            h.join()
+                .map_err(|_| "import-fileio worker thread panicked".to_string())??;
+        }
+
+        if cfg.verify_samples > 0 && total_rows > 0 {
+            let step = (total_rows / cfg.verify_samples.max(1)).max(1);
+            for row in (0..total_rows).step_by(step) {
+                let Some((raw_key, mut expected)) = read_raw_posting_from_files(
+                    &map_file,
+                    &post_file,
+                    cols,
+                    row,
+                    enable_crc,
+                    enable_comp,
+                    use_dict,
+                    compressor_opt.as_deref(),
+                )?
+                else {
+                    continue;
+                };
+                let (logical_layer, target_db_key) = if src_share_db {
+                    let l = ((raw_key as i64) / max_id_safe) as usize;
+                    if l >= num_layers {
+                        continue;
+                    }
+                    (l, raw_key)
+                } else {
+                    let tk = ((max_id_safe * (file_layer as i64)) + (raw_key as i64)) as SizeType;
+                    (file_layer, tk)
+                };
+                if cfg.num_shards > 1 && owner_shard_for_key(target_db_key, cfg.num_shards) != cfg.shard {
+                    continue;
+                }
+                let kept = normalize_posting_versions(
+                    &mut expected,
+                    elem_bytes,
+                    logical_layer,
+                    &explicit_by_layer[logical_layer],
+                )?;
+                expected.truncate(kept * elem_bytes);
+                let skey = fenced_posting_sharded_key(logical_layer, target_db_key);
+                let got = tikv
+                    .get_str(&skey, Duration::from_secs(30))
+                    .map_err(|e| format!("verify get_str({skey}) failed: {e:?}"))?
+                    .ok_or_else(|| format!("missing imported posting key '{skey}'"))?;
+                if got.len() < 17 || got[0] != 1 {
+                    return Err(format!("invalid fenced LIVE header on '{skey}'"));
+                }
+                if &got[17..] != expected.as_slice() {
+                    return Err(format!("payload byte mismatch on '{skey}'"));
+                }
+                verified_postings += 1;
             }
-            Ok(())
-        }));
+        }
     }
 
-    for h in handles {
-        h.join()
-            .map_err(|_| "import-fileio worker thread panicked".to_string())??;
-    }
-
-    let mut synced_nondefault_versions = 0usize;
     if cfg.shard == 0 {
         let timeout = Duration::from_secs(30);
-        tikv.put_str(&unified_posting_mode_key(0), UNIFIED_SHARDED_V1, timeout)
-            .map_err(|e| format!("Failed writing unified_posting_mode_key: {e:?}"))?;
         let vec_sz = opts.vector_size;
-        tikv.put_str("vi:0", &vec_sz.to_le_bytes(), timeout)
-            .map_err(|e| format!("Failed writing vi:0: {e:?}"))?;
-        tikv.put_str("vc:0", &vec_sz.to_le_bytes(), timeout)
-            .map_err(|e| format!("Failed writing vc:0: {e:?}"))?;
-        tikv.put_str("vm:0", &(vec_sz - 1).to_le_bytes(), timeout)
-            .map_err(|e| format!("Failed writing vm:0: {e:?}"))?;
+        for layer in 0..num_layers {
+            tikv.put_str(&unified_posting_mode_key(layer), UNIFIED_SHARDED_V1, timeout)
+                .map_err(|e| format!("Failed writing unified_posting_mode_key({layer}): {e:?}"))?;
+            tikv.put_str(&format!("vi:{layer}"), &vec_sz.to_le_bytes(), timeout)
+                .map_err(|e| format!("Failed writing vi:{layer}: {e:?}"))?;
+            tikv.put_str(&format!("vc:{layer}"), &vec_sz.to_le_bytes(), timeout)
+                .map_err(|e| format!("Failed writing vc:{layer}: {e:?}"))?;
+            tikv.put_str(&format!("vm:{layer}"), &(vec_sz - 1).to_le_bytes(), timeout)
+                .map_err(|e| format!("Failed writing vm:{layer}: {e:?}"))?;
 
-        if !explicit_versions.is_empty() {
-            let tvm = TikvVersionMap::with_sharding(
-                Arc::clone(&tikv) as Arc<dyn KeyValueIO>,
-                0,
-                true,
-            );
-            let mut pairs: Vec<(String, Vec<u8>)> = explicit_versions
-                .iter()
-                .map(|(&vid, &ver)| (tvm.version_key(vid), vec![ver]))
-                .collect();
-            pairs.sort_by(|a, b| a.0.cmp(&b.0));
-            for chunk in pairs.chunks(2048) {
-                let mut ks: Vec<String> = chunk.iter().map(|(k, _)| k.clone()).collect();
-                let mut vs: Vec<Vec<u8>> = chunk.iter().map(|(_, v)| v.clone()).collect();
-                flush_kv_batch(&tikv, &mut ks, &mut vs)?;
+            let exp_map = &explicit_by_layer[layer];
+            if !exp_map.is_empty() {
+                let tvm = TikvVersionMap::with_sharding(
+                    Arc::clone(&tikv) as Arc<dyn KeyValueIO>,
+                    layer as i32,
+                    true,
+                );
+                let mut pairs: Vec<(String, Vec<u8>)> = exp_map
+                    .iter()
+                    .map(|(&vid, &ver)| (tvm.version_key(vid), vec![ver]))
+                    .collect();
+                pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                for chunk in pairs.chunks(2048) {
+                    let mut ks: Vec<String> = chunk.iter().map(|(k, _)| k.clone()).collect();
+                    let mut vs: Vec<Vec<u8>> = chunk.iter().map(|(_, v)| v.clone()).collect();
+                    flush_kv_batch(&tikv, &mut ks, &mut vs)?;
+                }
+                synced_nondefault_versions += exp_map.len();
             }
-            synced_nondefault_versions = explicit_versions.len();
         }
     }
-
-    let mut verified_postings = 0usize;
-    if cfg.verify_samples > 0 && total_rows > 0 {
-        let step = (total_rows / cfg.verify_samples.max(1)).max(1);
-        for row in (0..total_rows).step_by(step) {
-            let Some((key, mut expected)) = read_raw_posting_from_files(
-                &map_file,
-                &post_file,
-                cols,
-                row,
-                enable_crc,
-                enable_comp,
-                use_dict,
-                compressor_opt.as_deref(),
-            )?
-            else {
-                continue;
-            };
-            if cfg.num_shards > 1 && owner_shard_for_key(key, cfg.num_shards) != cfg.shard {
-                continue;
-            }
-            let kept = normalize_posting_versions(&mut expected, elem_bytes, &explicit_versions)?;
-            expected.truncate(kept * elem_bytes);
-            let skey = fenced_posting_sharded_key(0, key);
-            let got = tikv
-                .get_str(&skey, Duration::from_secs(30))
-                .map_err(|e| format!("verify get_str({skey}) failed: {e:?}"))?
-                .ok_or_else(|| format!("missing imported posting key '{skey}'"))?;
-            if got.len() < 17 || got[0] != 1 {
-                return Err(format!("invalid fenced LIVE header on '{skey}'"));
-            }
-            if &got[17..] != expected.as_slice() {
-                return Err(format!("payload byte mismatch on '{skey}'"));
-            }
-            verified_postings += 1;
-        }
-    }
+    let total_rows = total_rows_all;
 
     let top_params: Vec<(String, String)> = ini
         .get_parameters("BuildHead")

@@ -111,7 +111,7 @@ impl HeadSyncLog {
         }
         let mut cur = Cursor::new(bytes);
         let parsed = HeadSyncEntry::read_from(&mut cur)?;
-        if parsed.head_vid < 0 || parsed.layer != 0 {
+        if parsed.head_vid < 0 || !(0..8).contains(&parsed.layer) {
             return None;
         }
         Some(parsed)
@@ -345,7 +345,7 @@ impl HeadSyncLog {
         !entries.is_empty() && entries.iter_mut().all(|e| {
             e.shard = shard;
             e.head_vid >= 0
-                && e.layer == 0
+                && (0..8).contains(&e.layer)
                 && (e.op == HeadSyncOp::Add) != e.head_vector.is_empty()
                 && e.head_vector.len() <= u32::MAX as usize
                 && !e.event_id.is_empty()

@@ -3754,3 +3754,1004 @@ fn test_import_fileio_and_leader_elected_auto_failover_rejoin() {
     d2_handle.join().unwrap();
 }
 
+// ============================================================================
+// 12. Two-Layer (`layers = 2`) SIFT-Native `UInt8` (`L2`) Distributed SPFresh:
+//     Verifies 2-layer `import-fileio` (`layer 0` `0xff` + `layer 1` `0xfe`),
+//     `SPB1` empty-disk worker boot, binary/JSON `UInt8` inserts, Layer-0 -> Layer-1
+//     promotions, Layer-1 -> in-memory `HeadIndex` `HeadSyncLog(layer=1)` splits,
+//     deletes, sealed `HeadGeneration` checkpoint/reload on `layers = 2`, and Epoch rebind!
+// ============================================================================
+
+#[test]
+fn test_distributed_two_layer_uint8_spfresh_import_spb1_split_delete_and_rebind() {
+    use sptag::DistributedCluster::{
+        decode_bin_insert_response, decode_bin_search_response, encode_bin_insert_request,
+        encode_bin_search_request, run_import_fileio, run_with_stop_signal, DistributedCli,
+        ImportFileioConfig, KvServerConfig, KvServerHandle, LeaseAction, SubCommand,
+    };
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let dir = ScopedDir::new("dist_two_layer_u8_spfresh");
+    let kv = KvServerHandle::start(KvServerConfig {
+        pd_listen: "127.0.0.1:0".to_string(),
+        tikv_listen: "127.0.0.1:0".to_string(),
+        advertise_pd: None,
+        advertise_tikv: None,
+        http_listen: None,
+        data_dir: None,
+    })
+    .expect("start split-capable KvServer for 2-layer UInt8");
+    let pd_addr = kv.pd_addr.to_string();
+    let prefix = "u8_l2_dist";
+
+    let dim = 384usize;
+    let n_base = 360usize;
+    let mut rng = ChaCha8Rng::seed_from_u64(0x51F7_1002);
+    let mut base_u8 = vec![0u8; n_base * dim];
+    for i in 0..n_base {
+        let cid = i % 12;
+        for d in 0..dim {
+            base_u8[i * dim + d] = if d % 12 == cid {
+                200 + rng.gen_range(0..30)
+            } else {
+                10 + rng.gen_range(0..25)
+            };
+        }
+    }
+
+    // 1. Build cold 2-layer (`layers = 2`) `UInt8` `FILEIO` SPANN index and delete cold VID `7`.
+    let fileio_dir = dir.path().join("u8_l2_fileio");
+    fs::create_dir_all(&fileio_dir).unwrap();
+    let initial_top_heads = {
+        let mut opts = Options::default();
+        opts.value_type = sptag::Core::VectorValueType::UInt8;
+        opts.dist_calc_method = DistCalcMethod::L2;
+        opts.index_algo_type = IndexAlgoType::BKT;
+        opts.dim = dim as i32;
+        opts.index_directory = fileio_dir.to_string_lossy().into_owned();
+        opts.layers = 2;
+        opts.select_head = true;
+        opts.ratio = 0.28;
+        opts.select_head_number_of_threads = 2;
+        opts.build_head = true;
+        opts.enable_ssd = true;
+        opts.build_ssd_index = true;
+        opts.storage = Storage::FILEIO;
+        opts.update = true;
+        opts.in_place = false;
+        opts.checksum_check = true;
+        opts.posting_page_limit = 1;
+        opts.buffer_length = 1;
+        opts.posting_vector_limit = 8;
+        opts.merge_threshold = 2;
+        opts.replica_count = 4;
+        opts.internal_result_num = 24;
+        opts.search_internal_result_num = 32;
+        opts.ssd_number_of_threads = 2;
+
+        let builder = SpannIndex::<u8>::from_options(opts);
+        builder
+            .build_index(&base_u8, n_base as SizeType, dim as i32, false)
+            .expect("build 2-layer UInt8 FILEIO SPANN");
+        builder
+            .delete_index_by_id(7)
+            .expect("delete cold VID 7 in 2-layer FILEIO");
+        builder
+            .save_index_to_folder(&fileio_dir)
+            .expect("save 2-layer UInt8 FILEIO");
+        builder
+            .shared_state()
+            .top_index
+            .load()
+            .as_ref()
+            .unwrap()
+            .get_num_samples() as usize
+    };
+
+    // 2. Import both layers via 2-shard `import-fileio` + publish `SPB1` (`layers = 2`)!
+    let w0_tikv_dir = dir.path().join("w0_tikv_l2");
+    let rep0 = run_import_fileio(ImportFileioConfig {
+        source_dir: fileio_dir.clone(),
+        output_dir: Some(w0_tikv_dir.clone()),
+        pd: pd_addr.clone(),
+        pd_http: None,
+        prefix: prefix.to_string(),
+        shard: 0,
+        num_shards: 2,
+        threads: 4,
+        pre_split_regions: 16,
+        balance_stores: false,
+        verify_samples: 16,
+        publish_spb1_shards: 2,
+    })
+    .expect("2-layer import-fileio shard 0");
+    let rep1 = run_import_fileio(ImportFileioConfig {
+        source_dir: fileio_dir.clone(),
+        output_dir: None,
+        pd: pd_addr.clone(),
+        pd_http: None,
+        prefix: prefix.to_string(),
+        shard: 1,
+        num_shards: 2,
+        threads: 4,
+        pre_split_regions: 0,
+        balance_stores: false,
+        verify_samples: 16,
+        publish_spb1_shards: 0,
+    })
+    .expect("2-layer import-fileio shard 1");
+
+    assert!(rep0.published_spb1);
+    assert!(
+        rep0.synced_nondefault_versions > 1,
+        "2-layer import must sync cold tombstone VID 7 on layer 0 plus live upper-layer heads on layer 1"
+    );
+    assert_eq!(
+        rep0.imported_postings + rep1.imported_postings,
+        rep0.total_mapping_rows as u64
+    );
+
+    // 3. Boot 2-worker `UInt8` distributed cluster (`w0` from `w0_tikv_dir` with `persistent_buffer_path`,
+    //    `w1` statelessly from `--open-base-dir` `SPB1`) + `Dispatcher`!
+    let disp_port = reserve_free_port();
+    let disp_http_port = reserve_free_port();
+    let w_ports = [reserve_free_port(), reserve_free_port()];
+    let w_http_ports = [reserve_free_port(), reserve_free_port()];
+    let slots_csv = format!("127.0.0.1:{},127.0.0.1:{}", w_ports[0], w_ports[1]);
+    let http_csv = format!("127.0.0.1:{},127.0.0.1:{}", w_http_ports[0], w_http_ports[1]);
+
+    run_with_stop_signal(
+        DistributedCli {
+            command: SubCommand::Lease {
+                pd: pd_addr.clone(),
+                prefix: prefix.to_string(),
+                lease_ttl_ms: 3_000,
+                guard_band_ms: 300,
+                action: LeaseAction::Bootstrap {
+                    slots: slots_csv.clone(),
+                    vnodes: 64,
+                },
+            },
+        },
+        None,
+    )
+    .unwrap();
+
+    let d_stop = Arc::new(AtomicBool::new(false));
+    let d_stop_c = Arc::clone(&d_stop);
+    let pd_d = pd_addr.clone();
+    let slots_d = slots_csv.clone();
+    let http_d = http_csv.clone();
+    let d_listen = format!("127.0.0.1:{disp_port}");
+    let d_http = format!("127.0.0.1:{disp_http_port}");
+    let d_handle = thread::spawn(move || {
+        run_with_stop_signal(
+            DistributedCli {
+                command: SubCommand::Dispatcher {
+                    listen: d_listen,
+                    workers: slots_d,
+                    worker_http_endpoints: Some(http_d),
+                    pd: pd_d,
+                    prefix: prefix.to_string(),
+                    vnodes: 64,
+                    lease_ttl_ms: 3_000,
+                    guard_band_ms: 300,
+                    heartbeat_ms: 200,
+                    request_timeout_ms: 5_000,
+                    http_addr: Some(d_http),
+                    stateless_gateway: false,
+                    http_threads: Some(2),
+                    auto_failover_grace_ms: 0,
+                },
+            },
+            Some(d_stop_c),
+        )
+        .unwrap();
+    });
+
+    let pb_w0 = dir.path().join("pb_w0_l2");
+    fs::create_dir_all(&pb_w0).unwrap();
+    let mut w_stops = Vec::new();
+    let mut w_handles = Vec::new();
+    for wi in 0..2usize {
+        let ws = Arc::new(AtomicBool::new(false));
+        let ws_c = Arc::clone(&ws);
+        let pd_w = pd_addr.clone();
+        let slots_w = slots_csv.clone();
+        let disp_ep = format!("127.0.0.1:{disp_port}");
+        let h_addr = format!("127.0.0.1:{}", w_http_ports[wi]);
+        let idx_opt = (wi == 0).then(|| w0_tikv_dir.clone());
+        let pb_opt = (wi == 0).then(|| pb_w0.clone());
+        let spb_opt = (wi == 1).then(|| dir.path().join("spb1_w1_l2"));
+        let wh = thread::spawn(move || {
+            run_with_stop_signal(
+                DistributedCli {
+                    command: SubCommand::Worker {
+                        worker_index: wi as i32,
+                        dispatcher: disp_ep,
+                        workers: slots_w,
+                        pd: pd_w,
+                        prefix: prefix.to_string(),
+                        value_type: "UInt8".to_string(),
+                        index_dir: idx_opt,
+                        open_base_dir: spb_opt,
+                        persistent_buffer_path: pb_opt,
+                        vnodes: 64,
+                        lease_ttl_ms: 3_000,
+                        renew_interval_ms: 300,
+                        guard_band_ms: 300,
+                        max_write_rpc_ms: 1_000,
+                        query_listen: None,
+                        index_name: "default".to_string(),
+                        query_threads: 2,
+                        max_concurrent_queries: 32,
+                        http_addr: Some(h_addr),
+                        http_threads: Some(2),
+                        enable_fault_injection: false,
+                        checkpoint_interval_sec: 0,
+                    },
+                },
+                Some(ws_c),
+            )
+            .unwrap();
+        });
+        w_stops.push(ws);
+        w_handles.push(wh);
+    }
+
+    let http_get_json = |port: &str, path: &str| -> Option<(u16, serde_json::Value)> {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).ok()?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).ok()?;
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).ok()?;
+        let code: u16 = resp.lines().next()?.split_ascii_whitespace().nth(1)?.parse().ok()?;
+        Some((code, serde_json::from_str(resp.split("\r\n\r\n").nth(1)?).ok()?))
+    };
+    let http_post_json = |port: &str, path: &str, body: &str| -> (u16, serde_json::Value) {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(25)));
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let code: u16 = resp.lines().next().unwrap().split_ascii_whitespace().nth(1).unwrap().parse().unwrap();
+        (code, serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap())
+    };
+    let http_post_bin = |port: &str, path: &str, body: &[u8]| -> (u16, Vec<u8>) {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(25)));
+        let hdr = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        s.write_all(hdr.as_bytes()).unwrap();
+        s.write_all(body).unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let he = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let code: u16 = std::str::from_utf8(&raw[..he])
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .split_ascii_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (code, raw[he..].to_vec())
+    };
+
+    wait_until(
+        Duration::from_secs(10),
+        || {
+            http_get_json(&disp_http_port, "/healthz").is_some_and(|(c, _)| c == 200)
+                && http_get_json(&w_http_ports[0], "/healthz").is_some_and(|(c, _)| c == 200)
+                && http_get_json(&w_http_ports[1], "/healthz").is_some_and(|(c, _)| c == 200)
+        },
+        "2-layer UInt8 cluster healthy",
+    );
+
+    // Cold tombstone VID 7 must already be deleted!
+    let (del7_code, _) = http_post_json(&disp_http_port, "/v1/delete", r#"{"vid":7}"#);
+    assert_eq!(del7_code, 404);
+
+    // 4. Insert 160 concentrated `UInt8` vectors across 8 batches via `/v1/bin/insert` to force
+    //    BOTH Layer-0 splits (promoting heads into Layer-1 TiKV) AND Layer-1 splits (publishing
+    //    `HeadSyncEntry(layer=1)` into both workers' in-memory `HeadIndex`)!
+    let mut inserted_vids = Vec::new();
+    for b in 0..8usize {
+        let cnt = 20usize;
+        let mut flat = Vec::with_capacity(cnt * dim);
+        for j in 0..cnt {
+            for d in 0..dim {
+                let v = if d % 12 == 0 {
+                    (212 + ((b * 3 + j) % 28)) as f32
+                } else {
+                    ((b + j + d) % 16) as f32
+                };
+                flat.push(v);
+            }
+        }
+        let wire = encode_bin_insert_request(
+            &flat,
+            cnt,
+            dim,
+            Some(&format!("u8l2-b{b}")),
+            None,
+            None,
+            true,
+            None,
+        );
+        let (ic, ib) = http_post_bin(&disp_http_port, "/v1/bin/insert", &wire);
+        assert_eq!(ic, 200, "2-layer bin insert batch {b} failed");
+        let resp = decode_bin_insert_response(&ib).unwrap();
+        inserted_vids.extend(resp.vids);
+    }
+    assert_eq!(inserted_vids.len(), 160);
+
+    // Delete the first dynamically inserted VID and verify `404` on repeat delete!
+    let deleted_dyn = inserted_vids[0];
+    let (dd_code, _) = http_post_json(&disp_http_port, "/v1/delete", &format!(r#"{{"vid":{deleted_dyn}}}"#));
+    assert_eq!(dd_code, 200);
+    let (dd2_code, _) = http_post_json(&disp_http_port, "/v1/delete", &format!(r#"{{"vid":{deleted_dyn}}}"#));
+    assert_eq!(dd2_code, 404);
+
+    // Checkpoint both workers (waits for background Layer-0 + Layer-1 splits to finish AND seals
+    // `HeadGeneration` on `w0` with `layers = 2`!)
+    let (ck0, _) = http_post_json(&w_http_ports[0], "/v1/admin/checkpoint", "{}");
+    let (ck1, _) = http_post_json(&w_http_ports[1], "/v1/admin/checkpoint", "{}");
+    assert_eq!((ck0, ck1), (200, 200));
+
+    // Wait for `HeadSyncLog(layer=1)` reconciler to converge identical `heads` count across `w0` and `w1`!
+    wait_until(
+        Duration::from_secs(10),
+        || {
+            let h0 = http_get_json(&w_http_ports[0], "/healthz")
+                .and_then(|(_, j)| j["heads"].as_u64())
+                .unwrap_or(0);
+            let h1 = http_get_json(&w_http_ports[1], "/healthz")
+                .and_then(|(_, j)| j["heads"].as_u64())
+                .unwrap_or(0);
+            h0 > initial_top_heads as u64 && h0 == h1
+        },
+        "2-layer HeadSyncLog(layer=1) promoted new top heads and converged across w0 & w1",
+    );
+
+    // Verify binary search on BOTH workers directly (`target_worker = 0` and `1`, `allow_failover = false`)
+    // never returns deleted VIDs (`7` or `deleted_dyn`) and finds live inserted vectors!
+    let probe_q: Vec<f32> = (0..dim).map(|d| if d % 12 == 0 { 223.0 } else { (d % 18) as f32 }).collect();
+    for tw in [0usize, 1usize] {
+        let s_wire = encode_bin_search_request(&probe_q, 25, Some(tw), false, None);
+        let (sc, sb) = http_post_bin(&disp_http_port, "/v1/bin/search", &s_wire);
+        assert_eq!(sc, 200);
+        let sr = decode_bin_search_response(&sb).unwrap();
+        assert!(!sr.results.is_empty());
+        for &(vid, _) in &sr.results {
+            assert_ne!(vid, 7, "deleted cold VID 7 leaked on worker {tw}");
+            assert_ne!(vid, deleted_dyn, "deleted dynamic VID {deleted_dyn} leaked on worker {tw}");
+        }
+        assert!(
+            sr.results.iter().any(|&(v, _)| v >= n_base as SizeType),
+            "worker {tw} failed to return newly inserted 2-layer UInt8 vectors"
+        );
+    }
+
+    // Reconfigure Epoch 1 -> 2 (evacuating w1) to exercise `prepare_epoch` & `rebind_worker` across `layers = 2`!
+    let (rc_code, _) = http_post_json(
+        &disp_http_port,
+        "/v1/admin/reconfigure",
+        &serde_json::json!({
+            "expected_epoch": 1,
+            "slots": [format!("127.0.0.1:{}", w_ports[0]), ""],
+            "worker_http_endpoints": [format!("127.0.0.1:{}", w_http_ports[0]), ""],
+            "vnodes": 64,
+            "timeout_sec": 10
+        })
+        .to_string(),
+    );
+    assert_eq!(rc_code, 200);
+
+    for ws in &w_stops {
+        ws.store(true, Ordering::Release);
+    }
+    for wh in w_handles {
+        wh.join().unwrap();
+    }
+    d_stop.store(true, Ordering::Release);
+    d_handle.join().unwrap();
+
+    // Verify `w0`'s sealed 2-layer `HeadGeneration` (`pb_w0/headsync/CURRENT`) reloads cleanly offline!
+    assert!(
+        pb_w0.join("headsync").join("CURRENT").is_file(),
+        "2-layer checkpoint must seal HeadGeneration CURRENT"
+    );
+    let reopened = SpannIndex::<u8>::new();
+    reopened.update_options(|o| {
+        o.persistent_buffer_path = pb_w0.to_string_lossy().into_owned();
+        o.recovery = true;
+        o.tikv_pd_addresses = pd_addr.clone();
+        o.tikv_key_prefix = prefix.to_string();
+    });
+    reopened
+        .load_from_folder(&w0_tikv_dir)
+        .expect("reload 2-layer UInt8 index from sealed HeadGeneration");
+    let reloaded_heads = reopened
+        .shared_state()
+        .top_index
+        .load()
+        .as_ref()
+        .unwrap()
+        .get_num_samples() as usize;
+    assert!(reloaded_heads > initial_top_heads);
+}
+
+// ============================================================================
+// 13. Complete Single-Node -> Distributed Feature Parity Matrix:
+//     - `Int8` + `Cosine` unnormalized HTTP & Binary gateway query/insert normalization
+//     - `Int16` + `InnerProduct` distributed multi-worker Insert / Split / Delete / Search
+//     - Distributed `MetadataSet` + `search_index_with_filter` (`FilterTest` parity)
+//     - Distributed `SpannResultIterator` (`get_iterator` + filter, `IterativeScanTest` parity)
+//     - Distributed `reset_index_by_id` + stale-vs-live version dedup max-heap ordering (`DedupCandidateTest` parity)
+// ============================================================================
+
+#[test]
+fn test_distributed_all_types_cosine_filter_metadata_iterator_and_dedup_visibility() {
+    use sptag::Core::Graph::MemMetadataSet;
+    use sptag::Core::{MetadataSet, VectorValueType};
+    use sptag::DistributedCluster::{
+        decode_bin_search_response, encode_bin_insert_request, encode_bin_search_request,
+        run_with_stop_signal, DistributedCli, LeaseAction, SubCommand,
+    };
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let dir = ScopedDir::new("dist_full_parity_matrix");
+    let cluster = MockTikvCluster::start();
+
+    // ---- Part A: `Int8` + `Cosine` over Distributed HTTP & Binary Gateways (unnormalized inputs) ----
+    {
+        let prefix = "cos_i8_dist";
+        let dim = 16usize;
+        let n_base = 128usize;
+        let cold_dir = dir.path().join("cos_i8_cold");
+        fs::create_dir_all(&cold_dir).unwrap();
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0xC051_9E08);
+        let mut base_i8 = vec![0i8; n_base * dim];
+        for i in 0..n_base {
+            for d in 0..dim {
+                base_i8[i * dim + d] = if d == (i % dim) {
+                    90 + rng.gen_range(0..25)
+                } else {
+                    rng.gen_range(-10..10)
+                };
+            }
+        }
+        {
+            let mut opts = Options::default();
+            opts.value_type = VectorValueType::Int8;
+            opts.dist_calc_method = DistCalcMethod::Cosine;
+            opts.index_algo_type = IndexAlgoType::BKT;
+            opts.dim = dim as i32;
+            opts.index_directory = cold_dir.to_string_lossy().into_owned();
+            opts.select_head = true;
+            opts.ratio = 0.2;
+            opts.build_head = true;
+            opts.enable_ssd = true;
+            opts.build_ssd_index = true;
+            opts.storage = Storage::TIKVIO;
+            opts.tikv_pd_addresses = cluster.pd_addr.clone();
+            opts.tikv_key_prefix = prefix.to_string();
+            opts.distributed_version_map = true;
+            opts.share_db = true;
+            opts.update = true;
+            opts.in_place = false;
+            opts.posting_page_limit = 1;
+            opts.posting_vector_limit = 16;
+            opts.replica_count = 2;
+            opts.internal_result_num = 16;
+            opts.search_internal_result_num = 16;
+
+            let idx = SpannIndex::<i8>::from_options(opts);
+            idx.build_index(bytemuck::cast_slice(&base_i8), n_base as SizeType, dim as i32, false)
+                .expect("build Int8 Cosine TIKVIO");
+            idx.save_index_to_folder(&cold_dir).unwrap();
+        }
+        assert!(SpannIndex::<i8>::publish_distributed_base(
+            &cold_dir,
+            &cluster.pd_addr,
+            prefix,
+            2,
+        ));
+
+        let disp_port = reserve_free_port();
+        let disp_http = reserve_free_port();
+        let w_ports = [reserve_free_port(), reserve_free_port()];
+        let w_https = [reserve_free_port(), reserve_free_port()];
+        let slots_csv = format!("127.0.0.1:{},127.0.0.1:{}", w_ports[0], w_ports[1]);
+        let http_csv = format!("127.0.0.1:{},127.0.0.1:{}", w_https[0], w_https[1]);
+
+        run_with_stop_signal(
+            DistributedCli {
+                command: SubCommand::Lease {
+                    pd: cluster.pd_addr.clone(),
+                    prefix: prefix.to_string(),
+                    lease_ttl_ms: 2_500,
+                    guard_band_ms: 250,
+                    action: LeaseAction::Bootstrap {
+                        slots: slots_csv.clone(),
+                        vnodes: 64,
+                    },
+                },
+            },
+            None,
+        )
+        .unwrap();
+
+        let d_stop = Arc::new(AtomicBool::new(false));
+        let d_stop_c = Arc::clone(&d_stop);
+        let pd_d = cluster.pd_addr.clone();
+        let s_d = slots_csv.clone();
+        let h_d = http_csv.clone();
+        let dl = format!("127.0.0.1:{disp_port}");
+        let dh = format!("127.0.0.1:{disp_http}");
+        let d_h = thread::spawn(move || {
+            run_with_stop_signal(
+                DistributedCli {
+                    command: SubCommand::Dispatcher {
+                        listen: dl,
+                        workers: s_d,
+                        worker_http_endpoints: Some(h_d),
+                        pd: pd_d,
+                        prefix: prefix.to_string(),
+                        vnodes: 64,
+                        lease_ttl_ms: 2_500,
+                        guard_band_ms: 250,
+                        heartbeat_ms: 200,
+                        request_timeout_ms: 4_000,
+                        http_addr: Some(dh),
+                        stateless_gateway: false,
+                        http_threads: Some(2),
+                        auto_failover_grace_ms: 0,
+                    },
+                },
+                Some(d_stop_c),
+            )
+            .unwrap();
+        });
+
+        let mut ws_vec = Vec::new();
+        let mut wh_vec = Vec::new();
+        for wi in 0..2usize {
+            let ws = Arc::new(AtomicBool::new(false));
+            let ws_c = Arc::clone(&ws);
+            let pd_w = cluster.pd_addr.clone();
+            let s_w = slots_csv.clone();
+            let dep = format!("127.0.0.1:{disp_port}");
+            let ha = format!("127.0.0.1:{}", w_https[wi]);
+            let spb = dir.path().join(format!("cos_i8_spb_{wi}"));
+            wh_vec.push(thread::spawn(move || {
+                run_with_stop_signal(
+                    DistributedCli {
+                        command: SubCommand::Worker {
+                            worker_index: wi as i32,
+                            dispatcher: dep,
+                            workers: s_w,
+                            pd: pd_w,
+                            prefix: prefix.to_string(),
+                            value_type: "Int8".to_string(),
+                            index_dir: None,
+                            open_base_dir: Some(spb),
+                            persistent_buffer_path: None,
+                            vnodes: 64,
+                            lease_ttl_ms: 2_500,
+                            renew_interval_ms: 300,
+                            guard_band_ms: 250,
+                            max_write_rpc_ms: 800,
+                            query_listen: None,
+                            index_name: "default".to_string(),
+                            query_threads: 2,
+                            max_concurrent_queries: 32,
+                            http_addr: Some(ha),
+                            http_threads: Some(2),
+                            enable_fault_injection: false,
+                            checkpoint_interval_sec: 0,
+                        },
+                    },
+                    Some(ws_c),
+                )
+                .unwrap();
+            }));
+            ws_vec.push(ws);
+        }
+
+        let http_ok = |port: &str| -> bool {
+            let Ok(mut s) = TcpStream::connect(format!("127.0.0.1:{port}")) else {
+                return false;
+            };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = s.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            let mut r = String::new();
+            let _ = s.read_to_string(&mut r);
+            r.contains("200 OK")
+        };
+        wait_until(
+            Duration::from_secs(10),
+            || http_ok(&disp_http) && http_ok(&w_https[0]) && http_ok(&w_https[1]),
+            "Int8 Cosine cluster healthy",
+        );
+
+        // Insert an unnormalized Int8 direction `[60, 60, 0, ..., 0]` and query with a differently
+        // scaled unnormalized vector `[10, 10, 0, ..., 0]`: Cosine normalization MUST rank it #1 with ~0 distance!
+        let mut dir_vec = vec![0.0f32; dim];
+        dir_vec[0] = 60.0;
+        dir_vec[1] = 60.0;
+        let ins_wire =
+            encode_bin_insert_request(&dir_vec, 1, dim, Some("cos-i8-1"), None, None, true, None);
+        let mut sock = TcpStream::connect(format!("127.0.0.1:{disp_http}")).unwrap();
+        write!(
+            sock,
+            "POST /v1/bin/insert HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            ins_wire.len()
+        )
+        .unwrap();
+        sock.write_all(&ins_wire).unwrap();
+        let mut raw_ins = Vec::new();
+        sock.read_to_end(&mut raw_ins).unwrap();
+        let ins_he = raw_ins.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let ins_vid = sptag::DistributedCluster::decode_bin_insert_response(&raw_ins[ins_he..])
+            .unwrap()
+            .vids[0];
+
+        let mut q_unnorm = vec![0.0f32; dim];
+        q_unnorm[0] = 10.0;
+        q_unnorm[1] = 10.0;
+        let srch_wire = encode_bin_search_request(&q_unnorm, 5, None, true, None);
+        let mut sock2 = TcpStream::connect(format!("127.0.0.1:{disp_http}")).unwrap();
+        write!(
+            sock2,
+            "POST /v1/bin/search HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            srch_wire.len()
+        )
+        .unwrap();
+        sock2.write_all(&srch_wire).unwrap();
+        let mut raw_s = Vec::new();
+        sock2.read_to_end(&mut raw_s).unwrap();
+        let s_he = raw_s.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let cos_sr = decode_bin_search_response(&raw_s[s_he..]).unwrap();
+        assert_eq!(cos_sr.results[0].0, ins_vid, "Cosine unnormalized query must hit colinear Int8 vector #1");
+        assert!(cos_sr.results[0].1 >= 0.0, "Cosine distance must be non-negative after query normalization");
+
+        for ws in ws_vec {
+            ws.store(true, Ordering::Release);
+        }
+        for wh in wh_vec {
+            wh.join().unwrap();
+        }
+        d_stop.store(true, Ordering::Release);
+        d_h.join().unwrap();
+    }
+
+    // ---- Part B: `Int16` + `InnerProduct` 2-Worker Distributed Insert / Split / Delete / Search ----
+    {
+        let prefix = "ip_i16_dist";
+        let dim = 12usize;
+        let n_base = 120usize;
+        let i16_dir = dir.path().join("i16_seed");
+        let idx_dir = i16_dir.join("index");
+        fs::create_dir_all(&idx_dir).unwrap();
+
+        let mut base_i16 = vec![0i16; n_base * dim];
+        for i in 0..n_base {
+            for d in 0..dim {
+                base_i16[i * dim + d] = if d == (i % dim) { 1200 + (i as i16) } else { 15 };
+            }
+        }
+        {
+            let mut opts = Options::default();
+            opts.value_type = VectorValueType::Int16;
+            opts.dist_calc_method = DistCalcMethod::InnerProduct;
+            opts.index_algo_type = IndexAlgoType::BKT;
+            opts.dim = dim as i32;
+            opts.index_directory = idx_dir.to_string_lossy().into_owned();
+            opts.select_head = true;
+            opts.ratio = 0.2;
+            opts.build_head = true;
+            opts.enable_ssd = true;
+            opts.build_ssd_index = true;
+            opts.storage = Storage::TIKVIO;
+            opts.tikv_pd_addresses = cluster.pd_addr.clone();
+            opts.tikv_key_prefix = prefix.to_string();
+            opts.distributed_version_map = true;
+            opts.update = true;
+            opts.in_place = false;
+            opts.posting_page_limit = 1;
+            opts.posting_vector_limit = 16;
+            opts.replica_count = 2;
+            opts.internal_result_num = 16;
+            opts.search_internal_result_num = 16;
+
+            let seed = SpannIndex::<i16>::from_options(opts);
+            seed.build_index(bytemuck::cast_slice(&base_i16), n_base as SizeType, dim as i32, false)
+                .expect("build Int16 IP TIKVIO");
+            seed.save_index_to_folder(&idx_dir).unwrap();
+        }
+
+        let d_port = reserve_free_port();
+        let w_ports = [reserve_free_port(), reserve_free_port()];
+        let auth = Arc::new(MembershipLease::new(cluster.connect_io(prefix) as Arc<dyn KeyValueIO>));
+        let slot_eps: Vec<String> = w_ports.iter().map(|p| MembershipLease::format_endpoint("127.0.0.1", p)).collect();
+        auth.bootstrap(&slot_eps, 64).unwrap();
+        let peer_addrs: Vec<(String, String)> = w_ports.iter().map(|p| ("127.0.0.1".to_string(), p.clone())).collect();
+        let disp = DispatcherNode::initialize(("127.0.0.1".to_string(), d_port.clone()), peer_addrs.clone(), 64).unwrap();
+        disp.set_authority(Some(Arc::clone(&auth)));
+        disp.start().unwrap();
+
+        let mut i16_indices = Vec::new();
+        let mut i16_workers = Vec::new();
+        for wi in 0..2usize {
+            let wc = dir.path().join(format!("i16_w{wi}"));
+            copy_dir_recursive(&idx_dir, &wc);
+            let w = WorkerNode::initialize(
+                wi as i32,
+                ("127.0.0.1".to_string(), d_port.clone()),
+                peer_addrs.clone(),
+                vec![cluster.pd_addr.clone()],
+                64,
+            )
+            .unwrap();
+            w.set_authority(Arc::clone(&auth));
+            let idx = Arc::new(SpannIndex::<i16>::new());
+            idx.update_options(|o| {
+                o.tikv_pd_addresses = cluster.pd_addr.clone();
+                o.tikv_key_prefix = prefix.to_string();
+            });
+            idx.load_from_folder(&wc).unwrap();
+            idx.set_worker(Some(Arc::clone(&w))).unwrap();
+            w.start().unwrap();
+            i16_indices.push(idx);
+            i16_workers.push(w);
+        }
+        wait_until(Duration::from_secs(8), || disp.all_workers_acked(), "Int16 workers acked");
+
+        let mut dyn_i16 = vec![10i16; 24 * dim];
+        for j in 0..24 {
+            dyn_i16[j * dim] = 5000 + (j as i16) * 20;
+        }
+        let i16_vids = i16_indices[1]
+            .add_index_distributed(bytemuck::cast_slice(&dyn_i16), 24, dim as i32, None, false, false, None, None)
+            .unwrap();
+        i16_workers[1].flush_remote_appends().unwrap();
+        wait_until(
+            Duration::from_secs(10),
+            || i16_indices[0].all_finished() && i16_indices[1].all_finished(),
+            "Int16 splits settled",
+        );
+        i16_indices[0].delete_index_by_id(i16_vids[23]).unwrap();
+
+        let mut q_i16 = vec![10i16; dim];
+        q_i16[0] = 5400;
+        let mut qr_i16 = QueryResult::new(bytemuck::cast_slice(&q_i16), 10, false);
+        i16_indices[0].search_index(&mut qr_i16, false).unwrap();
+        assert!(qr_i16.results.iter().all(|r| r.vid != i16_vids[23]));
+        assert!(qr_i16.results.iter().any(|r| r.vid == i16_vids[22]));
+
+        for idx in &i16_indices {
+            let _ = idx.set_worker(None);
+        }
+        for w in i16_workers {
+            w.shutdown();
+        }
+        disp.shutdown();
+    }
+
+    // ---- Part C: Distributed `MetadataSet` + `search_index_with_filter` + `SpannResultIterator`
+    //              + `reset_index_by_id` + Stale/Deleted Deduplication Max-Heap Invariant ----
+    {
+        let prefix = "meta_iter_dedup";
+        let seed_dir = dir.path().join("meta_seed");
+        let idx_dir = seed_dir.join("index");
+        fs::create_dir_all(&idx_dir).unwrap();
+
+        let n_base = 160usize;
+        let base_vecs = make_clustered_vectors(n_base, 9090);
+        let init_meta: Vec<Vec<u8>> = (0..n_base)
+            .map(|i| if i % 2 == 0 { b"even".to_vec() } else { b"odd".to_vec() })
+            .collect();
+        {
+            let mut opts = Options::default();
+            opts.dim = DIM as i32;
+            opts.dist_calc_method = DistCalcMethod::L2;
+            opts.index_algo_type = IndexAlgoType::BKT;
+            opts.index_directory = idx_dir.to_string_lossy().into_owned();
+            opts.select_head = true;
+            opts.ratio = 0.18;
+            opts.build_head = true;
+            opts.enable_ssd = true;
+            opts.build_ssd_index = true;
+            opts.storage = Storage::TIKVIO;
+            opts.tikv_pd_addresses = cluster.pd_addr.clone();
+            opts.tikv_key_prefix = prefix.to_string();
+            opts.distributed_version_map = true;
+            opts.update = true;
+            opts.in_place = false;
+            opts.posting_page_limit = 1;
+            opts.posting_vector_limit = 16;
+            opts.merge_threshold = 4;
+            opts.replica_count = 3;
+            opts.internal_result_num = 20;
+            opts.search_internal_result_num = 24;
+
+            let idx = SpannIndex::<f32>::from_options(opts);
+            let mset: Arc<dyn MetadataSet> = Arc::new(MemMetadataSet::from_entries(&init_meta));
+            idx.set_metadata(Some(mset));
+            idx.build_index(bytemuck::cast_slice(&base_vecs), n_base as SizeType, DIM as i32, false)
+                .unwrap();
+            idx.save_index_to_folder(&idx_dir).unwrap();
+        }
+
+        let d_port = reserve_free_port();
+        let w_ports: Vec<(String, String)> = (0..2)
+            .map(|_| ("127.0.0.1".to_string(), reserve_free_port()))
+            .collect();
+        let auth = Arc::new(MembershipLease::new(cluster.connect_io(prefix) as Arc<dyn KeyValueIO>));
+        let slot_eps: Vec<String> = w_ports
+            .iter()
+            .map(|(h, p)| MembershipLease::format_endpoint(h, p))
+            .collect();
+        auth.bootstrap(&slot_eps, 64).unwrap();
+        let disp = DispatcherNode::initialize(("127.0.0.1".to_string(), d_port.clone()), w_ports.clone(), 64).unwrap();
+        disp.set_authority(Some(Arc::clone(&auth)));
+        disp.start().unwrap();
+
+        let disp_ep = ("127.0.0.1".to_string(), d_port.clone());
+        let (idx0, w0) = open_worker_spann(
+            &cluster,
+            prefix,
+            &idx_dir,
+            &dir.path().join("meta_w0"),
+            MembershipLeaseConfig::default(),
+            0,
+            &disp_ep,
+            &w_ports,
+        );
+        let (idx1, w1) = open_worker_spann(
+            &cluster,
+            prefix,
+            &idx_dir,
+            &dir.path().join("meta_w1"),
+            MembershipLeaseConfig::default(),
+            1,
+            &disp_ep,
+            &w_ports,
+        );
+        wait_until(Duration::from_secs(8), || disp.all_workers_acked(), "meta/iter workers acked");
+
+        // Dynamically insert 20 vectors with metadata (`even` / `odd`) on `idx0` triggering splits!
+        let dyn_vecs = make_clustered_vectors(20, 9191);
+        let dyn_tags: Vec<Vec<u8>> = (0..20)
+            .map(|i| if i % 2 == 0 { b"even".to_vec() } else { b"odd".to_vec() })
+            .collect();
+        let dyn_meta: Arc<dyn MetadataSet> = Arc::new(MemMetadataSet::from_entries(&dyn_tags));
+        let dyn_vids = idx0
+            .add_index_distributed(
+                bytemuck::cast_slice(&dyn_vecs),
+                20,
+                DIM as i32,
+                Some(dyn_meta),
+                false,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+        w0.flush_remote_appends().unwrap();
+        wait_until(
+            Duration::from_secs(10),
+            || idx0.all_finished() && idx1.all_finished(),
+            "meta/iter splits finished",
+        );
+
+        // Delete VID 2 (even), delete & revive VID 6 (`reset_index_by_id`, cluster 0), and permanently delete `dyn_vids[0]`!
+        idx1.delete_index_by_id(2).unwrap();
+        assert!(!idx0.contain_sample(2));
+        idx0.delete_index_by_id(6).unwrap();
+        assert!(!idx1.contain_sample(6));
+        idx1.reset_index_by_id(6).unwrap();
+        assert!(
+            idx0.contain_sample(6),
+            "reset_index_by_id across distributed TikvVersionMap must revive cold entry!"
+        );
+        idx0.delete_index_by_id(dyn_vids[0]).unwrap();
+
+        // 1. Verify `search_index_with_filter` (`even` only) + max-heap ascending distance invariant!
+        let only_even = |m: &[u8]| -> bool { m == b"even" };
+        let mut f_qr = QueryResult::new(bytemuck::cast_slice(&base_vecs[0..DIM]), 16, true);
+        idx0.search_index_with_filter(&mut f_qr, &only_even, 0, false)
+            .unwrap();
+        let valid_hits: Vec<_> = f_qr.results.iter().filter(|r| r.vid >= 0).collect();
+        assert!(valid_hits.len() >= 8);
+        for pair in valid_hits.windows(2) {
+            assert!(
+                pair[0].dist <= pair[1].dist + 1e-6,
+                "max-heap ascending order violated after version/filter dedup: {} > {}",
+                pair[0].dist,
+                pair[1].dist
+            );
+        }
+        for r in &valid_hits {
+            assert_eq!(r.meta, b"even");
+            assert_ne!(r.vid, 2);
+            assert_ne!(r.vid, dyn_vids[0]);
+        }
+
+        // 2. Verify `SpannResultIterator` (`get_iterator`, both unfiltered on `idx1` and filtered on `idx0`)!
+        let mut seen_unfiltered = std::collections::HashSet::new();
+        let mut prev_dist = -1.0f32;
+        let mut iter1 = idx1
+            .get_iterator(bytemuck::cast_slice(&base_vecs[0..DIM]), false, None, 0)
+            .unwrap();
+        for _ in 0..10 {
+            let batch = iter1.next(6);
+            if batch.result_num == 0 {
+                break;
+            }
+            for item in &batch.results[..batch.result_num] {
+                assert!(item.vid >= 0);
+                assert_ne!(item.vid, 2);
+                assert_ne!(item.vid, dyn_vids[0]);
+                assert!(
+                    seen_unfiltered.insert(item.vid),
+                    "duplicate VID {} in distributed SpannResultIterator",
+                    item.vid
+                );
+                if !item.relax_mono {
+                    assert!(
+                        item.dist + 1e-5 >= prev_dist,
+                        "non-monotonic iterator distance before relax_mono: {} < {}",
+                        item.dist,
+                        prev_dist
+                    );
+                }
+                prev_dist = item.dist;
+            }
+        }
+        iter1.close();
+        assert!(
+            seen_unfiltered.len() >= 25 && seen_unfiltered.contains(&0) && seen_unfiltered.contains(&6),
+            "distributed iterator must stream live & revived VIDs (got {} unique hits)",
+            seen_unfiltered.len()
+        );
+
+        let filter_arc: sptag::Core::Graph::FilterFn = Arc::new(|m: &[u8]| m == b"odd");
+        let mut iter_odd = idx0
+            .get_iterator(
+                bytemuck::cast_slice(&base_vecs[DIM..2 * DIM]),
+                false,
+                Some(filter_arc),
+                0,
+            )
+            .unwrap();
+        let odd_batch = iter_odd.next(8);
+        iter_odd.close();
+        assert!(odd_batch.result_num >= 4);
+        for item in &odd_batch.results[..odd_batch.result_num] {
+            assert_eq!(item.meta, b"odd");
+        }
+
+        let _ = idx0.set_worker(None);
+        let _ = idx1.set_worker(None);
+        w0.shutdown();
+        w1.shutdown();
+        disp.shutdown();
+    }
+}
+
+

@@ -33,7 +33,7 @@ Usage: ./Tools/ci/run_local_ci.sh [options]
 
 Options:
   --suite <name>         Suite to run: quick (default), all, docs, unit, dynamic-layer,
-                         distributed, distributed-containers, distributed-tikv,
+                         distributed, distributed-containers, distributed-tikv, sift10m-distributed,
                          asan, tikv-mock, rabitq, record-sift10m, verify-sift10m, ab, sift
   --profile <name>       Benchmark profile name in Tools/ci/profiles/ (for --suite sift)
   --profile-file <path>  Custom benchmark profile JSON file (for --suite sift)
@@ -202,7 +202,40 @@ run_rabitq() {
 
 run_distributed() {
   RUSTFLAGS="${RUSTFLAGS:--D warnings}" cargo test --release --lib \
-    --test DistributedTest --test DistributedFaultRecoveryTest -- --test-threads=1
+    --test DistributedTest \
+    --test DistributedFaultRecoveryTest \
+    --test TiKVIOTest \
+    --test MultiIndexExperiment \
+    -- --test-threads=1
+}
+
+run_sift10m_distributed() {
+  build_baseline
+  RUSTFLAGS="${RUSTFLAGS:--D warnings}" cargo build --release --bin distributed --bin indexbuilder
+  if [ ! -f "$SIFT_DATA_DIR/sift-first-10m.u8bin" ] && \
+     [ ! -f "$SIFT_DATA_DIR/sift-first-11m.u8bin" ] && \
+     [ ! -f "$SIFT_DATA_DIR/bigann_base.u8bin" ]; then
+    echo "=== [sift10m-distributed] SIFT10M dataset not found in $SIFT_DATA_DIR; auto-downloading 10M ==="
+    python3 Tools/ci/prepare_sift_data.py --scale 10m --output-dir "$SIFT_DATA_DIR"
+  fi
+  local dist_work="$WORK_DIR/sift10m-distributed"
+  if [ -n "$SCRATCH_DIR" ]; then
+    dist_work="$SCRATCH_DIR/sift10m-distributed"
+  fi
+  local cache_arg=()
+  if [ -d "$(dirname "$SIFT_DATA_DIR")/sift10m-ci-cache" ]; then
+    cache_arg=(--cache-dir "$(dirname "$SIFT_DATA_DIR")/sift10m-ci-cache")
+  elif [ -n "$SCRATCH_DIR" ]; then
+    cache_arg=(--cache-dir "$SCRATCH_DIR/sift-cache")
+  fi
+  python3 Tools/ci/sift_eval_gate.py sift-profile \
+    --profile sift10m-distributed-scaling \
+    --binary "$REPO_ROOT/target/release/SPTAGTest" \
+    --exact-truth-binary "$REPO_ROOT/target/release/exact_truth" \
+    --sift-data-dir "$SIFT_DATA_DIR" \
+    "${cache_arg[@]}" \
+    --work-dir "$dist_work" \
+    --perf-mode "$PERF_MODE"
 }
 
 run_distributed_containers() {
@@ -359,6 +392,7 @@ case "$SUITE" in
   distributed) run_distributed ;;
   distributed-containers) run_distributed_containers ;;
   distributed-tikv) bash Tools/ci/run_real_tikv_ci.sh ;;
+  sift10m-distributed) run_sift10m_distributed ;;
   record-sift10m) run_record_sift10m ;;
   verify-sift10m) run_verify_sift10m ;;
   ab) run_ab ;;
@@ -372,6 +406,9 @@ case "$SUITE" in
     run_docs
     run_unit
     run_dynamic_layer
+    run_tikv_mock
+    run_rabitq
+    run_distributed
     run_asan
     run_ab
     ;;

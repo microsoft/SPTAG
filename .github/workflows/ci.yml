@@ -111,7 +111,7 @@ jobs:
           - name: rabitq
             suites: '--only-suite RaBitQQuantizerTest --only-suite ReconstructIndexSimilarityTest'
           - name: distributed
-            suites: '--only-suite DistributedTest --only-suite DistributedFaultRecoveryTest'
+            suites: '--only-suite DistributedTest --only-suite DistributedFaultRecoveryTest --only-suite MultiIndexExperiment'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         env:

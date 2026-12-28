@@ -16,6 +16,7 @@ on:
           - sift10m-fileio-layer1-matched
           - sift10m-fileio-layer2
           - sift10m-both
+          - sift10m-distributed-scaling
       perf_mode:
         description: 'How to treat throughput/latency regressions (correctness & recall always fail hard)'
         required: true
@@ -91,6 +92,8 @@ jobs:
           ln -sf "$PWD/target/release/SPTAGTest" Release/SPTAGTest
           ln -sf "$PWD/target/release/exact_truth" Release/exact_truth
           ln -sf "$PWD/target/release/check_count" Release/check_count
+          ln -sf "$PWD/target/release/distributed" Release/distributed
+          ln -sf "$PWD/target/release/indexbuilder" Release/indexbuilder
 
           BASE_BIN=""
           if [ "${{ github.event_name }}" = "pull_request" ]; then

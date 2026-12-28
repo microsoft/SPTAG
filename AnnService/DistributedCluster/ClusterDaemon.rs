@@ -2137,7 +2137,21 @@ impl<T: VectorElement> TypedWorkerHandle for TypedSpannHandle<T> {
         if query.len() != self.feature_dim() || k == 0 {
             return Err(ErrorCode::DimensionSizeMismatch);
         }
-        let qbytes = f32_row_to_elem_bytes::<T>(query);
+        let mut qbytes = if self.idx.get_dist_calc_method() == DistCalcMethod::Cosine
+            && self.idx.get_quantizer().is_some()
+        {
+            let mut fnorm = query.to_vec();
+            crate::Core::normalize_vector_slice::<f32>(&mut fnorm);
+            f32_row_to_elem_bytes::<T>(&fnorm)
+        } else {
+            f32_row_to_elem_bytes::<T>(query)
+        };
+        if self.idx.get_dist_calc_method() == DistCalcMethod::Cosine
+            && self.idx.get_quantizer().is_none()
+        {
+            let typed_slice: &mut [T] = bytemuck::cast_slice_mut(&mut qbytes);
+            crate::Core::normalize_vector_slice::<T>(typed_slice);
+        }
         let mut qr = QueryResult::new(&qbytes, k, false);
         self.idx.search_index(&mut qr, false)?;
         let mut out = Vec::with_capacity(k);
@@ -2279,8 +2293,11 @@ impl<T: VectorElement> TypedWorkerHandle for TypedSpannHandle<T> {
     }
 
     fn rebind_worker(&self, worker: &Arc<WorkerNode>) -> Result<(), String> {
-        if let Some(ds) = self.idx.dynamic_searcher(0) {
-            let _ = ds.refresh_distributed_metadata();
+        let num_layers = self.idx.shared_state().extra_searchers.read().len().max(1);
+        for l in 0..num_layers {
+            if let Some(ds) = self.idx.dynamic_searcher(l) {
+                let _ = ds.refresh_distributed_metadata();
+            }
         }
         let samples = self.idx.get_num_samples();
         if samples > 0 {
@@ -2317,23 +2334,40 @@ impl<T: VectorElement> TypedWorkerHandle for TypedSpannHandle<T> {
             return Ok(true);
         }
         auth.confirm_ready(&r, slot, &ep, || {
-            let ds = self.idx.dynamic_searcher(0).ok_or(ErrorCode::EmptyIndex)?;
-            let db = ds.baseline_db();
+            let num_layers = self.idx.shared_state().extra_searchers.read().len().max(1);
+            let ds0 = self.idx.dynamic_searcher(0).ok_or(ErrorCode::EmptyIndex)?;
             let timeout = Duration::from_secs(2);
-            for key in ["vi:0", "vc:0", "vm:0"] {
-                if db.get_str(key, timeout)?.is_none_or(|v| v.len() != std::mem::size_of::<SizeType>()) {
+            for l in 0..num_layers {
+                let dsl = self.idx.dynamic_searcher(l).ok_or(ErrorCode::EmptyIndex)?;
+                let dbl = dsl.baseline_db();
+                for key in [format!("vi:{l}"), format!("vc:{l}"), format!("vm:{l}")] {
+                    if dbl
+                        .get_str(&key, timeout)?
+                        .is_none_or(|v| v.len() != std::mem::size_of::<SizeType>())
+                    {
+                        return Err(ErrorCode::DiskIOFail);
+                    }
+                }
+                dsl.refresh_distributed_metadata()?;
+                let records = StructuralJournal::new(dbl.clone(), l)
+                    .list()
+                    .ok_or(ErrorCode::DiskIOFail)?;
+                if records
+                    .iter()
+                    .any(|(_, val)| crate::Core::SPANN::Distributed::StructuralRecord::decode(val).is_none())
+                {
                     return Err(ErrorCode::DiskIOFail);
                 }
             }
-            ds.refresh_distributed_metadata()?;
+            let top_ds = self
+                .idx
+                .dynamic_searcher(num_layers - 1)
+                .ok_or(ErrorCode::EmptyIndex)?;
             let shards = r.prev_slots.len().max(r.slots.len()) as i32;
-            let log = HeadSyncLog::new(db.clone(), slot as i32, 500);
-            ds.prepare_head_cut(&log, shards)?;
-            let records = StructuralJournal::new(db.clone(), 0).list().ok_or(ErrorCode::DiskIOFail)?;
-            if records.iter().any(|(_, val)| crate::Core::SPANN::Distributed::StructuralRecord::decode(val).is_none()) {
-                return Err(ErrorCode::DiskIOFail);
-            }
-            db.scan_prefix("wal/rappend-grant/", 1, timeout)?;
+            let log = HeadSyncLog::new(top_ds.baseline_db().clone(), slot as i32, 500);
+            top_ds.prepare_head_cut(&log, shards)?;
+            ds0.baseline_db()
+                .scan_prefix("wal/rappend-grant/", 1, timeout)?;
             Ok(())
         })?;
         Ok(false)
@@ -4347,6 +4381,9 @@ pub fn run_with_stop_signal(
                 let h_ref = Arc::clone(&typed_handle);
                 let stop_ref = Arc::clone(&http_stop);
                 let inflight_ref = Arc::clone(&inflight_queries);
+                let exec_sem_ref = Arc::new(tokio::sync::Semaphore::new(
+                    (query_threads.max(1) * 4).clamp(16, 256),
+                ));
 
                 rt.spawn(async move {
                     while !stop_ref.load(Ordering::Acquire) {
@@ -4359,6 +4396,7 @@ pub fn run_with_stop_signal(
                         let w = Arc::clone(&w_ref);
                         let h = Arc::clone(&h_ref);
                         let inflight = Arc::clone(&inflight_ref);
+                        let exec_sem = Arc::clone(&exec_sem_ref);
                         let conn_stop = Arc::clone(&stop_ref);
 
                         tokio::spawn(async move {
@@ -4503,12 +4541,14 @@ pub fn run_with_stop_signal(
                                         }
                                     };
 
+                                    let _exec_permit = exec_sem.acquire().await.ok();
                                     let h_blocking = Arc::clone(&h);
                                     let res = tokio::task::spawn_blocking(move || {
                                         h_blocking.search_f32(&q_vec, k)
                                     })
                                     .await
                                     .unwrap_or(Err(ErrorCode::Fail));
+                                    drop(_exec_permit);
 
                                     if hit_fault("worker.search.drop_reply", worker_index as i64)
                                         .is_some()

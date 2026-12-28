@@ -315,24 +315,24 @@ Peer Reconciler (sealed local cut or zero; `hs/c/<node>/<S>` is only an acknowle
 - **Block VID Reservation & 1-RTT Dynamic Version Materialization**: `VmReservationCoalescer` pre-reserves contiguous VID blocks at large worker counts (`> 4` workers) and caches observed `vm:0` bytes, while `TikvVersionMap` coalesces concurrent `vc:0` advances and materializes dynamic per-VID versions directly via 1-RTT `multi_compare_and_swap(..., not_exist = true)`. Steady-state receiver `BatchAppendWAL` recovery runs only on ring/epoch changes or local pending failures.
 - **Stateless Multi-Active Gateways & Zero-Copy Binary Endpoints**: `distributed dispatcher --stateless-gateway` runs horizontally scalable HTTP gateways synchronized via `MembershipLease` and per-epoch `membership/v2/http_endpoints/<epoch>` (staged before epoch activation for zero-lag endpoint visibility). Both `Dispatcher` and `Worker` expose `POST /v1/bin/search` (`SPBS`/`SPBR`) and `POST /v1/bin/insert` (`SPBI`/`SPBO`, cross-protocol SHA-256 `request_id` compatible with JSON `/v1/insert`), and `Dispatcher` forwards JSON requests upstream to `Worker` over the binary wire format.
 - **Leader-Elected Auto-Failover & Auto-Rejoin Watchdog (`--auto-failover-grace-ms`)**: Multiple Dispatchers elect a single active watchdog leader via a monotonic-sequence TiKV CAS lease (`membership/v2/controller_lease`, immune to host wall-clock skew). The leader monitors active and desired slots (`membership/v2/desired_topology`), automatically evicts unhealthy workers after `auto_failover_grace_ms` (`scale-in`), and automatically re-admits restarted/recovered workers (`scale-out`) once their `/healthz` reports ready for grant.
-- **Streaming Cold `FILEIO` Importer (`distributed import-fileio`)**: Pre-splits RawKV hash-sharded keyspaces via `SplitRegion(is_raw_kv = true)`, pins pre-split regions evenly across `Up` TiKV stores via PD HTTP while freezing background region migration, normalizes `LocalVersionMap` cold version bytes (`0x00 -> 0xff`) and syncs tombstones, imports postings in parallel shards, spot-verifies payloads, and materializes ready-to-serve `TIKVIO` directories + optional `SPB1` manifests.
+- **Streaming Cold `FILEIO` Importer (`distributed import-fileio`) & Multi-Layer / Full-Feature Parity**: Pre-splits RawKV hash-sharded keyspaces via `SplitRegion(is_raw_kv = true)`, balances both single-replica regions (`transfer-region`) and multi-replica Raft leaders (`transfer-leader`, e.g. `max-replicas = 3`) evenly across `Up` TiKV stores via PD HTTP while freezing background region migration, normalizes `LocalVersionMap` cold version bytes (`0x00 -> 0xff` on layer 0; `0xfe` default on `layer > 0`) and syncs tombstones across `ShareDB = true/false` multi-layer (`layers = 1..8`) SPANN indexes, preserves `[MetaData]` files, spot-verifies payloads, and materializes ready-to-serve `TIKVIO` directories + optional `SPB1` manifests. Distributed workers support all value types (`Float`, `Int8`, `Int16`, `UInt8`), metrics (`L2`, `InnerProduct`, `Cosine` with automatic gateway query normalization), metadata filtering (`search_index_with_filter`), streaming iterators (`SpannResultIterator`), `reset_index_by_id` tombstones, and multi-layer dynamic splits/merges with `HeadSyncLog` bound to the topmost dynamic layer.
 
 ---
 
 ## 3. Running Unit, Fault-Recovery, and Multi-Container CI Suites
 
 ```bash
-# 1. Protocol, consistent-hash ring, CAS fencing, FaultController/FaultStorage, WAL CAS & HeadSync unit suite
-cargo test --release --lib --test DistributedTest
+# 1. Complete distributed unit, multi-layer/filter/iterator/mixed-precision fault-recovery, TiKVIOTest & MultiIndexExperiment suite
+./Tools/ci/run_local_ci.sh --suite distributed
 
-# 2. Multi-worker + Mock PD/TiKV + G/S/I/P/M/H/E matrix + Mixed-Precision Int8+RaBitQ2 + SPB1 CLI suite
-cargo test --release --test DistributedFaultRecoveryTest -- --test-threads=1
-
-# 3. Real worker processes and HTTP clients; simulated PD/TiKV service (C1-C5)
+# 2. Real worker processes and HTTP clients; simulated PD/TiKV service (C1-C5)
 ./Tools/ci/run_local_ci.sh --suite distributed-containers
 
-# 4. Isolated PD + three TiKV stores; explicitly runs the ignored integration test
+# 3. Isolated PD + three TiKV stores; explicitly runs the ignored integration test
 ./Tools/ci/run_local_ci.sh --suite distributed-tikv
+
+# 4. 10M-vector SIFT10M distributed scale-out / scale-in + 3-replica TiKV scaling gate
+./Tools/ci/run_local_ci.sh --suite sift10m-distributed --sift-data-dir /path/to/sift10m --scratch-dir /path/to/scratch --perf-mode hard
 ```
 
 The last suite pre-splits 16 RawKV regions via `SplitRegion(is_raw_kv = true)`,
@@ -401,3 +401,14 @@ Measured across two physical hosts (`10.190.129.20` + `10.190.129.14`, `replicat
 | **Distributed Idempotent Insert** | 2 Workers + dual multi-active gateways + `/v1/bin/insert` (`c=16`, batch=64) | **`2,813.5 vec/s`** (`P50 = 305.6ms`, `+51.9%` vs JSON gateway; `2,439.7 vec/s` at `c=48`) |
 | **Multi-Host `import-fileio`** | 2-shard concurrent import + `--pre-split-regions 64` + PD store pinning | Exact `32 + 32 = 64` RawKV region balance across both physical TiKV stores with zero mid-import region migration |
 | **Leader-Elected Auto-Failover & Rejoin** | Hard `SIGKILL` of `Worker 1` & primary `Dispatcher 1` (`--auto-failover-grace-ms 2000`) | Secondary `--stateless-gateway` wins `ControllerLease`, evicts `Worker 1` in `2.73s` with **zero `409` write blips**, and auto-rejoins empty-disk `Worker 1` (`SPB1`) with outage inserts immediately searchable |
+
+### 4.3 SIFT10M (10,000,000 Vectors) 3-Replica TiKV Distributed Scaling Gate (`sift10m-distributed-scaling`)
+
+Measured on `pingcap/tikv:v8.5.5` (1 PD + 3 TiKV stores, `replication.max-replicas = 3`, 64 pre-split RawKV data regions balanced `22 / 21 / 21` across stores with `max_store_leader_skew = 1`) after streaming `9,900,000` cold `FILEIO` vectors via `distributed import-fileio` + inserting `100,000` dynamic vectors (`50K` on 1 Worker, online `SPB1` scale-out, `50K` on $N$ Workers $\rightarrow$ exact `10,000,000` live vectors, `0` head divergence), with each Worker pinned to an isolated 4-core slice:
+
+| Scale Point | Search QPS (`10K` queries, `10.0M` index) | Search Latency (`P50 / P95 / P99`) | Search Scaling Ratio | Recall@5 (Min Per-Worker) | Dynamic Insert (`vec/s`, 3-Replica Raft) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **1 Worker (4 cores)** | `793.1 QPS` | `79.5ms / 97.2ms / 103.9ms` | `1.00x` | `0.95806` (`0.95806`) | `698.3 vec/s` |
+| **2 Workers (8 cores)** | **`1,665.7 QPS`** | **`37.6ms / 49.2ms / 55.3ms`** | **`2.10x`** | **`0.95806`** (`0.95590`) | **`827.4 vec/s` (`1.185x`)** |
+| **4 Workers (16 cores)** | **`2,534.7 QPS`** | **`36.3ms / 52.6ms / 60.8ms`** | **`3.26x`** | **`0.95806`** (`0.95590`) | **`823.1 vec/s` (`1.325x`)** |
+

@@ -505,7 +505,7 @@ pub fn install_head_snapshot(
     quantizer: Option<&Arc<dyn IQuantizer>>,
 ) -> Option<(Arc<dyn VectorIndex>, Vec<SizeType>)> {
     if opts.storage != Storage::TIKVIO
-        || opts.layers != 1
+        || !(1..=8).contains(&opts.layers)
         || opts.persistent_buffer_path.is_empty()
         || opts.persistent_buffer_path == ":memory:"
     {
@@ -524,11 +524,12 @@ pub fn install_head_snapshot(
     let dir = root.join(&gen_name);
     fs::create_dir_all(&dir).ok()?;
 
-    // Seed staged directory either from previous active generation, cold index directory, or live top index.
+    // Seed staged directory from the immutable cold head base when present (since `entries` from
+    // `HeadSyncLog` is always a base-to-cut delta), or from compacted `current_top` otherwise.
     let cold_head_dir = Path::new(&opts.index_directory).join(&opts.head_index_folder);
     let cold_id_file = Path::new(&opts.index_directory).join(&opts.head_id_file);
 
-    let (staged_top, staged_ids, staged_rev) = if checkpoint_only && cold_head_dir.is_dir() && cold_id_file.is_file() {
+    let (staged_top, staged_ids, staged_rev) = if cold_head_dir.is_dir() && cold_id_file.is_file() {
         for item in fs::read_dir(&cold_head_dir).ok()? {
             let item = item.ok()?;
             if item.file_type().ok()?.is_file() {
@@ -538,13 +539,31 @@ pub fn install_head_snapshot(
         fs::copy(&cold_id_file, dir.join("head.ids")).ok()?;
         read_head_generation(&dir, opts, quantizer)?
     } else {
-        current_top.save_index_to_folder(&dir).ok()?;
+        let mut init_map: Vec<SizeType> = Vec::new();
+        current_top
+            .save_index_to_folder_with_mapping(&dir, Some(&mut init_map))
+            .ok()?;
+        let compacted_init: Vec<SizeType> = if !init_map.is_empty() {
+            let new_len =
+                (current_top.get_num_samples() - current_top.get_num_deleted()).max(0) as usize;
+            let mut remapped = vec![-1 as SizeType; new_len];
+            for (old_i, &gid) in current_l2g.iter().enumerate() {
+                if let Some(&new_i) = init_map.get(old_i) {
+                    if new_i >= 0 && (new_i as usize) < remapped.len() {
+                        remapped[new_i as usize] = gid;
+                    }
+                }
+            }
+            remapped
+        } else {
+            current_l2g.to_vec()
+        };
         let ds = Dataset::<SizeType>::with_shape(
-            current_l2g.len() as SizeType,
+            compacted_init.len() as SizeType,
             1,
             opts.dataset_rows_in_block.max(1024),
             opts.dataset_capacity,
-            Some(current_l2g),
+            Some(&compacted_init),
         );
         ds.save_to_file(&dir.join("head.ids")).ok()?;
         read_head_generation(&dir, opts, quantizer)?
@@ -570,8 +589,36 @@ pub fn install_head_snapshot(
         }
     }
 
-    staged_top.save_index_to_folder(&dir).ok()?;
-    staged_ids.save_to_file(&dir.join("head.ids")).ok()?;
+    let pre_save_l2g: Vec<SizeType> = (0..staged_ids.rows())
+        .map(|i| staged_ids.with_row(i, |r| r[0]).unwrap_or(-1))
+        .collect();
+    let mut final_map: Vec<SizeType> = Vec::new();
+    staged_top
+        .save_index_to_folder_with_mapping(&dir, Some(&mut final_map))
+        .ok()?;
+    let new_l2g: Vec<SizeType> = if !final_map.is_empty() {
+        let new_len = (staged_top.get_num_samples() - staged_top.get_num_deleted()).max(0) as usize;
+        let mut remapped = vec![-1 as SizeType; new_len];
+        for (old_i, &gid) in pre_save_l2g.iter().enumerate() {
+            if let Some(&new_i) = final_map.get(old_i) {
+                if new_i >= 0 && (new_i as usize) < remapped.len() {
+                    remapped[new_i as usize] = gid;
+                }
+            }
+        }
+        remapped
+    } else {
+        pre_save_l2g
+    };
+    let final_ds = Dataset::<SizeType>::with_shape(
+        new_l2g.len() as SizeType,
+        1,
+        opts.dataset_rows_in_block.max(1024),
+        opts.dataset_capacity,
+        Some(&new_l2g),
+    );
+    final_ds.save_to_file(&dir.join("head.ids")).ok()?;
+    let (reloaded_top, _, _) = read_head_generation(&dir, opts, quantizer)?;
 
     let mut cut_content = format!("{}\n{}\n", opts.tikv_key_prefix, cut.len());
     for (&shard, &ver) in cut {
@@ -597,15 +644,10 @@ pub fn install_head_snapshot(
     }
     fs::rename(&next_ptr, root.join("CURRENT")).ok()?;
 
-    let mut new_l2g = Vec::with_capacity(staged_ids.rows().max(0) as usize);
-    for i in 0..staged_ids.rows() {
-        new_l2g.push(staged_ids.with_row(i, |r| r[0]).unwrap_or(-1));
-    }
-
     tracker.active_dir = Some(dir);
     tracker.checkpoint_only = checkpoint_only;
     tracker.loaded_cut = cut.clone();
     tracker.redo_seq = 0;
 
-    Some((staged_top, new_l2g))
+    Some((reloaded_top, new_l2g))
 }

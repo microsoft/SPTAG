@@ -234,9 +234,9 @@ def evaluate_declarative_rules(values, rules, *, perf_mode="warn", label="gate")
             continue
         actual = values[metric]
         if not ops[op_str](actual, threshold):
-            desc = f" ({rule['description']})" if rule.get("description") else ""
+            desc = f" ({rule.get('description') or rule.get('message')})" if (rule.get("description") or rule.get("message")) else ""
             msg = f"[{label}] Rule failed: {metric}={actual} (expected {op_str} {threshold}){desc}"
-            if severity == "block" or (severity == "perf" and perf_mode == "hard"):
+            if severity in ("block", "hard") or (severity == "perf" and perf_mode == "hard"):
                 hard_failures.append(msg)
             else:
                 warnings.append(msg)
@@ -1379,7 +1379,9 @@ def run_custom_command_profile(profile_name, spec, work_root, args):
         "work_dir": str(work_root),
         "metrics_json": str(metrics_json),
         "binary": str(args.binary.resolve()),
+        "bin_dir": str(args.binary.resolve().parent),
         "sift_data_dir": str(args.sift_data_dir.resolve()),
+        "cache_dir": str((args.cache_dir or (work_root / "cache")).resolve()),
     }
     cmd = [str(part).format(**placeholders) for part in raw_cmd]
     cwd = Path(str(spec.get("working_dir", "{repo_root}")).format(**placeholders)).resolve()

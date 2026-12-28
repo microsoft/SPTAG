@@ -1590,19 +1590,21 @@ impl<T: VectorElement> DynamicSearcherInner<T> {
         }
 
         if self.layer == 0 {
-            let hs_log = Arc::new(HeadSyncLog::new(
-                Arc::clone(&self.baseline_db),
-                w.worker_node_index(),
-                500,
-            ));
-            *self.head_sync_log.write() = Some(Arc::clone(&hs_log));
-
             let bwal = Arc::new(BatchAppendWAL::new(
                 Arc::clone(&self.baseline_db),
                 w.worker_node_index(),
                 w.grant_epoch(),
             ));
             w.set_batch_append_wal(Some(bwal));
+        }
+
+        if !self.parent.has_disk_layer(self.layer + 1) {
+            let hs_log = Arc::new(HeadSyncLog::new(
+                Arc::clone(&self.baseline_db),
+                w.worker_node_index(),
+                500,
+            ));
+            *self.head_sync_log.write() = Some(Arc::clone(&hs_log));
         }
 
         if w.is_enabled() && opts.storage == Storage::TIKVIO {

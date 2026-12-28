@@ -85,7 +85,7 @@ sequenceDiagram
 1. **跨协议统一幂等收据**：无论客户端走 JSON `POST /v1/insert` 还是零拷贝二进制 `POST /v1/bin/insert`（`SPBI`/`SPBO`），相同 `request_id` 与浮点载荷生成完全一致的 SHA-256 请求摘要。`VmReservationCoalescer` 在多节点下按连续号段批量预留 `vm:0`，`TikvVersionMap::ensure_insert_versions` 对动态新 VID 直接走免预读 1-RTT `CAS(not_exist=true)` 物化版本键。
 2. **本地 Group Commit 与跨节点无阻塞流水线**：同节点多线程追加经 `LocalAppendCoalescer` 合并为单次去重 CAS；跨节点追加通过无线程创建的 `send_multi_batch_remote_append` 并发流水线发送，且 [Connection.rs](../AnnService/Socket/Connection.rs) `reader_loop` 将阻塞请求异步卸载到有界线程池（保持响应包、`RemoteLockRequest` 与带围栏分裂子簇写入直通无队头阻塞）。
 3. **并发分裂下的精确缺失副本批量重路由**：当写入或 `PeerBatch` 遇到刚分裂退役的簇时，先立即执行 `HeadSyncLog::catch_up()` 同步最新子簇，再按每个 `vid` **实际缺失的副本数**做多轮批量 `multi_merge_dedup` + `InsertDelivery` 补齐，彻底消除逐条 `4×4` 重路由风暴。
-4. **`distributed import-fileio` 原生 RawKV 预切分均衡导库**：直接调用 TiKV gRPC `SplitRegion(is_raw_kv = true)` 在未编码字节边界预切分 `2..=256` 个分片 Region（规避 PD HTTP `0xFF` 事务编码错位），自动冻结 PD 后台热迁移并将数据 Region 均匀固定到所有 `Up` Store；流式校验解压 `FILEIO` 倒排、原地完成冷版本归一化（`0x00 -> 0xff`）与 `DeletedIDs` 墓碑同步，多机分片并发灌库并一键发布 `SPB1` 底座。
+4. **`distributed import-fileio` 原生 RawKV 预切分与多副本 Leader 均衡导库**：直接调用 TiKV gRPC `SplitRegion(is_raw_kv = true)` 在未编码字节边界预切分 `2..=256` 个分片 Region（规避 PD HTTP `0xFF` 事务编码错位），自动冻结 PD 后台热迁移，并同时支持单副本 `transfer-region` 与多副本（如 `max-replicas=3`）`transfer-leader` 将数据 Region 及 Raft Leader 均匀均衡到所有 `Up` Store；原生支持 `ShareDB=true/false` 多层（`layers = 1..8`）`FILEIO` 倒排流式导入、各层默认版本语义（`layer 0: 0x00 -> 0xff`，`layer > 0: 0xfe`）与 `[MetaData]` 保留，多机分片并发灌库并一键发布 `SPB1` 底座。
 
 代码：[整批幂等收据](../AnnService/Core/SPANN/Distributed/InsertIdentity.rs) ·
 [远端并发交付](../AnnService/Core/SPANN/Distributed/InsertDelivery.rs) ·
@@ -137,11 +137,13 @@ bash Tools/ci/run_local_ci.sh --suite quick
 bash Tools/ci/run_local_ci.sh --suite distributed
 bash Tools/ci/run_local_ci.sh --suite distributed-containers
 bash Tools/ci/run_local_ci.sh --suite distributed-tikv
+bash Tools/ci/run_local_ci.sh --suite sift10m-distributed --sift-data-dir /path/to/sift10m --scratch-dir /path/to/scratch --perf-mode hard
 bash Tools/ci/run_local_ci.sh --suite asan
 ```
 
-- **单元与故障矩阵套件**：库内单测 `12` 项、`DistributedTest` `23` 项（含千节点哈希环/租约/围栏扩展性、3-RTT 合批写、二进制编解码）、`DistributedFaultRecoveryTest` `11` 项（含混合精度 `Int8+RaBitQ2` 跨节点分裂、`import-fileio` + 双网关选主切主 + 自动摘除/重入环、无状态副网关零延迟同步）全部通过，`DistributedTest` 同时在 Nightly `AddressSanitizer` 下通过。
+- **全特性分布式测试套件（63 项全绿）**：库内单测 `12` 项、`DistributedTest` `23` 项、`DistributedFaultRecoveryTest` `13` 项（完整覆盖单层与 **2 层多层 `layers=2` SPFresh**、`Float`/`UInt8`/`Int8`/`Int16` 四种精度、`L2`/`Cosine`/`InnerProduct` 三种距离、`Int8+RaBitQ2` 混合精度、`MetadataSet + search_index_with_filter` 过滤检索、`SpannResultIterator` 无过滤/带过滤流式迭代、`reset_index_by_id` 删除、`HeadGeneration` 退役簇紧缩重映射、`import-fileio` + 双网关选主自动自愈 + `SPB1` 空盘扩容）、`TiKVIOTest` `13` 项、`MultiIndexExperiment` `2` 项全部纳入 `--suite distributed` 与云端 CI。
 - **Docker 多容器故障注入（`C1–C5`）与真实 3-Store TiKV（`distributed-tikv`）**：覆盖过载 `429`、存储故障 `503`、幂等冲突 `409`、真实 `docker pause` 僵尸隔离、`SIGKILL`、空盘 `SPB1` 扩容、`SIGTERM` 0 等待退租，以及 `pingcap/tikv:v8.5.5` 1-PD + 3-Store 原生 `SplitRegion(is_raw_kv=true)` 16 分区预切分与 80 条载荷双视图读回校验。
+- **SIFT10M（1,000 万向量）3 副本 TiKV 在线扩缩容与水平扩展门禁（`sift10m-distributed-scaling`）**：在 1-PD + 3-Store `pingcap/tikv:v8.5.5`（`max-replicas=3`，64 个预切分 Region Raft Leader 精确均衡为 `22 / 21 / 21`，`max_store_leader_skew = 1`）上完成 `9.9M import-fileio` + `100K` 在线写入（精确收敛至 `10,000,000` 向量，`head_divergence = 0`），每个 Worker 独立绑定 4 物理核下同库态 10K 查询扩展性实测：**`1W = 793.1 QPS` $\rightarrow$ `2W = 1,665.7 QPS (2.10x)` $\rightarrow$ `4W = 2,534.7 QPS (3.26x)`**，`Recall@5 = 0.95806`（单节点最低 `0.95590`），3 副本 Raft 共识下动态写入吞吐扩展 `1.185x`（2W）~ `1.325x`（4W）。
 
 ### 6.2 213M（`256D Int8` Head + `RaBitQ 2-bit` Posting）双物理机实测
 
@@ -156,12 +158,12 @@ bash Tools/ci/run_local_ci.sh --suite asan
 
 ### 6.3 单机 `FILEIO` SIFT10M 同机回归证据
 
-见 [ci-evidence/sift10m-fileio/ab-summary.md](../ci-evidence/sift10m-fileio/ab-summary.md)（同台 `Xeon Gold 6530` 128 逻辑核，Rust 1.100.1，`base_tree=35adbfe0a178...` vs `pr_tree=eb2fd803bc3a...`）：
+见 [ci-evidence/sift10m-fileio/ab-summary.md](../ci-evidence/sift10m-fileio/ab-summary.md)（同台 `Xeon Gold 6530` 128 逻辑核，Rust 1.100.1，`base_tree=35adbfe0a178...` vs `pr_tree=05a4f567685b...`）：
 
 | Profile | Recall@5 | Mean / P95 (ms) | Final QPS | Insert (vec/s) | 11-Phase 去噪中位比 (MeanLat / P95 / QPS) |
 | --- | --- | --- | --- | --- | --- |
-| `sift10m-fileio-layer1-matched` | `0.9583 → 0.9583` (`+0.0000`) | `5.531 / 6.611 → 5.541 / 6.732` | `5727.6 → 5716.9` (`0.998x`) | `6043.5 → 5975.9` (`0.989x`) | `1.000x / 1.000x / 1.001x` |
-| `sift10m-fileio-layer2` | `0.9519 → 0.9519` (`-0.0000`) | `10.299 / 11.774 → 10.307 / 11.771` | `3031.8 → 3048.1` (`1.005x`) | `1660.7 → 1653.9` (`0.996x`) | `1.000x / 1.000x / 0.998x` |
+| `sift10m-fileio-layer1-matched` | `0.9583 → 0.9583` (`+0.0001`) | `5.549 / 6.701 → 5.561 / 6.733` | `5711.9 → 5704.2` (`0.999x`) | `5932.2 → 5954.1` (`1.004x`) | `0.999x / 1.003x / 0.999x` |
+| `sift10m-fileio-layer2` | `0.9520 → 0.9519` (`-0.0001`) | `10.339 / 11.718 → 10.294 / 11.808` | `3066.9 → 3034.8` (`0.990x`) | `1659.4 → 1644.6` (`0.991x`) | `1.000x / 1.004x / 0.999x` |
 
 ### 6.4 当前架构边界与后续演进说明
 

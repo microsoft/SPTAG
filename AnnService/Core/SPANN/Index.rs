@@ -1822,7 +1822,7 @@ impl<T: VectorElement> SpannIndex<T> {
 
         if pb_path != ":memory:" {
             let opts = self.state.options.read().clone();
-            if opts.storage == Storage::TIKVIO && opts.layers == 1 {
+            if opts.storage == Storage::TIKVIO && (1..=8).contains(&opts.layers) {
                 for searcher in &searchers {
                     searcher.checkpoint_heads()?;
                 }
