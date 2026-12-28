@@ -399,6 +399,21 @@ SiftLifecycleTest
             self.assertEqual(called_cmd, ["/usr/bin/copilot", "-s", "--no-ask-user"])
             self.assertNotIn("COPILOT_GITHUB_TOKEN", sub_mock.call_args[1]["env"])
 
+            # 5. Sensitive CI policy diffs are collected from trusted base/head checkouts
+            base_co = root / "base-policy"
+            head_co = root / "pr-src"
+            (base_co / "Tools/ci").mkdir(parents=True)
+            (head_co / "Tools/ci").mkdir(parents=True)
+            (base_co / "Tools/ci/gate-policy.json").write_text('{"required_jobs": ["linux-baseline"]}\n')
+            (head_co / "Tools/ci/gate-policy.json").write_text(
+                '{"required_jobs": ["linux-baseline", "linux-distributed-containers"]}\n'
+            )
+            diffs = ai_merge_gate.collect_sensitive_policy_diffs(
+                ["Tools/ci/gate-policy.json"], base_dir=base_co, head_dir=head_co
+            )
+            self.assertIn("Tools/ci/gate-policy.json", diffs)
+            self.assertIn("linux-distributed-containers", diffs["Tools/ci/gate-policy.json"])
+
     def test_sift10m_ini_matches_published_evaluation_templates_exactly(self):
         profiles = gate.load_profiles()
         for prof_name, rel_eval in (

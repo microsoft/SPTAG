@@ -335,5 +335,69 @@ cargo test --release --test DistributedFaultRecoveryTest -- --test-threads=1
 ./Tools/ci/run_local_ci.sh --suite distributed-tikv
 ```
 
-The last suite checks three ready peers per region and reads back the inserted
-payloads. Leader failover and quorum loss are not injected into that cluster.
+The last suite pre-splits 16 RawKV regions via `SplitRegion(is_raw_kv = true)`,
+checks three ready peers per region, and reads back the inserted payloads across
+workers. Leader failover and quorum loss are not injected into that cluster.
+
+---
+
+## 4. Production CLI Quick Reference & Multi-Host Validation Summary
+
+### 4.1 Streaming Cold `FILEIO` Import & Cluster Launch
+
+```bash
+# 1. Stream an existing cold FILEIO SPANN index into TiKV across S parallel shards
+#    (Shard 0 pre-splits 64 RawKV regions, pins them evenly across Up TiKV stores, and publishes SPB1)
+./target/release/distributed import-fileio \
+  --source-dir /data/cold_fileio_index \
+  --output-dir /data/tikv_worker_index \
+  --pd 10.0.0.1:2379 \
+  --prefix prod_idx \
+  --shard 0 --num-shards 2 \
+  --threads 16 \
+  --pre-split-regions 64 \
+  --verify-samples 64 \
+  --publish-spb1-shards 2
+
+# 2. Bootstrap Epoch 1 membership
+./target/release/distributed lease \
+  --pd 10.0.0.1:2379 --prefix prod_idx \
+  bootstrap --slots 10.0.0.1:19101,10.0.0.2:19101 --vnodes 150
+
+# 3. Start Workers (from --index-dir or empty-disk --open-base-dir)
+./target/release/distributed worker \
+  --worker-index 0 \
+  --dispatcher 10.0.0.1:19100 \
+  --workers 10.0.0.1:19101,10.0.0.2:19101 \
+  --pd 10.0.0.1:2379 --prefix prod_idx \
+  --value-type Float --open-base-dir /data/worker0_base \
+  --http-addr 0.0.0.0:19201
+
+# 4. Start Primary Dispatcher + Horizontally Scalable Stateless Gateways with Auto-Failover Watchdog
+./target/release/distributed dispatcher \
+  --listen 0.0.0.0:19100 \
+  --workers 10.0.0.1:19101,10.0.0.2:19101 \
+  --worker-http-endpoints 10.0.0.1:19201,10.0.0.2:19201 \
+  --pd 10.0.0.1:2379 --prefix prod_idx \
+  --http-addr 0.0.0.0:19200 \
+  --auto-failover-grace-ms 3000
+
+./target/release/distributed dispatcher \
+  --listen "" \
+  --workers 10.0.0.1:19101,10.0.0.2:19101 \
+  --pd 10.0.0.1:2379 --prefix prod_idx \
+  --http-addr 0.0.0.0:19200 \
+  --stateless-gateway \
+  --auto-failover-grace-ms 3000
+```
+
+### 4.2 Recorded 213M Two-Host (`spectrum-1` + `spectrum-2`) Validation Summary
+
+Measured across two physical hosts (`10.190.129.20` + `10.190.129.14`, `replication.max-replicas = 1` on a 2-store RawKV deployment, 64 pre-split RawKV data regions pinned `32 / 32` across stores) on a **213M-vector (`256D Int8` Head + `RaBitQ 2-bit` Posting, InnerProduct)** index:
+
+| Workload / Scenario | Configuration | Result |
+| --- | --- | --- |
+| **Distributed Search (`k=10`)** | 2 Workers + dual multi-active gateways + `/v1/bin/search` (`c=64`) | **`1,415.7 QPS`** (`+11.4%` vs single JSON gateway; Vamana Head reaches `1,401 QPS` with `P95/P99 = 65.6ms / 75.6ms` and `-20%` Head footprint) |
+| **Distributed Idempotent Insert** | 2 Workers + dual multi-active gateways + `/v1/bin/insert` (`c=16`, batch=64) | **`2,813.5 vec/s`** (`P50 = 305.6ms`, `+51.9%` vs JSON gateway; `2,439.7 vec/s` at `c=48`) |
+| **Multi-Host `import-fileio`** | 2-shard concurrent import + `--pre-split-regions 64` + PD store pinning | Exact `32 + 32 = 64` RawKV region balance across both physical TiKV stores with zero mid-import region migration |
+| **Leader-Elected Auto-Failover & Rejoin** | Hard `SIGKILL` of `Worker 1` & primary `Dispatcher 1` (`--auto-failover-grace-ms 2000`) | Secondary `--stateless-gateway` wins `ControllerLease`, evicts `Worker 1` in `2.73s` with **zero `409` write blips**, and auto-rejoins empty-disk `Worker 1` (`SPB1`) with outage inserts immediately searchable |

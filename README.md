@@ -30,7 +30,8 @@ compatibility with C++ SPTAG (`users/qiazh/pre-merge-tikv-bugfix`).
 | Search disk-backed postings | `SPANN` (`STATIC` / `FILEIO`) | [SPANN configuration](docs/GettingStart.md#spann-index-build) |
 | Maintain a changing corpus | `SPFresh` incremental insert/delete, split/merge/reassign & WAL | [Dynamic indexing](docs/Architecture.md#dynamic-index-maintenance) |
 | Reduce vector storage cost | `PQ` / `OPQ` and Global `RaBitQ` (L2 & InnerProduct, auto-tuner) | [RaBitQ 2-Bit & 4-Bit IP Guide](docs/RaBitQ_4Bit_InnerProduct_Guide.md), [Quantization and tuning](docs/RaBitQ_Global_Quantizer.md) |
-| Put dynamic postings in a storage cluster | `TiKV` RawKV backend (`TIKVIO` + lazy `0xff` `TiKVVersionMap`) | [TiKV integration](docs/TiKV-Integration.md) |
+| Put dynamic postings in a storage cluster | `TiKV` RawKV backend (`TIKVIO` + lazy `0xff` `TiKVVersionMap` + `BatchCommands` multiplexing) | [TiKV integration](docs/TiKV-Integration.md) |
+| Run fault-tolerant distributed SPFresh across machines | `distributed` (`dispatcher`, `--stateless-gateway`, `worker`, `import-fileio`, `lease`, `kv-server`, auto-failover watchdog) | [Distributed fault-tolerance architecture](docs/Distributed-Architecture.md), [Design review (中文)](docs/Distributed-Review.zh-CN.md) |
 | Scale serving & construction across machines | `server`, `aggregator`, `client`, `balanceddatapartition`; SPIRE lineage | [Construction architecture](docs/Architecture.md#construction-and-multi-layer-indexes) |
 
 ## Directory layout (1:1 aligned with C++ `AnnService` & `Test`)
@@ -40,13 +41,14 @@ compatibility with C++ SPTAG (`users/qiazh/pre-merge-tikv-bugfix`).
 | `AnnService/Core/` | `CommonDataStructure.rs`, `DefinitionList.rs`, `MetadataSet.rs`, `VectorSet.rs`, `VectorIndex.rs`, `ResultIterator.rs`, `MultiIndexScan.rs` |
 | `AnnService/Core/Common/` | `Dataset.rs`, `DistanceUtils.rs`, `SIMDUtils.rs`, `InstructionUtils.rs`, `RaBitQSimd.rs`, `BKTree.rs`, `KDTree.rs`, `NeighborhoodGraph.rs`, `CommonUtils.rs`, `IQuantizer.rs`, `PQQuantizer.rs`, `OPQQuantizer.rs`, `RaBitQQuantizer.rs`, `RaBitQAutoTuner.rs`, `IVersionMap.rs`, `LocalVersionMap.rs`, `TiKVVersionMap.rs`, `LabelSet.rs`, `WorkSpace.rs`, `WorkSpacePool.rs`, `FineGrainedLock.rs`, `Checksum.rs`, `TruthSet.rs` |
 | `AnnService/Core/BKT/` & `KDT/` | `BKT/Index.rs` (`BktIndex<T>`), `KDT/Index.rs` (`KdtIndex<T>`) |
-| `AnnService/Core/SPANN/` | `Index.rs` (`SpannIndex<T>`), `Options.rs`, `IExtraSearcher.rs`, `ExtraStaticSearcher.rs`, `ExtraDynamicSearcher.rs`, `ExtraFileController.rs` (`FileIO`), `ExtraTiKVController.rs` (`TikvIo`), `PostingCountCache.rs`, `Compressor.rs`, `PersistentBuffer.rs`, `SPANNResultIterator.rs`, `SharedIndexState.rs`, `IdMetaAllocator.rs`, `Stats.rs` |
+| `AnnService/Core/SPANN/` | `Index.rs` (`SpannIndex<T>`), `Options.rs`, `IExtraSearcher.rs`, `ExtraStaticSearcher.rs`, `ExtraDynamicSearcher.rs`, `ExtraFileController.rs` (`FileIO`), `ExtraTiKVController.rs` (`TikvIo`), `DistributedBase.rs`, `HeadGeneration.rs`, `PostingCountCache.rs`, `Compressor.rs`, `PersistentBuffer.rs`, `SPANNResultIterator.rs`, `SharedIndexState.rs`, `IdMetaAllocator.rs`, `Stats.rs`, and `Distributed/` (`ConsistentHashRing`, `MembershipLease`, `FencedPosting`, `InsertIdentity`, `InsertDelivery`, `HeadSyncLog`, `StructuralJournal`, `RemoteLeaseTable`, `RemotePostingOps`, `WorkerNode`, `DispatchCoordinator`, `FaultInjection`) |
 | `AnnService/Helper/` | `ArgumentsParser.rs`, `Base64Encode.rs`, `KeyValueIO.rs`, `SimpleIniReader.rs`, `VectorSetReaders.rs` |
 | `AnnService/SSDServing/`, `SPFresh/`, `Quantizer/` | `ssdserving`, `spfresh`, and `quantizer` standalone executables |
 | `AnnService/IndexBuilder/`, `IndexSearcher/`, `BalancedDataPartition/` | `indexbuilder`, `indexsearcher`, and `balanceddatapartition` CLI tools |
+| `AnnService/DistributedCluster/` | `distributed` cluster daemon, stateless multi-active HTTP/binary gateway, `import-fileio` streaming RawKV importer, leader-elected auto-failover watchdog, and standalone `kv-server` |
 | `AnnService/Socket/`, `Server/`, `Client/`, `Aggregator/` | Distributed ANN serving (`server`, `client`, `aggregator`) |
 | `ThirdParty/kvproto/proto/` | PingCAP `kvproto` definitions compiled automatically via `AnnService/build.rs` |
-| `Test/src/` & `Test/inc/` | 22 C++-aligned test suites (`AlgoTest`, `Base64HelperTest`, `CommonHelperTest`, `ConcurrentHashMapTest`, `ConcurrentTest`, `DedupCandidateTest`, `DistanceTest`, `FilterTest`, `IniReaderTest`, `IterativeScanTest`, `KVTest`, `MultiIndexExperiment`, `MultiIndexScanTest`, `PerfTest`, `RaBitQQuantizerTest`, `ReconstructIndexSimilarityTest`, `SIMDTest`, `SPFreshTest`, `SSDServingTest`, `StringConvertTest`, `TestDataGeneratorTest`, `TiKVIOTest`) |
+| `Test/src/` & `Test/inc/` | 24 Rust test suites (`AlgoTest`, `Base64HelperTest`, `CommonHelperTest`, `ConcurrentHashMapTest`, `ConcurrentTest`, `DedupCandidateTest`, `DistanceTest`, `DistributedFaultRecoveryTest`, `DistributedTest`, `FilterTest`, `IniReaderTest`, `IterativeScanTest`, `KVTest`, `MultiIndexExperiment`, `MultiIndexScanTest`, `PerfTest`, `RaBitQQuantizerTest`, `ReconstructIndexSimilarityTest`, `SIMDTest`, `SPFreshTest`, `SSDServingTest`, `StringConvertTest`, `TestDataGeneratorTest`, `TiKVIOTest`) |
 
 > Note on `ThirdParty/`: C/C++ submodules (`zstd`, `spdk`, `isal-l_crypto`, `RocksDB`, `RaBitQOfficial`, `folly`) are replaced by pure Rust implementations and Cargo crates, avoiding multi-GB submodule checkouts and Windows `xNVMe` path issues while keeping `ThirdParty/kvproto/proto/` in-tree.
 
@@ -60,7 +62,7 @@ cd SPTAG
 rustup toolchain install --no-self-update
 rustc -V
 
-# Build SPTAG library and all 9 binaries into target/release/
+# Build SPTAG library and all 10 binaries into target/release/
 cargo build --release
 
 # Run the full unit, concurrency, mock-TiKV, distributed serving, and E2E test suite
@@ -70,13 +72,13 @@ cargo test --release
 node Tools/quickstart.mjs target/release
 ```
 
-Compiled binaries in `target/release/`: `indexbuilder`, `indexsearcher`, `quantizer`, `ssdserving`, `spfresh`, `balanceddatapartition`, `server`, `client`, and `aggregator`.
+Compiled binaries in `target/release/`: `indexbuilder`, `indexsearcher`, `quantizer`, `ssdserving`, `spfresh`, `balanceddatapartition`, `server`, `client`, `aggregator`, and `distributed`.
 
 ## Documentation
 
 - [Documentation index](docs/README.md), [Linux installation](docs/LinuxInstallation.md), and [Windows installation](docs/WindowsInstallation.md).
 - [CLI quick start](docs/CLIQuickStart.md) and [SPANN & CLI reference](docs/GettingStart.md).
-- [Parameters](docs/Parameters.md), [Architecture](docs/Architecture.md), and [RaBitQ global quantizer](docs/RaBitQ_Global_Quantizer.md).
+- [Parameters](docs/Parameters.md), [Architecture](docs/Architecture.md), [Distributed fault-tolerance architecture](docs/Distributed-Architecture.md), [Distributed design review (中文)](docs/Distributed-Review.zh-CN.md), and [RaBitQ global quantizer](docs/RaBitQ_Global_Quantizer.md).
 - [TiKV integration](docs/TiKV-Integration.md), [TiKV distributed version map](docs/TiKVDistributedVersionMapDesign.md), and [Benchmark methodology](docs/Benchmarking.md).
 - [SIFT1M & SIFT10M evaluation index](evaluation/README.md), [changelog](CHANGELOG.md), and [contributing](CONTRIBUTING.md).
 
