@@ -54,7 +54,7 @@ ErrorCode QueryParser::Parse(const std::string &p_query, const char *p_vectorSep
 
     for (iter = reinterpret_cast<char *>(m_dataHolder.Data()); *iter != '\0'; ++iter)
     {
-        if (std::isspace(*iter))
+        if (std::isspace(static_cast<unsigned char>(*iter)))
         {
             *iter = '\0';
             if (State::Vector == currState)
@@ -102,7 +102,7 @@ ErrorCode QueryParser::Parse(const std::string &p_query, const char *p_vectorSep
                 *iter = '\0';
                 currState = State::OptionValueBegin;
             }
-            else if (std::isupper(*iter))
+            else if (std::isupper(static_cast<unsigned char>(*iter)))
             {
                 // Convert OptionName to lowercase.
                 *iter = (*iter) | 0x20;

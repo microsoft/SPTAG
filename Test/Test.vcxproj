@@ -83,7 +83,7 @@
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" />
   <ItemDefinitionGroup>
     <Link>
-      <AdditionalDependencies>SSDServing.lib;CoreLibrary.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>SSDServing.lib;CoreLibrary.lib;SocketLib.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
@@ -165,10 +165,23 @@
     <ClCompile Include="src\PerfTest.cpp" />
     <ClCompile Include="src\ReconstructIndexSimilarityTest.cpp" />
     <ClCompile Include="src\SIMDTest.cpp" />
+    <ClCompile Include="src\SocketSecurityTest.cpp" />
     <ClCompile Include="src\SPFreshTest.cpp" />
     <ClCompile Include="src\SSDServingTest.cpp" />
     <ClCompile Include="src\StringConvertTest.cpp" />
     <ClCompile Include="src\TestDataGenerator.cpp" />
+    <ClCompile Include="..\AnnService\src\Server\QueryParser.cpp" />
+    <ClCompile Include="..\AnnService\src\Server\SearchExecutionContext.cpp" />
+    <ClCompile Include="..\AnnService\src\Server\SearchExecutor.cpp" />
+    <ClCompile Include="..\AnnService\src\Server\SearchService.cpp" />
+    <ClCompile Include="..\AnnService\src\Server\ServiceContext.cpp" />
+    <ClCompile Include="..\AnnService\src\Server\ServiceSettings.cpp" />
+    <ClCompile Include="..\AnnService\src\Aggregator\AggregatorContext.cpp" />
+    <ClCompile Include="..\AnnService\src\Aggregator\AggregatorExecutionContext.cpp" />
+    <ClCompile Include="..\AnnService\src\Aggregator\AggregatorService.cpp" />
+    <ClCompile Include="..\AnnService\src\Aggregator\AggregatorSettings.cpp" />
+    <ClCompile Include="..\AnnService\src\Client\ClientWrapper.cpp" />
+    <ClCompile Include="..\AnnService\src\Client\Options.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="inc\Test.h" />

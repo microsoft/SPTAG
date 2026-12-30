@@ -25,19 +25,25 @@ namespace SimpleSerialization
         static_assert(std::is_fundamental<T>::value || std::is_enum<T>::value,
                       "Only applied for fundanmental type.");
 
-        *(reinterpret_cast<T*>(p_buffer)) = p_val;
+        std::memcpy(p_buffer, &p_val, sizeof(T));
         return p_buffer + sizeof(T);
     }
 
 
     template<typename T>
     inline const std::uint8_t*
-    SimpleReadBuffer(const std::uint8_t* p_buffer, T& p_val)
+    SimpleReadBuffer(const std::uint8_t* p_buffer, const std::uint8_t* p_end, T& p_val)
     {
         static_assert(std::is_fundamental<T>::value || std::is_enum<T>::value,
                       "Only applied for fundanmental type.");
 
-        p_val = *(reinterpret_cast<const T*>(p_buffer));
+        if (nullptr == p_buffer || nullptr == p_end || p_buffer > p_end ||
+            static_cast<std::size_t>(p_end - p_buffer) < sizeof(T))
+        {
+            return nullptr;
+        }
+
+        std::memcpy(&p_val, p_buffer, sizeof(T));
         return p_buffer + sizeof(T);
     }
 
@@ -59,22 +65,33 @@ namespace SimpleSerialization
     {
         p_buffer = SimpleWriteBuffer(static_cast<std::uint32_t>(p_val.size()), p_buffer);
 
-        std::memcpy(p_buffer, p_val.c_str(), p_val.size());
+        if (!p_val.empty())
+        {
+            std::memcpy(p_buffer, p_val.data(), p_val.size());
+        }
         return p_buffer + p_val.size();
     }
 
 
     template<>
     inline const std::uint8_t*
-    SimpleReadBuffer<std::string>(const std::uint8_t* p_buffer, std::string& p_val)
+    SimpleReadBuffer<std::string>(const std::uint8_t* p_buffer, const std::uint8_t* p_end, std::string& p_val)
     {
         p_val.clear();
         std::uint32_t len = 0;
-        p_buffer = SimpleReadBuffer(p_buffer, len);
+        p_buffer = SimpleReadBuffer(p_buffer, p_end, len);
+        if (nullptr == p_buffer)
+        {
+            return nullptr;
+        }
+
+        if (static_cast<std::size_t>(p_end - p_buffer) < static_cast<std::size_t>(len))
+        {
+            return nullptr;
+        }
 
         if (len > 0)
         {
-            p_val.reserve(len);
             p_val.assign(reinterpret_cast<const char*>(p_buffer), len);
         }
 
@@ -96,18 +113,30 @@ namespace SimpleSerialization
     {
         p_buffer = SimpleWriteBuffer(static_cast<std::uint32_t>(p_val.Length()), p_buffer);
 
-        std::memcpy(p_buffer, p_val.Data(), p_val.Length());
+        if (p_val.Length() > 0 && nullptr != p_val.Data())
+        {
+            std::memcpy(p_buffer, p_val.Data(), p_val.Length());
+        }
         return p_buffer + p_val.Length();
     }
 
 
     template<>
     inline const std::uint8_t*
-    SimpleReadBuffer<ByteArray>(const std::uint8_t* p_buffer, ByteArray& p_val)
+    SimpleReadBuffer<ByteArray>(const std::uint8_t* p_buffer, const std::uint8_t* p_end, ByteArray& p_val)
     {
         p_val.Clear();
         std::uint32_t len = 0;
-        p_buffer = SimpleReadBuffer(p_buffer, len);
+        p_buffer = SimpleReadBuffer(p_buffer, p_end, len);
+        if (nullptr == p_buffer)
+        {
+            return nullptr;
+        }
+
+        if (static_cast<std::size_t>(p_end - p_buffer) < static_cast<std::size_t>(len))
+        {
+            return nullptr;
+        }
 
         if (len > 0)
         {
@@ -144,16 +173,26 @@ namespace SimpleSerialization
 
     template<typename T>
     inline const std::uint8_t*
-    SimpleReadSharedPtrBuffer(const std::uint8_t* p_buffer, std::shared_ptr<T>& p_val)
+    SimpleReadSharedPtrBuffer(const std::uint8_t* p_buffer, const std::uint8_t* p_end, std::shared_ptr<T>& p_val)
     {
+        static_assert(sizeof(bool) == sizeof(std::uint8_t), "Unexpected bool size.");
         p_val.reset();
-        bool isNotNull = false;
-        p_buffer = SimpleReadBuffer(p_buffer, isNotNull);
-
-        if (isNotNull)
+        std::uint8_t rawFlag = 0;
+        p_buffer = SimpleReadBuffer(p_buffer, p_end, rawFlag);
+        if (nullptr == p_buffer || rawFlag > 1)
         {
-            p_val.reset(new T);
-            p_buffer = SimpleReadBuffer(p_buffer, *p_val);
+            return nullptr;
+        }
+
+        if (0 != rawFlag)
+        {
+            std::shared_ptr<T> tmp(new T);
+            p_buffer = SimpleReadBuffer(p_buffer, p_end, *tmp);
+            if (nullptr == p_buffer)
+            {
+                return nullptr;
+            }
+            p_val = std::move(tmp);
         }
 
         return p_buffer;

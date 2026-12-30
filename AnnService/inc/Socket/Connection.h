@@ -4,11 +4,13 @@
 #ifndef _SPTAG_SOCKET_CONNECTION_H_
 #define _SPTAG_SOCKET_CONNECTION_H_
 
+#include "Auth.h"
 #include "Packet.h"
 
 #include <cstdint>
 #include <memory>
 #include <atomic>
+#include <string>
 
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/io_service_strand.hpp>
@@ -21,6 +23,27 @@ namespace Socket
 
 class ConnectionManager;
 
+struct ConnectionSecurityOptions
+{
+    ConnectionSecurityOptions()
+        : m_isServer(false),
+          m_authenticated(true),
+          m_maxPacketBodySize(Packet::c_defaultMaxBodySize),
+          m_authTimeoutSeconds(10)
+    {
+    }
+
+    bool m_isServer;
+
+    bool m_authenticated;
+
+    std::string m_authToken;
+
+    std::uint32_t m_maxPacketBodySize;
+
+    std::uint32_t m_authTimeoutSeconds;
+};
+
 class Connection : public std::enable_shared_from_this<Connection>
 {
 public:
@@ -29,7 +52,8 @@ public:
     Connection(ConnectionID p_connectionID,
                boost::asio::ip::tcp::socket&& p_socket,
                const PacketHandlerMapPtr& p_handlerMap,
-               std::weak_ptr<ConnectionManager> p_connectionManager);
+               std::weak_ptr<ConnectionManager> p_connectionManager,
+               const ConnectionSecurityOptions& p_securityOptions = ConnectionSecurityOptions());
 
     void Start();
 
@@ -42,6 +66,8 @@ public:
     ConnectionID GetConnectionID() const;
 
     ConnectionID GetRemoteConnectionID() const;
+
+    bool IsAuthenticated() const;
 
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
@@ -59,11 +85,15 @@ private:
 
     void SendRegister();
 
+    bool SendAuthChallenge();
+
     void HandleHeartbeatRequest();
 
     void HandleRegisterRequest();
 
     void HandleRegisterResponse();
+
+    bool HandleAuthRequest();
 
     void HandleNoHandlerResponse();
 
@@ -87,6 +117,20 @@ private:
     std::uint8_t m_packetHeaderReadBuffer[PacketHeader::c_bufferSize];
 
     Packet m_packetRead;
+
+    const bool m_isServer;
+
+    const std::string m_authToken;
+
+    const std::uint32_t m_maxPacketBodySize;
+
+    const std::uint32_t m_authTimeoutSeconds;
+
+    std::uint8_t m_serverNonce[Auth::c_nonceSize];
+
+    bool m_challengeSent;
+
+    std::atomic_bool m_authenticated;
 
     std::atomic_bool m_stopped;
 

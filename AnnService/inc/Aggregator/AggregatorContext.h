@@ -35,6 +35,8 @@ struct RemoteMachine
 
     std::string m_port;
 
+    std::string m_authToken;
+
     Socket::ConnectionID m_connectionID;
 
     std::atomic<RemoteMachineStatus> m_status;

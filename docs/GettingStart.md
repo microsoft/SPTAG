@@ -332,13 +332,15 @@ Options:
 Write a server configuration file service.ini as follows:
 
 [Service]
-ListenAddr=0.0.0.0
+ListenAddr=127.0.0.1
 ListenPort=8000
 ThreadNumber=8
 SocketThreadNumber=8
+AuthToken=replace-with-strong-shared-secret
 
 [QueryConfig]
 DefaultMaxResultNumber=6
+MaxResultNumber=10000
 DefaultSeparator=|
 
 [Index]
@@ -348,6 +350,8 @@ List=BKT
 IndexFolder=BKT_gist
 ```
 
+> **Security & Network Boundary**: `Server` and `Aggregator` bind to loopback (`127.0.0.1`) by default and require HMAC-SHA256 challenge-response authentication (`AuthToken`) in socket mode unless `AllowUnauthenticated=true` is explicitly set for isolated local testing. These TCP services do not provide transport-layer encryption; bind non-loopback addresses only inside a restricted, firewalled private network (or behind a TLS-terminating proxy/tunnel) and configure strong shared `AuthToken` / `BackendAuthToken` values across clients, aggregators, and backend servers.
+
 ### **Client**
 ```bash
 Usage:
@@ -355,6 +359,7 @@ Usage:
 Options:
 -s, --server                       Server address
 -p, --port                         Server port
+-a, --auth                         Authentication token
 -t,                                Search timeout
 -cth,                              Client Thread Number
 -sth                               Socket Thread Number
@@ -368,10 +373,12 @@ Usage:
 Write Aggregator.ini as follows:
 
 [Service]
-ListenAddr=0.0.0.0
+ListenAddr=127.0.0.1
 ListenPort=8100
 ThreadNumber=8
 SocketThreadNumber=8
+AuthToken=replace-with-client-shared-secret
+BackendAuthToken=replace-with-backend-shared-secret
 
 [Servers]
 Number=2
@@ -491,7 +498,7 @@ import numpy as np
 import time
 
 def testSPTAGClient():
-    index = SPTAGClient.AnnClient('127.0.0.1', '8000')
+    index = SPTAGClient.AnnClient('127.0.0.1', '8000', 'replace-with-strong-shared-secret')
     while not index.IsConnected():
         time.sleep(1)
     index.SetTimeoutMilliseconds(18000)

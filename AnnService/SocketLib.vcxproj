@@ -93,6 +93,7 @@
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClInclude Include="inc\Socket\Auth.h" />
     <ClInclude Include="inc\Socket\Common.h" />
     <ClInclude Include="inc\Socket\Connection.h" />
     <ClInclude Include="inc\Socket\ConnectionManager.h" />

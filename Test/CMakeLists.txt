@@ -23,7 +23,22 @@ if (NOT LIBRARYONLY)
 
     file(GLOB TEST_HDR_FILES ${PROJECT_SOURCE_DIR}/Test/inc/Test.h)
     file(GLOB TEST_SRC_FILES ${PROJECT_SOURCE_DIR}/Test/src/*.cpp)
-    add_executable(SPTAGTest ${TEST_SRC_FILES} ${TEST_HDR_FILES})
+    file(GLOB TEST_SOCKET_FILES ${PROJECT_SOURCE_DIR}/AnnService/src/Socket/*.cpp)
+    set(TEST_SERVICE_FILES
+        ${PROJECT_SOURCE_DIR}/AnnService/src/Server/QueryParser.cpp
+        ${PROJECT_SOURCE_DIR}/AnnService/src/Server/SearchExecutionContext.cpp
+        ${PROJECT_SOURCE_DIR}/AnnService/src/Server/SearchExecutor.cpp
+        ${PROJECT_SOURCE_DIR}/AnnService/src/Server/SearchService.cpp
+        ${PROJECT_SOURCE_DIR}/AnnService/src/Server/ServiceContext.cpp
+        ${PROJECT_SOURCE_DIR}/AnnService/src/Server/ServiceSettings.cpp
+        ${PROJECT_SOURCE_DIR}/AnnService/src/Aggregator/AggregatorContext.cpp
+        ${PROJECT_SOURCE_DIR}/AnnService/src/Aggregator/AggregatorExecutionContext.cpp
+        ${PROJECT_SOURCE_DIR}/AnnService/src/Aggregator/AggregatorService.cpp
+        ${PROJECT_SOURCE_DIR}/AnnService/src/Aggregator/AggregatorSettings.cpp
+        ${PROJECT_SOURCE_DIR}/AnnService/src/Client/ClientWrapper.cpp
+        ${PROJECT_SOURCE_DIR}/AnnService/src/Client/Options.cpp
+    )
+    add_executable(SPTAGTest ${TEST_SRC_FILES} ${TEST_HDR_FILES} ${TEST_SOCKET_FILES} ${TEST_SERVICE_FILES})
     target_link_libraries(SPTAGTest SPTAGLibStatic ssdservingLib ${Boost_LIBRARIES})
 
     install(TARGETS SPTAGTest

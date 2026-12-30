@@ -27,7 +27,8 @@ public:
 
     ConnectionID AddConnection(boost::asio::ip::tcp::socket&& p_socket,
                                const PacketHandlerMapPtr& p_handlerMap,
-                               std::uint32_t p_heartbeatIntervalSeconds);
+                               std::uint32_t p_heartbeatIntervalSeconds,
+                               const ConnectionSecurityOptions& p_securityOptions = ConnectionSecurityOptions());
 
     void RemoveConnection(ConnectionID p_connectionID);
 

@@ -15,7 +15,8 @@ ConnectionManager::ConnectionManager() : m_nextConnectionID(1), m_connectionCoun
 
 ConnectionID ConnectionManager::AddConnection(boost::asio::ip::tcp::socket &&p_socket,
                                               const PacketHandlerMapPtr &p_handler,
-                                              std::uint32_t p_heartbeatIntervalSeconds)
+                                              std::uint32_t p_heartbeatIntervalSeconds,
+                                              const ConnectionSecurityOptions &p_securityOptions)
 {
     ConnectionID currID = m_nextConnectionID.fetch_add(1);
     while (c_invalidConnectionID == currID || !m_connections[GetPosition(currID)].m_isEmpty.exchange(false))
@@ -31,7 +32,8 @@ ConnectionID ConnectionManager::AddConnection(boost::asio::ip::tcp::socket &&p_s
     ++m_connectionCount;
 
     auto connection = std::make_shared<Connection>(currID, std::move(p_socket), p_handler,
-                                                   std::weak_ptr<ConnectionManager>(shared_from_this()));
+                                                   std::weak_ptr<ConnectionManager>(shared_from_this()),
+                                                   p_securityOptions);
 
     {
         Helper::Concurrent::LockGuard<Helper::Concurrent::SpinLock> guard(m_spinLock);

@@ -19,14 +19,38 @@ ServiceContext::ServiceContext(const std::string &p_configFilePath) : m_initiali
 
     m_settings.reset(new ServiceSettings);
 
-    m_settings->m_listenAddr = iniReader.GetParameter("Service", "ListenAddr", std::string("0.0.0.0"));
+    m_settings->m_listenAddr = iniReader.GetParameter("Service", "ListenAddr", std::string("127.0.0.1"));
     m_settings->m_listenPort = iniReader.GetParameter("Service", "ListenPort", std::string("8000"));
     m_settings->m_threadNum = iniReader.GetParameter("Service", "ThreadNumber", static_cast<std::uint32_t>(8));
     m_settings->m_socketThreadNum =
         iniReader.GetParameter("Service", "SocketThreadNumber", static_cast<std::uint32_t>(8));
+    m_settings->m_authToken = iniReader.GetParameter("Service", "AuthToken", std::string());
+    m_settings->m_allowUnauthenticated = iniReader.GetParameter("Service", "AllowUnauthenticated", false);
+    m_settings->m_maxPacketBodySize =
+        iniReader.GetParameter("Service", "MaxPacketBodySize", Socket::Packet::c_defaultMaxBodySize);
+    if (0 == m_settings->m_maxPacketBodySize || m_settings->m_maxPacketBodySize > Socket::Packet::c_maxBodyCapacity)
+    {
+        m_settings->m_maxPacketBodySize = Socket::Packet::c_defaultMaxBodySize;
+    }
 
     m_settings->m_defaultMaxResultNumber =
         iniReader.GetParameter("QueryConfig", "DefaultMaxResultNumber", static_cast<SizeType>(10));
+    if (m_settings->m_defaultMaxResultNumber <= 0)
+    {
+        m_settings->m_defaultMaxResultNumber = 10;
+    }
+    m_settings->m_maxResultNumber = iniReader.GetParameter(
+        "QueryConfig", "MaxResultNumber", static_cast<SizeType>(Socket::RemoteSearchResult::c_defaultMaxResultCount));
+    if (m_settings->m_maxResultNumber < m_settings->m_defaultMaxResultNumber)
+    {
+        m_settings->m_maxResultNumber = m_settings->m_defaultMaxResultNumber;
+    }
+    m_settings->m_maxQueryLength =
+        iniReader.GetParameter("QueryConfig", "MaxQueryLength", Socket::RemoteQuery::c_defaultMaxQueryLength);
+    if (0 == m_settings->m_maxQueryLength)
+    {
+        m_settings->m_maxQueryLength = Socket::RemoteQuery::c_defaultMaxQueryLength;
+    }
     m_settings->m_vectorSeparator = iniReader.GetParameter("QueryConfig", "DefaultSeparator", std::string("|"));
 
     const std::string emptyStr;

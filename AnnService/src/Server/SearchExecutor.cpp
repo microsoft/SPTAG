@@ -35,7 +35,11 @@ void SearchExecutor::ExecuteInternal()
         return;
     }
 
-    m_executionContext->ExtractOption();
+    if (m_executionContext->ExtractOption() != ErrorCode::Success)
+    {
+        SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Failed to extract query options!\n");
+        return;
+    }
 
     SelectIndex();
 

@@ -6,10 +6,13 @@
 #include "inc/Helper/Base64Encode.h"
 #include "inc/Server/QueryParser.h"
 
+#include <algorithm>
+
 using namespace SPTAG;
 using namespace SPTAG::Aggregator;
 
-AggregatorService::AggregatorService() : m_shutdownSignals(m_ioContext), m_pendingConnectServersTimer(m_ioContext)
+AggregatorService::AggregatorService()
+    : m_initalized(false), m_shutdownSignals(m_ioContext), m_pendingConnectServersTimer(m_ioContext)
 {
 }
 
@@ -17,10 +20,9 @@ AggregatorService::~AggregatorService()
 {
 }
 
-bool AggregatorService::Initialize()
+bool AggregatorService::Initialize(const std::string &p_configFilePath)
 {
-    std::string configFilePath = "Aggregator.ini";
-    m_aggregatorContext.reset(new AggregatorContext(configFilePath));
+    m_aggregatorContext.reset(new AggregatorContext(p_configFilePath));
 
     m_initalized = m_aggregatorContext->IsInitialized();
 
@@ -29,6 +31,11 @@ bool AggregatorService::Initialize()
 
 void AggregatorService::Run()
 {
+    if (!m_initalized)
+    {
+        return;
+    }
+
     auto threadNum = max((SPTAG::SizeType)1, GetContext()->GetSettings()->m_threadNum);
     m_threadPool.reset(new boost::asio::thread_pool(threadNum));
 
@@ -37,9 +44,23 @@ void AggregatorService::Run()
     WaitForShutdown();
 }
 
+void AggregatorService::Stop()
+{
+    boost::system::error_code ec;
+    m_shutdownSignals.cancel(ec);
+    m_pendingConnectServersTimer.cancel(ec);
+    m_ioContext.stop();
+}
+
+std::uint16_t AggregatorService::GetListenPort() const
+{
+    return (nullptr != m_socketServer) ? m_socketServer->GetListenPort() : 0;
+}
+
 void AggregatorService::StartClient()
 {
     auto context = GetContext();
+    const auto &settings = context->GetSettings();
     Socket::PacketHandlerMapPtr handlerMap(new Socket::PacketHandlerMap);
     handlerMap->emplace(
         Socket::PacketType::SearchResponse, [this](Socket::ConnectionID p_srcID, Socket::Packet p_packet) {
@@ -47,7 +68,8 @@ void AggregatorService::StartClient()
                               std::bind(&AggregatorService::SearchResponseHanlder, this, p_srcID, std::move(p_packet)));
         });
 
-    m_socketClient.reset(new Socket::Client(handlerMap, context->GetSettings()->m_socketThreadNum, 30));
+    m_socketClient.reset(new Socket::Client(handlerMap, settings->m_socketThreadNum, 30, settings->m_backendAuthToken,
+                                            settings->m_maxPacketBodySize));
 
     m_socketClient->SetEventOnConnectionClose([this](Socket::ConnectionID p_cid) {
         auto context = this->GetContext();
@@ -72,6 +94,7 @@ void AggregatorService::StartClient()
 void AggregatorService::StartListen()
 {
     auto context = GetContext();
+    const auto &settings = context->GetSettings();
     Socket::PacketHandlerMapPtr handlerMap(new Socket::PacketHandlerMap);
     handlerMap->emplace(
         Socket::PacketType::SearchRequest, [this](Socket::ConnectionID p_srcID, Socket::Packet p_packet) {
@@ -79,15 +102,17 @@ void AggregatorService::StartListen()
                               std::bind(&AggregatorService::SearchRequestHanlder, this, p_srcID, std::move(p_packet)));
         });
 
-    m_socketServer.reset(new Socket::Server(context->GetSettings()->m_listenAddr, context->GetSettings()->m_listenPort,
-                                            handlerMap, context->GetSettings()->m_socketThreadNum));
+    m_socketServer.reset(new Socket::Server(settings->m_listenAddr, settings->m_listenPort, handlerMap,
+                                            settings->m_socketThreadNum, settings->m_authToken,
+                                            settings->m_allowUnauthenticated, settings->m_maxPacketBodySize));
 
-    SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Start to listen %s:%s ...\n", context->GetSettings()->m_listenAddr.c_str(),
-                 context->GetSettings()->m_listenPort.c_str());
+    SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Start to listen %s:%s ...\n", settings->m_listenAddr.c_str(),
+                 settings->m_listenPort.c_str());
 }
 
 void AggregatorService::WaitForShutdown()
 {
+    m_ioContext.restart();
     m_shutdownSignals.add(SIGINT);
     m_shutdownSignals.add(SIGTERM);
 #ifdef SIGQUIT
@@ -95,14 +120,19 @@ void AggregatorService::WaitForShutdown()
 #endif
 
     m_shutdownSignals.async_wait([this](boost::system::error_code p_ec, int p_signal) {
-        SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Received shutdown signals.\n");
-        m_pendingConnectServersTimer.cancel();
+        if (boost::asio::error::operation_aborted != p_ec)
+        {
+            SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Received shutdown signals.\n");
+        }
+        boost::system::error_code timerEc;
+        m_pendingConnectServersTimer.cancel(timerEc);
     });
 
     m_ioContext.run();
     SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Start shutdown procedure.\n");
 
     m_socketServer.reset();
+    m_socketClient.reset();
     m_threadPool->stop();
     m_threadPool->join();
 }
@@ -128,13 +158,23 @@ void AggregatorService::ConnectToPendingServers()
         pendingServer->m_status = RemoteMachineStatus::Connecting;
         std::shared_ptr<RemoteMachine> server = pendingServer;
         auto runner = [server, this]() {
+            if (nullptr == m_socketClient)
+            {
+                return;
+            }
             ErrorCode errCode;
-            auto cid = m_socketClient->ConnectToServer(server->m_address, server->m_port, errCode);
+            auto cid = m_socketClient->ConnectToServer(server->m_address, server->m_port, errCode, server->m_authToken);
             if (Socket::c_invalidConnectionID == cid)
             {
+                server->m_status = RemoteMachineStatus::Disconnected;
                 if (ErrorCode::Socket_FailedResolveEndPoint == errCode)
                 {
                     SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "[Error] Failed to resolve %s %s.\n",
+                                 server->m_address.c_str(), server->m_port.c_str());
+                }
+                else if (ErrorCode::Socket_AuthenticationFailed == errCode)
+                {
+                    SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "[Error] Failed to authenticate with backend %s:%s.\n",
                                  server->m_address.c_str(), server->m_port.c_str());
                 }
                 else
@@ -169,21 +209,67 @@ void AggregatorService::AddToPendingServers(std::shared_ptr<RemoteMachine> p_rem
 void AggregatorService::SearchRequestHanlder(Socket::ConnectionID p_localConnectionID, Socket::Packet p_packet)
 {
     auto context = GetContext();
+    const auto &settings = context->GetSettings();
+
+    if (0 == p_packet.Header().m_bodyLength ||
+        p_packet.Header().m_bodyLength > settings->m_maxPacketBodySize ||
+        nullptr == p_packet.Body() || nullptr == p_packet.BodyEnd())
+    {
+        SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Invalid aggregator search request body length: %u!\n",
+                     p_packet.Header().m_bodyLength);
+        if (nullptr != m_socketServer)
+        {
+            m_socketServer->CloseConnection(p_localConnectionID);
+        }
+        return;
+    }
+
+    Socket::RemoteQuery remoteQuery;
+    if (remoteQuery.Read(p_packet.Body(), p_packet.BodyEnd(), settings->m_maxQueryLength) != p_packet.BodyEnd())
+    {
+        SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Failed to deserialize aggregator search request!\n");
+        if (nullptr != m_socketServer)
+        {
+            m_socketServer->CloseConnection(p_localConnectionID);
+        }
+        return;
+    }
+
+    Socket::PacketHeader requestHeader = p_packet.Header();
+    if (Socket::c_invalidConnectionID == requestHeader.m_connectionID)
+    {
+        requestHeader.m_connectionID = p_localConnectionID;
+    }
+
     std::vector<Socket::ConnectionID> remoteServers;
     remoteServers.reserve(context->GetRemoteServers().size());
 
-    if (context->GetSettings()->m_topK > 0 && context->GetRemoteServers().size() == context->GetCenters()->Count())
+    if (settings->m_topK > 0 && nullptr != context->GetCenters() &&
+        context->GetRemoteServers().size() == static_cast<std::size_t>(context->GetCenters()->Count()))
     {
-        Socket::RemoteQuery remoteQuery;
-        remoteQuery.Read(p_packet.Body());
-
         Service::QueryParser queryParser;
-        queryParser.Parse(remoteQuery.m_queryString, "|");
+        if (ErrorCode::Success != queryParser.Parse(remoteQuery.m_queryString, "|"))
+        {
+            Socket::Packet failResp;
+            failResp.Header().m_packetType = Socket::PacketType::SearchResponse;
+            failResp.Header().m_processStatus = Socket::PacketProcessStatus::Failed;
+            failResp.Header().m_resourceID = requestHeader.m_resourceID;
+            if (failResp.AllocateBuffer(0))
+            {
+                failResp.Header().WriteBuffer(failResp.HeaderBuffer());
+                if (nullptr != m_socketServer)
+                {
+                    m_socketServer->SendPacket(requestHeader.m_connectionID, std::move(failResp), nullptr);
+                }
+            }
+            return;
+        }
+
         ByteArray vector;
-        size_t vectorSize;
+        size_t vectorSize = 0;
         SizeType vectorDimension = 0;
         std::vector<BasicResult> servers;
-        switch (context->GetSettings()->m_valueType)
+        switch (settings->m_valueType)
         {
 #define DefineVectorValueType(Name, Type)                                                                              \
     case VectorValueType::Name:                                                                                        \
@@ -194,15 +280,25 @@ void AggregatorService::SearchRequestHanlder(Socket::ConnectionID p_localConnect
         else if (queryParser.GetVectorBase64() != nullptr && queryParser.GetVectorBase64Length() != 0)                 \
         {                                                                                                              \
             vector = ByteArray::Alloc(Helper::Base64::CapacityForDecode(queryParser.GetVectorBase64Length()));         \
-            Helper::Base64::Decode(queryParser.GetVectorBase64(), queryParser.GetVectorBase64Length(), vector.Data(),  \
-                                   vectorSize);                                                                        \
-            vectorDimension = (SizeType)(vectorSize / GetValueTypeSize(context->GetSettings()->m_valueType));          \
+            if (Helper::Base64::Decode(queryParser.GetVectorBase64(), queryParser.GetVectorBase64Length(),             \
+                                       vector.Data(), vectorSize) &&                                                   \
+                vectorSize % GetValueTypeSize(settings->m_valueType) == 0)                                             \
+            {                                                                                                          \
+                vectorDimension = (SizeType)(vectorSize / GetValueTypeSize(settings->m_valueType));                    \
+            }                                                                                                          \
+            else                                                                                                       \
+            {                                                                                                          \
+                vector.Clear();                                                                                        \
+            }                                                                                                          \
         }                                                                                                              \
-        for (int i = 0; i < context->GetCenters()->Count(); i++)                                                       \
+        if (nullptr != vector.Data() && vectorDimension == context->GetCenters()->Dimension())                         \
         {                                                                                                              \
-            servers.push_back(BasicResult(i, COMMON::DistanceUtils::ComputeDistance(                                   \
-                                                 (Type *)vector.Data(), (Type *)context->GetCenters()->GetVector(i),   \
-                                                 vectorDimension, context->GetSettings()->m_distMethod)));             \
+            for (int i = 0; i < context->GetCenters()->Count(); i++)                                                   \
+            {                                                                                                          \
+                servers.push_back(BasicResult(i, COMMON::DistanceUtils::ComputeDistance(                               \
+                                                     (Type *)vector.Data(), (Type *)context->GetCenters()->GetVector(i),\
+                                                     vectorDimension, settings->m_distMethod)));                       \
+            }                                                                                                          \
         }                                                                                                              \
         break;
 
@@ -212,9 +308,28 @@ void AggregatorService::SearchRequestHanlder(Socket::ConnectionID p_localConnect
         default:
             break;
         }
+
+        if (servers.empty())
+        {
+            Socket::Packet failResp;
+            failResp.Header().m_packetType = Socket::PacketType::SearchResponse;
+            failResp.Header().m_processStatus = Socket::PacketProcessStatus::Failed;
+            failResp.Header().m_resourceID = requestHeader.m_resourceID;
+            if (failResp.AllocateBuffer(0))
+            {
+                failResp.Header().WriteBuffer(failResp.HeaderBuffer());
+                if (nullptr != m_socketServer)
+                {
+                    m_socketServer->SendPacket(requestHeader.m_connectionID, std::move(failResp), nullptr);
+                }
+            }
+            return;
+        }
+
         std::sort(servers.begin(), servers.end(),
                   [](const BasicResult &a, const BasicResult &b) { return a.Dist < b.Dist; });
-        for (int i = 0; i < context->GetSettings()->m_topK; i++)
+        const std::size_t topKCount = (std::min)(static_cast<std::size_t>(settings->m_topK), servers.size());
+        for (std::size_t i = 0; i < topKCount; i++)
         {
             auto &server = context->GetRemoteServers().at(servers[i].VID);
             if (RemoteMachineStatus::Connected != server->m_status)
@@ -236,14 +351,15 @@ void AggregatorService::SearchRequestHanlder(Socket::ConnectionID p_localConnect
             remoteServers.push_back(server->m_connectionID);
         }
     }
-    Socket::PacketHeader requestHeader = p_packet.Header();
-    if (Socket::c_invalidConnectionID == requestHeader.m_connectionID)
-    {
-        requestHeader.m_connectionID = p_localConnectionID;
-    }
 
     std::shared_ptr<AggregatorExecutionContext> executionContext(
         new AggregatorExecutionContext(remoteServers.size(), requestHeader));
+
+    if (remoteServers.empty())
+    {
+        AggregateResults(std::move(executionContext));
+        return;
+    }
 
     for (std::uint32_t i = 0; i < remoteServers.size(); ++i)
     {
@@ -280,11 +396,16 @@ void AggregatorService::SearchRequestHanlder(Socket::ConnectionID p_localConnect
         packet.Header().m_processStatus = Socket::PacketProcessStatus::Ok;
         packet.Header().m_bodyLength = p_packet.Header().m_bodyLength;
         packet.Header().m_connectionID = Socket::c_invalidConnectionID;
+
+        if (!packet.AllocateBuffer(packet.Header().m_bodyLength))
+        {
+            connectCallback(false);
+            continue;
+        }
+
         packet.Header().m_resourceID =
             m_aggregatorCallbackManager.Add(std::make_shared<AggregatorCallback>(std::move(callback)),
-                                            context->GetSettings()->m_searchTimeout, std::move(timeoutCallback));
-
-        packet.AllocateBuffer(packet.Header().m_bodyLength);
+                                            settings->m_searchTimeout, std::move(timeoutCallback));
         packet.Header().WriteBuffer(packet.HeaderBuffer());
         memcpy(packet.Body(), p_packet.Body(), packet.Header().m_bodyLength);
 
@@ -294,25 +415,45 @@ void AggregatorService::SearchRequestHanlder(Socket::ConnectionID p_localConnect
 
 void AggregatorService::SearchResponseHanlder(Socket::ConnectionID p_localConnectionID, Socket::Packet p_packet)
 {
+    const auto &settings = GetContext()->GetSettings();
+    const bool validFraming =
+        (p_packet.Header().m_processStatus == Socket::PacketProcessStatus::Ok &&
+         p_packet.Header().m_bodyLength > 0 &&
+         p_packet.Header().m_bodyLength <= settings->m_maxPacketBodySize &&
+         nullptr != p_packet.Body() && nullptr != p_packet.BodyEnd());
+
+    Socket::RemoteSearchResult result;
+    bool parseFailed = false;
+    if (!validFraming)
+    {
+        result.m_status = Socket::RemoteSearchResult::ResultStatus::FailedExecute;
+        if (p_packet.Header().m_processStatus == Socket::PacketProcessStatus::Ok)
+        {
+            parseFailed = true;
+        }
+    }
+    else if (result.Read(p_packet.Body(), p_packet.BodyEnd(), settings->m_maxIndexCount,
+                         settings->m_maxResultCount) != p_packet.BodyEnd())
+    {
+        SPTAGLIB_LOG(Helper::LogLevel::LL_Error,
+                     "Rejected malformed SearchResponse from backend connection %u.\n", p_localConnectionID);
+        result.m_status = Socket::RemoteSearchResult::ResultStatus::FailedExecute;
+        result.m_allIndexResults.clear();
+        parseFailed = true;
+    }
+
+    if (parseFailed && nullptr != m_socketClient)
+    {
+        m_socketClient->CloseConnection(p_localConnectionID);
+    }
+
     auto callback = m_aggregatorCallbackManager.GetAndRemove(p_packet.Header().m_resourceID);
     if (nullptr == callback)
     {
         return;
     }
 
-    if (p_packet.Header().m_processStatus != Socket::PacketProcessStatus::Ok || 0 == p_packet.Header().m_bodyLength)
-    {
-        Socket::RemoteSearchResult result;
-        result.m_status = Socket::RemoteSearchResult::ResultStatus::FailedExecute;
-
-        (*callback)(std::move(result));
-    }
-    else
-    {
-        Socket::RemoteSearchResult result;
-        result.Read(p_packet.Body());
-        (*callback)(std::move(result));
-    }
+    (*callback)(std::move(result));
 }
 
 std::shared_ptr<AggregatorContext> AggregatorService::GetContext()
@@ -323,7 +464,7 @@ std::shared_ptr<AggregatorContext> AggregatorService::GetContext()
 
 void AggregatorService::AggregateResults(std::shared_ptr<AggregatorExecutionContext> p_exectionContext)
 {
-    if (nullptr == p_exectionContext)
+    if (nullptr == p_exectionContext || nullptr == m_socketServer)
     {
         return;
     }
@@ -340,7 +481,7 @@ void AggregatorService::AggregateResults(std::shared_ptr<AggregatorExecutionCont
     for (std::size_t i = 0; i < p_exectionContext->GetServerNumber(); ++i)
     {
         const auto &result = p_exectionContext->GetResult(i);
-        if (nullptr == result)
+        if (nullptr == result || Socket::RemoteSearchResult::ResultStatus::Success != result->m_status)
         {
             continue;
         }
@@ -352,7 +493,7 @@ void AggregatorService::AggregateResults(std::shared_ptr<AggregatorExecutionCont
     for (std::size_t i = 0; i < p_exectionContext->GetServerNumber(); ++i)
     {
         const auto &result = p_exectionContext->GetResult(i);
-        if (nullptr == result)
+        if (nullptr == result || Socket::RemoteSearchResult::ResultStatus::Success != result->m_status)
         {
             continue;
         }
@@ -363,10 +504,23 @@ void AggregatorService::AggregateResults(std::shared_ptr<AggregatorExecutionCont
         }
     }
 
-    std::uint32_t cap = static_cast<std::uint32_t>(remoteResult.EstimateBufferSize());
-    packet.AllocateBuffer(cap);
-    packet.Header().m_bodyLength = static_cast<std::uint32_t>(remoteResult.Write(packet.Body()) - packet.Body());
-    packet.Header().WriteBuffer(packet.HeaderBuffer());
+    const std::size_t estSize = remoteResult.EstimateBufferSize();
+    const std::uint32_t maxBodySize = GetContext()->GetSettings()->m_maxPacketBodySize;
+    if (estSize > maxBodySize || !packet.AllocateBuffer(static_cast<std::uint32_t>(estSize)))
+    {
+        packet.Header().m_processStatus = Socket::PacketProcessStatus::Failed;
+        packet.Header().m_bodyLength = 0;
+        if (!packet.AllocateBuffer(0))
+        {
+            return;
+        }
+        packet.Header().WriteBuffer(packet.HeaderBuffer());
+    }
+    else
+    {
+        packet.Header().m_bodyLength = static_cast<std::uint32_t>(remoteResult.Write(packet.Body()) - packet.Body());
+        packet.Header().WriteBuffer(packet.HeaderBuffer());
+    }
 
     m_socketServer->SendPacket(p_exectionContext->GetRequestHeader().m_connectionID, std::move(packet), nullptr);
 }

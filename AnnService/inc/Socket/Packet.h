@@ -7,6 +7,7 @@
 #include "Common.h"
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <functional>
 #include <array>
@@ -27,13 +28,21 @@ enum class PacketType : std::uint8_t
 
     SearchRequest = 0x03,
 
+    AuthChallenge = 0x04,
+
+    AuthRequest = 0x05,
+
     ResponseMask = 0x80,
 
     HeartbeatResponse = ResponseMask | HeartbeatRequest,
 
     RegisterResponse = ResponseMask | RegisterRequest,
 
-    SearchResponse = ResponseMask | SearchRequest
+    SearchResponse = ResponseMask | SearchRequest,
+
+    AuthChallengeResponse = ResponseMask | AuthChallenge,
+
+    AuthResponse = ResponseMask | AuthRequest
 };
 
 
@@ -56,10 +65,11 @@ struct PacketHeader
     PacketHeader();
     PacketHeader(PacketHeader&& p_right);
     PacketHeader(const PacketHeader& p_right);
+    PacketHeader& operator=(const PacketHeader& p_right) = default;
 
     std::size_t WriteBuffer(std::uint8_t* p_buffer);
 
-    void ReadBuffer(const std::uint8_t* p_buffer);
+    bool ReadBuffer(const std::uint8_t* p_buffer, std::size_t p_bufferLength = c_bufferSize);
 
     PacketType m_packetType;
 
@@ -82,15 +92,24 @@ static_assert(sizeof(PacketHeader) <= PacketHeader::c_bufferSize, "");
 class Packet
 {
 public:
+    static constexpr std::uint32_t c_maxBodyCapacity =
+        (std::numeric_limits<std::uint32_t>::max)() - static_cast<std::uint32_t>(PacketHeader::c_bufferSize);
+
+    static constexpr std::uint32_t c_defaultMaxBodySize = 64u * 1024u * 1024u;
+
     Packet();
     Packet(Packet&& p_right);
     Packet(const Packet& p_right);
 
     PacketHeader& Header();
 
+    const PacketHeader& Header() const;
+
     std::uint8_t* HeaderBuffer() const;
 
     std::uint8_t* Body() const;
+
+    std::uint8_t* BodyEnd() const;
 
     std::uint8_t* Buffer() const;
 
@@ -98,7 +117,7 @@ public:
 
     std::uint32_t BufferCapacity() const;
 
-    void AllocateBuffer(std::uint32_t p_bodyCapacity);
+    bool AllocateBuffer(std::uint32_t p_bodyCapacity);
 
 private:
     PacketHeader m_header;
