@@ -23,13 +23,20 @@ public:
     Server(const std::string& p_address,
            const std::string& p_port,
            const PacketHandlerMapPtr& p_handlerMap,
-           std::size_t p_threadNum);
+           std::size_t p_threadNum,
+           const std::string& p_authToken = std::string(),
+           bool p_allowUnauthenticated = false,
+           std::uint32_t p_maxPacketBodySize = Packet::c_defaultMaxBodySize);
 
     ~Server();
 
     void StartListen();
 
     void SendPacket(ConnectionID p_connection, Packet p_packet, std::function<void(bool)> p_callback);
+
+    void CloseConnection(ConnectionID p_connection);
+
+    std::uint16_t GetListenPort() const;
 
     void SetEventOnConnectionClose(std::function<void(ConnectionID)> p_event);
 
@@ -46,6 +53,12 @@ private:
     std::vector<std::thread> m_threadPool;
 
     const PacketHandlerMapPtr m_requestHandlerMap;
+
+    const std::string m_authToken;
+
+    const bool m_allowUnauthenticated;
+
+    const std::uint32_t m_maxPacketBodySize;
 };
 
 

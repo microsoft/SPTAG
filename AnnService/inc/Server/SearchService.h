@@ -32,6 +32,10 @@ public:
 
     void Run();
 
+    void Stop();
+
+    std::uint16_t GetListenPort() const;
+
 private:
     void RunSocketMode();
 

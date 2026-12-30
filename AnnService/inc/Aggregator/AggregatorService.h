@@ -29,9 +29,13 @@ public:
 
     ~AggregatorService();
 
-    bool Initialize();
+    bool Initialize(const std::string& p_configFilePath = "Aggregator.ini");
 
     void Run();
+
+    void Stop();
+
+    std::uint16_t GetListenPort() const;
 
 private:
 

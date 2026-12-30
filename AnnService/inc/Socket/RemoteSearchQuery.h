@@ -24,6 +24,7 @@ struct RemoteQuery
 {
     static constexpr std::uint16_t MajorVersion() { return 1; }
     static constexpr std::uint16_t MirrorVersion() { return 0; }
+    static constexpr std::uint32_t c_defaultMaxQueryLength = 16u * 1024u * 1024u;
 
     enum class QueryType : std::uint8_t
     {
@@ -36,7 +37,9 @@ struct RemoteQuery
 
     std::uint8_t* Write(std::uint8_t* p_buffer) const;
 
-    const std::uint8_t* Read(const std::uint8_t* p_buffer);
+    const std::uint8_t* Read(const std::uint8_t* p_buffer,
+                             const std::uint8_t* p_end,
+                             std::uint32_t p_maxQueryLength = c_defaultMaxQueryLength);
 
 
     QueryType m_type;
@@ -57,6 +60,10 @@ struct RemoteSearchResult
 {
     static constexpr std::uint16_t MajorVersion() { return 1; }
     static constexpr std::uint16_t MirrorVersion() { return 0; }
+    static constexpr std::uint32_t c_defaultMaxIndexCount = 1024u;
+    static constexpr std::uint32_t c_defaultMaxResultCount = 100000u;
+    static constexpr std::uint32_t c_defaultMaxIndexNameLength = 4096u;
+    static constexpr std::uint32_t c_defaultMaxMetadataLength = 16u * 1024u * 1024u;
 
     enum class ResultStatus : std::uint8_t
     {
@@ -83,7 +90,10 @@ struct RemoteSearchResult
 
     std::uint8_t* Write(std::uint8_t* p_buffer) const;
 
-    const std::uint8_t* Read(const std::uint8_t* p_buffer);
+    const std::uint8_t* Read(const std::uint8_t* p_buffer,
+                             const std::uint8_t* p_end,
+                             std::uint32_t p_maxIndexCount = c_defaultMaxIndexCount,
+                             std::uint32_t p_maxResultCount = c_defaultMaxResultCount);
 
 
     ResultStatus m_status;

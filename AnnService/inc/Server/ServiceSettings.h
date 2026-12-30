@@ -5,6 +5,8 @@
 #define _SPTAG_SERVER_SERVICESTTINGS_H_
 
 #include "../Core/Common.h"
+#include "../Socket/Packet.h"
+#include "../Socket/RemoteSearchQuery.h"
 
 #include <string>
 
@@ -23,7 +25,17 @@ struct ServiceSettings
 
     std::string m_listenPort;
 
+    std::string m_authToken;
+
+    bool m_allowUnauthenticated;
+
+    std::uint32_t m_maxPacketBodySize;
+
+    std::uint32_t m_maxQueryLength;
+
     SizeType m_defaultMaxResultNumber;
+
+    SizeType m_maxResultNumber;
 
     SizeType m_threadNum;
 

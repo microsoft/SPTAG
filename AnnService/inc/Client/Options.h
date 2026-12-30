@@ -26,12 +26,20 @@ public:
 
     std::string m_serverPort;
 
+    std::string m_authToken;
+
     // in milliseconds.
     std::uint32_t m_searchTimeout;
 
     std::uint32_t m_threadNum;
 
     std::uint32_t m_socketThreadNum;
+
+    std::uint32_t m_maxPacketBodySize;
+
+    std::uint32_t m_maxIndexCount;
+
+    std::uint32_t m_maxResultCount;
 
 };
 

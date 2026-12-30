@@ -79,8 +79,24 @@ bool SearchService::Initialize(int p_argNum, char *p_args[])
     }
 
     m_serviceContext.reset(new ServiceContext(cmdOptions.m_configFile));
+    if (!m_serviceContext->IsInitialized())
+    {
+        return false;
+    }
 
-    m_initialized = m_serviceContext->IsInitialized();
+    if (ServeMode::Socket == m_serveMode)
+    {
+        const auto &settings = m_serviceContext->GetServiceSettings();
+        if (nullptr == settings || (settings->m_authToken.empty() && !settings->m_allowUnauthenticated))
+        {
+            SPTAGLIB_LOG(Helper::LogLevel::LL_Error,
+                         "Authentication token is required in socket mode. Configure AuthToken in [Service] or set "
+                         "AllowUnauthenticated=true only on a trusted isolated loopback interface.\n");
+            return false;
+        }
+    }
+
+    m_initialized = true;
 
     return m_initialized;
 }
@@ -107,9 +123,22 @@ void SearchService::Run()
     }
 }
 
+void SearchService::Stop()
+{
+    boost::system::error_code ec;
+    m_shutdownSignals.cancel(ec);
+    m_ioContext.stop();
+}
+
+std::uint16_t SearchService::GetListenPort() const
+{
+    return (nullptr != m_socketServer) ? m_socketServer->GetListenPort() : 0;
+}
+
 void SearchService::RunSocketMode()
 {
-    auto threadNum = max((SizeType)1, m_serviceContext->GetServiceSettings()->m_threadNum);
+    const auto &settings = m_serviceContext->GetServiceSettings();
+    auto threadNum = max((SizeType)1, settings->m_threadNum);
     m_threadPool.reset(new boost::asio::thread_pool(threadNum));
 
     Socket::PacketHandlerMapPtr handlerMap(new Socket::PacketHandlerMap);
@@ -118,14 +147,15 @@ void SearchService::RunSocketMode()
         boost::asio::post(*m_threadPool, std::bind(&SearchService::SearchHanlder, this, p_srcID, std::move(p_packet)));
     });
 
-    m_socketServer.reset(new Socket::Server(m_serviceContext->GetServiceSettings()->m_listenAddr,
-                                            m_serviceContext->GetServiceSettings()->m_listenPort, handlerMap,
-                                            m_serviceContext->GetServiceSettings()->m_socketThreadNum));
+    m_socketServer.reset(new Socket::Server(settings->m_listenAddr, settings->m_listenPort, handlerMap,
+                                            settings->m_socketThreadNum, settings->m_authToken,
+                                            settings->m_allowUnauthenticated, settings->m_maxPacketBodySize));
 
     SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Start to listen %s:%s ...\n",
-                 m_serviceContext->GetServiceSettings()->m_listenAddr.c_str(),
-                 m_serviceContext->GetServiceSettings()->m_listenPort.c_str());
+                 settings->m_listenAddr.c_str(),
+                 settings->m_listenPort.c_str());
 
+    m_ioContext.restart();
     m_shutdownSignals.add(SIGINT);
     m_shutdownSignals.add(SIGTERM);
 #ifdef SIGQUIT
@@ -133,7 +163,10 @@ void SearchService::RunSocketMode()
 #endif
 
     m_shutdownSignals.async_wait([this](boost::system::error_code p_ec, int p_signal) {
-        SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Received shutdown signals.\n");
+        if (boost::asio::error::operation_aborted != p_ec)
+        {
+            SPTAGLIB_LOG(Helper::LogLevel::LL_Info, "Received shutdown signals.\n");
+        }
     });
 
     m_ioContext.run();
@@ -191,9 +224,17 @@ void SearchService::RunInteractiveMode()
 
 void SearchService::SearchHanlder(Socket::ConnectionID p_localConnectionID, Socket::Packet p_packet)
 {
-    if (p_packet.Header().m_bodyLength == 0)
+    const auto &settings = m_serviceContext->GetServiceSettings();
+    if (p_packet.Header().m_bodyLength == 0 ||
+        p_packet.Header().m_bodyLength > settings->m_maxPacketBodySize ||
+        nullptr == p_packet.Body() || nullptr == p_packet.BodyEnd())
     {
-        SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Empty package with body length equals 0!\n");
+        SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Invalid search request packet with body length %u!\n",
+                     p_packet.Header().m_bodyLength);
+        if (nullptr != m_socketServer)
+        {
+            m_socketServer->CloseConnection(p_localConnectionID);
+        }
         return;
     }
 
@@ -203,9 +244,13 @@ void SearchService::SearchHanlder(Socket::ConnectionID p_localConnectionID, Sock
     }
 
     Socket::RemoteQuery remoteQuery;
-    if (remoteQuery.Read(p_packet.Body()) == nullptr)
+    if (remoteQuery.Read(p_packet.Body(), p_packet.BodyEnd(), settings->m_maxQueryLength) != p_packet.BodyEnd())
     {
-        SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "majorVersion is not match!\n");
+        SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Failed to deserialize search request packet!\n");
+        if (nullptr != m_socketServer)
+        {
+            m_socketServer->CloseConnection(p_localConnectionID);
+        }
         return;
     }
 
@@ -235,12 +280,25 @@ void SearchService::SearchHanlderCallback(std::shared_ptr<SearchExecutionContext
         Socket::RemoteSearchResult remoteResult;
         remoteResult.m_status = Socket::RemoteSearchResult::ResultStatus::Success;
         remoteResult.m_allIndexResults.swap(p_exeContext->GetResults());
-        ret.AllocateBuffer(static_cast<std::uint32_t>(remoteResult.EstimateBufferSize()));
-        auto bodyEnd = remoteResult.Write(ret.Body());
-
-        ret.Header().m_bodyLength = static_cast<std::uint32_t>(bodyEnd - ret.Body());
-        ret.Header().WriteBuffer(ret.HeaderBuffer());
+        const std::size_t estSize = remoteResult.EstimateBufferSize();
+        const std::uint32_t maxBodySize = m_serviceContext->GetServiceSettings()->m_maxPacketBodySize;
+        if (estSize > maxBodySize || !ret.AllocateBuffer(static_cast<std::uint32_t>(estSize)))
+        {
+            ret.Header().m_processStatus = Socket::PacketProcessStatus::Failed;
+            ret.Header().m_bodyLength = 0;
+            ret.AllocateBuffer(0);
+            ret.Header().WriteBuffer(ret.HeaderBuffer());
+        }
+        else
+        {
+            auto bodyEnd = remoteResult.Write(ret.Body());
+            ret.Header().m_bodyLength = static_cast<std::uint32_t>(bodyEnd - ret.Body());
+            ret.Header().WriteBuffer(ret.HeaderBuffer());
+        }
     }
 
-    m_socketServer->SendPacket(p_srcPacket.Header().m_connectionID, std::move(ret), nullptr);
+    if (nullptr != m_socketServer && nullptr != ret.HeaderBuffer())
+    {
+        m_socketServer->SendPacket(p_srcPacket.Header().m_connectionID, std::move(ret), nullptr);
+    }
 }

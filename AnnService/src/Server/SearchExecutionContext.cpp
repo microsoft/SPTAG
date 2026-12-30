@@ -61,7 +61,14 @@ ErrorCode SearchExecutionContext::ExtractOption()
         }
         else if (Helper::StrUtils::StrEqualIgnoreCase(optionPair.first, "resultnum"))
         {
-            Helper::Convert::ConvertStringTo<SizeType>(optionPair.second, m_resultNum);
+            SizeType requestedNum = 0;
+            if (!Helper::Convert::ConvertStringTo<SizeType>(optionPair.second, requestedNum) || requestedNum <= 0)
+            {
+                return ErrorCode::Fail;
+            }
+            m_resultNum = (requestedNum > c_serviceSettings->m_maxResultNumber)
+                              ? c_serviceSettings->m_maxResultNumber
+                              : requestedNum;
         }
     }
 

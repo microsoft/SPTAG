@@ -33,20 +33,49 @@ std::uint8_t *RemoteQuery::Write(std::uint8_t *p_buffer) const
     return p_buffer;
 }
 
-const std::uint8_t *RemoteQuery::Read(const std::uint8_t *p_buffer)
+const std::uint8_t *RemoteQuery::Read(const std::uint8_t *p_buffer,
+                                      const std::uint8_t *p_end,
+                                      std::uint32_t p_maxQueryLength)
 {
-    decltype(MajorVersion()) majorVer = 0;
-    decltype(MirrorVersion()) mirrorVer = 0;
+    m_type = QueryType::String;
+    m_queryString.clear();
 
-    p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, majorVer);
-    p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, mirrorVer);
-    if (majorVer != MajorVersion())
+    if (nullptr == p_buffer || nullptr == p_end || p_buffer > p_end)
     {
         return nullptr;
     }
 
-    p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, m_type);
-    p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, m_queryString);
+    decltype(MajorVersion()) majorVer = 0;
+    decltype(MirrorVersion()) mirrorVer = 0;
+
+    p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, p_end, majorVer);
+    p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, p_end, mirrorVer);
+    if (nullptr == p_buffer || majorVer != MajorVersion())
+    {
+        return nullptr;
+    }
+
+    std::uint8_t rawType = 0;
+    p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, p_end, rawType);
+    if (nullptr == p_buffer || rawType != static_cast<std::uint8_t>(QueryType::String))
+    {
+        return nullptr;
+    }
+    m_type = static_cast<QueryType>(rawType);
+
+    std::uint32_t queryLen = 0;
+    if (nullptr == SimpleSerialization::SimpleReadBuffer(p_buffer, p_end, queryLen) ||
+        queryLen > p_maxQueryLength)
+    {
+        return nullptr;
+    }
+
+    p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, p_end, m_queryString);
+    if (nullptr == p_buffer)
+    {
+        m_queryString.clear();
+        return nullptr;
+    }
 
     return p_buffer;
 }
@@ -139,47 +168,129 @@ std::uint8_t *RemoteSearchResult::Write(std::uint8_t *p_buffer) const
     return p_buffer;
 }
 
-const std::uint8_t *RemoteSearchResult::Read(const std::uint8_t *p_buffer)
+const std::uint8_t *RemoteSearchResult::Read(const std::uint8_t *p_buffer,
+                                             const std::uint8_t *p_end,
+                                             std::uint32_t p_maxIndexCount,
+                                             std::uint32_t p_maxResultCount)
 {
-    decltype(MajorVersion()) majorVer = 0;
-    decltype(MirrorVersion()) mirrorVer = 0;
+    static_assert(sizeof(bool) == sizeof(std::uint8_t), "Unexpected bool size.");
 
-    p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, majorVer);
-    p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, mirrorVer);
-    if (majorVer != MajorVersion())
+    auto resetOnError = [this]() -> const std::uint8_t * {
+        m_status = ResultStatus::FailedExecute;
+        m_allIndexResults.clear();
+        return nullptr;
+    };
+
+    m_status = ResultStatus::FailedExecute;
+    m_allIndexResults.clear();
+
+    if (nullptr == p_buffer || nullptr == p_end || p_buffer > p_end)
     {
         return nullptr;
     }
 
-    p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, m_status);
+    decltype(MajorVersion()) majorVer = 0;
+    decltype(MirrorVersion()) mirrorVer = 0;
+
+    p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, p_end, majorVer);
+    p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, p_end, mirrorVer);
+    if (nullptr == p_buffer || majorVer != MajorVersion())
+    {
+        return resetOnError();
+    }
+
+    std::uint8_t rawStatus = 0;
+    p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, p_end, rawStatus);
+    if (nullptr == p_buffer || rawStatus > static_cast<std::uint8_t>(ResultStatus::Dropped))
+    {
+        return resetOnError();
+    }
+    m_status = static_cast<ResultStatus>(rawStatus);
 
     std::uint32_t len = 0;
-    p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, len);
+    p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, p_end, len);
+    if (nullptr == p_buffer)
+    {
+        return resetOnError();
+    }
+
+    constexpr std::size_t c_minIndexResultBytes =
+        sizeof(std::uint32_t) + sizeof(std::uint32_t) + sizeof(bool);
+    if (len > p_maxIndexCount ||
+        static_cast<std::size_t>(len) > static_cast<std::size_t>(p_end - p_buffer) / c_minIndexResultBytes)
+    {
+        return resetOnError();
+    }
+
     m_allIndexResults.resize(len);
 
     for (auto &indexRes : m_allIndexResults)
     {
-        p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, indexRes.m_indexName);
+        std::uint32_t indexNameLen = 0;
+        if (nullptr == SimpleSerialization::SimpleReadBuffer(p_buffer, p_end, indexNameLen) ||
+            indexNameLen > c_defaultMaxIndexNameLength)
+        {
+            return resetOnError();
+        }
+
+        p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, p_end, indexRes.m_indexName);
+        if (nullptr == p_buffer)
+        {
+            return resetOnError();
+        }
 
         std::uint32_t resNum = 0;
-        p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, resNum);
+        p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, p_end, resNum);
+        if (nullptr == p_buffer)
+        {
+            return resetOnError();
+        }
 
-        bool withMeta = false;
-        p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, withMeta);
+        std::uint8_t rawWithMeta = 0;
+        p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, p_end, rawWithMeta);
+        if (nullptr == p_buffer || rawWithMeta > 1)
+        {
+            return resetOnError();
+        }
+        const bool withMeta = (0 != rawWithMeta);
 
-        indexRes.m_results.Init(nullptr, resNum, withMeta);
+        const std::size_t minPerResultBytes =
+            sizeof(SizeType) + sizeof(float) + (withMeta ? sizeof(std::uint32_t) : 0u);
+        if (resNum > p_maxResultCount ||
+            resNum > static_cast<std::uint32_t>((std::numeric_limits<int>::max)()) ||
+            static_cast<std::size_t>(resNum) > static_cast<std::size_t>(p_end - p_buffer) / minPerResultBytes)
+        {
+            return resetOnError();
+        }
+
+        indexRes.m_results.Init(nullptr, static_cast<int>(resNum), withMeta);
         for (auto &res : indexRes.m_results)
         {
-            p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, res.VID);
-            p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, res.Dist);
+            p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, p_end, res.VID);
+            p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, p_end, res.Dist);
+            if (nullptr == p_buffer)
+            {
+                return resetOnError();
+            }
         }
 
         if (withMeta)
         {
             for (int i = 0; i < indexRes.m_results.GetResultNum(); ++i)
             {
+                std::uint32_t metaLen = 0;
+                if (nullptr == SimpleSerialization::SimpleReadBuffer(p_buffer, p_end, metaLen) ||
+                    metaLen > c_defaultMaxMetadataLength)
+                {
+                    return resetOnError();
+                }
+
                 ByteArray meta;
-                p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, meta);
+                p_buffer = SimpleSerialization::SimpleReadBuffer(p_buffer, p_end, meta);
+                if (nullptr == p_buffer)
+                {
+                    return resetOnError();
+                }
                 indexRes.m_results.SetMetadata(i, std::move(meta));
             }
         }

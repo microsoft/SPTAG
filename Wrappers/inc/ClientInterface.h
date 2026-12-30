@@ -10,6 +10,7 @@
 
 #include <unordered_map>
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 
 class AnnClient
@@ -17,9 +18,13 @@ class AnnClient
 public:
     AnnClient(const char* p_serverAddr, const char* p_serverPort);
 
+    AnnClient(const char* p_serverAddr, const char* p_serverPort, const char* p_authToken);
+
     ~AnnClient();
 
     void SetTimeoutMilliseconds(int p_timeout);
+
+    void SetAuthToken(const char* p_authToken);
 
     void SetSearchParam(const char* p_name, const char* p_value);
 
@@ -30,6 +35,8 @@ public:
     bool IsConnected() const;
 
 private:
+    void InitClient(const char* p_serverAddr, const char* p_serverPort, const char* p_authToken);
+
     std::string CreateSearchQuery(const ByteArray& p_data,
                                   int p_resultNum,
                                   bool p_extractMetadata,
@@ -49,6 +56,10 @@ private:
 
     std::string m_port;
 
+    std::string m_authToken;
+
+    std::atomic_bool m_stopped;
+
     std::unique_ptr<SPTAG::Socket::Client> m_socketClient;
 
     std::atomic<SPTAG::Socket::ConnectionID> m_connectionID;
@@ -58,6 +69,10 @@ private:
     std::unordered_map<std::string, std::string> m_params;
 
     std::mutex m_paramMutex;
+
+    std::mutex m_stopMutex;
+
+    std::condition_variable m_stopCv;
 };
 
 #endif // _SPTAG_PW_CLIENTINTERFACE_H_

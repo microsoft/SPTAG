@@ -4,6 +4,8 @@
 #include "inc/Socket/Packet.h"
 #include "inc/Socket/SimpleSerialization.h"
 
+#include <cstring>
+#include <new>
 #include <type_traits>
 
 using namespace SPTAG::Socket;
@@ -29,6 +31,12 @@ PacketHeader::PacketHeader(const PacketHeader &p_right)
 
 std::size_t PacketHeader::WriteBuffer(std::uint8_t *p_buffer)
 {
+    if (nullptr == p_buffer)
+    {
+        return 0;
+    }
+
+    std::memset(p_buffer, 0, c_bufferSize);
     std::uint8_t *buff = p_buffer;
     buff = SimpleSerialization::SimpleWriteBuffer(m_packetType, buff);
     buff = SimpleSerialization::SimpleWriteBuffer(m_processStatus, buff);
@@ -36,20 +44,33 @@ std::size_t PacketHeader::WriteBuffer(std::uint8_t *p_buffer)
     buff = SimpleSerialization::SimpleWriteBuffer(m_connectionID, buff);
     buff = SimpleSerialization::SimpleWriteBuffer(m_resourceID, buff);
 
-    return p_buffer - buff;
+    return static_cast<std::size_t>(buff - p_buffer);
 }
 
-void PacketHeader::ReadBuffer(const std::uint8_t *p_buffer)
+bool PacketHeader::ReadBuffer(const std::uint8_t *p_buffer, std::size_t p_bufferLength)
 {
+    if (nullptr == p_buffer || p_bufferLength < c_bufferSize)
+    {
+        m_packetType = PacketType::Undefined;
+        m_processStatus = PacketProcessStatus::Failed;
+        m_bodyLength = 0;
+        m_connectionID = c_invalidConnectionID;
+        m_resourceID = c_invalidResourceID;
+        return false;
+    }
+
     const std::uint8_t *buff = p_buffer;
-    buff = SimpleSerialization::SimpleReadBuffer(buff, m_packetType);
-    buff = SimpleSerialization::SimpleReadBuffer(buff, m_processStatus);
-    buff = SimpleSerialization::SimpleReadBuffer(buff, m_bodyLength);
-    buff = SimpleSerialization::SimpleReadBuffer(buff, m_connectionID);
-    buff = SimpleSerialization::SimpleReadBuffer(buff, m_resourceID);
+    const std::uint8_t *end = p_buffer + p_bufferLength;
+    buff = SimpleSerialization::SimpleReadBuffer(buff, end, m_packetType);
+    buff = SimpleSerialization::SimpleReadBuffer(buff, end, m_processStatus);
+    buff = SimpleSerialization::SimpleReadBuffer(buff, end, m_bodyLength);
+    buff = SimpleSerialization::SimpleReadBuffer(buff, end, m_connectionID);
+    buff = SimpleSerialization::SimpleReadBuffer(buff, end, m_resourceID);
+
+    return nullptr != buff;
 }
 
-Packet::Packet()
+Packet::Packet() : m_bufferCapacity(0)
 {
 }
 
@@ -57,6 +78,7 @@ Packet::Packet(Packet &&p_right)
     : m_header(std::move(p_right.m_header)), m_buffer(std::move(p_right.m_buffer)),
       m_bufferCapacity(std::move(p_right.m_bufferCapacity))
 {
+    p_right.m_bufferCapacity = 0;
 }
 
 Packet::Packet(const Packet &p_right)
@@ -65,6 +87,11 @@ Packet::Packet(const Packet &p_right)
 }
 
 PacketHeader &Packet::Header()
+{
+    return m_header;
+}
+
+const PacketHeader &Packet::Header() const
 {
     return m_header;
 }
@@ -84,6 +111,27 @@ std::uint8_t *Packet::Body() const
     return nullptr;
 }
 
+std::uint8_t *Packet::BodyEnd() const
+{
+    if (nullptr == m_buffer || m_bufferCapacity < PacketHeader::c_bufferSize)
+    {
+        return nullptr;
+    }
+
+    const std::uint32_t bodyCap = m_bufferCapacity - static_cast<std::uint32_t>(PacketHeader::c_bufferSize);
+    if (m_header.m_bodyLength > bodyCap)
+    {
+        return nullptr;
+    }
+
+    if (0 == bodyCap)
+    {
+        return nullptr;
+    }
+
+    return m_buffer.get() + PacketHeader::c_bufferSize + m_header.m_bodyLength;
+}
+
 std::uint8_t *Packet::Buffer() const
 {
     return m_buffer.get();
@@ -91,7 +139,18 @@ std::uint8_t *Packet::Buffer() const
 
 std::uint32_t Packet::BufferLength() const
 {
-    return PacketHeader::c_bufferSize + m_header.m_bodyLength;
+    if (nullptr == m_buffer || m_bufferCapacity < PacketHeader::c_bufferSize)
+    {
+        return 0;
+    }
+
+    const std::uint32_t bodyCap = m_bufferCapacity - static_cast<std::uint32_t>(PacketHeader::c_bufferSize);
+    if (m_header.m_bodyLength > bodyCap)
+    {
+        return 0;
+    }
+
+    return static_cast<std::uint32_t>(PacketHeader::c_bufferSize) + m_header.m_bodyLength;
 }
 
 std::uint32_t Packet::BufferCapacity() const
@@ -99,10 +158,36 @@ std::uint32_t Packet::BufferCapacity() const
     return m_bufferCapacity;
 }
 
-void Packet::AllocateBuffer(std::uint32_t p_bodyCapacity)
+bool Packet::AllocateBuffer(std::uint32_t p_bodyCapacity)
 {
-    m_bufferCapacity = PacketHeader::c_bufferSize + p_bodyCapacity;
-    m_buffer.reset(new std::uint8_t[m_bufferCapacity], std::default_delete<std::uint8_t[]>());
+    if (p_bodyCapacity > c_maxBodyCapacity)
+    {
+        m_buffer.reset();
+        m_bufferCapacity = 0;
+        return false;
+    }
+
+    const std::size_t totalCapacity = PacketHeader::c_bufferSize + static_cast<std::size_t>(p_bodyCapacity);
+    if (totalCapacity > static_cast<std::size_t>((std::numeric_limits<std::uint32_t>::max)()))
+    {
+        m_buffer.reset();
+        m_bufferCapacity = 0;
+        return false;
+    }
+
+    std::shared_ptr<std::uint8_t> newBuffer(new (std::nothrow) std::uint8_t[totalCapacity],
+                                            std::default_delete<std::uint8_t[]>());
+    if (nullptr == newBuffer)
+    {
+        m_buffer.reset();
+        m_bufferCapacity = 0;
+        return false;
+    }
+
+    std::memset(newBuffer.get(), 0, PacketHeader::c_bufferSize);
+    m_buffer = std::move(newBuffer);
+    m_bufferCapacity = static_cast<std::uint32_t>(totalCapacity);
+    return true;
 }
 
 bool PacketTypeHelper::IsRequestPacket(PacketType p_type)

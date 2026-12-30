@@ -11,6 +11,9 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="inc\Socket\Auth.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="inc\Socket\Packet.h">
       <Filter>Header Files</Filter>
     </ClInclude>

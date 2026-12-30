@@ -12,6 +12,7 @@
 #include <string>
 #include <memory>
 #include <atomic>
+#include <mutex>
 #include <boost/asio.hpp>
 
 namespace SPTAG
@@ -26,29 +27,45 @@ public:
 
     Client(const PacketHandlerMapPtr& p_handlerMap,
            std::size_t p_threadNum,
-           std::uint32_t p_heartbeatIntervalSeconds);
+           std::uint32_t p_heartbeatIntervalSeconds,
+           const std::string& p_authToken = std::string(),
+           std::uint32_t p_maxPacketBodySize = Packet::c_defaultMaxBodySize);
 
     ~Client();
 
     ConnectionID ConnectToServer(const std::string& p_address,
                                  const std::string& p_port,
-                                 SPTAG::ErrorCode& p_ec);
+                                 SPTAG::ErrorCode& p_ec,
+                                 const std::string& p_authTokenOverride = std::string());
 
     void AsyncConnectToServer(const std::string& p_address,
                               const std::string& p_port,
-                              ConnectCallback p_callback);
+                              ConnectCallback p_callback,
+                              const std::string& p_authTokenOverride = std::string());
 
     void SendPacket(ConnectionID p_connection, Packet p_packet, std::function<void(bool)> p_callback);
+
+    void CloseConnection(ConnectionID p_connection);
+
+    void SetAuthToken(const std::string& p_authToken);
 
     void SetEventOnConnectionClose(std::function<void(ConnectionID)> p_event);
 
 private:
     void KeepIoContext();
 
+    bool PerformAuthHandshake(boost::asio::ip::tcp::socket& p_socket, const std::string& p_authToken);
+
 private:
     std::atomic_bool m_stopped;
 
     std::uint32_t m_heartbeatIntervalSeconds;
+
+    std::uint32_t m_maxPacketBodySize;
+
+    std::string m_authToken;
+
+    std::mutex m_authMutex;
 
     boost::asio::io_context m_ioContext;
 

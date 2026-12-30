@@ -8,9 +8,10 @@ using namespace SPTAG::Socket;
 using namespace SPTAG::Client;
 
 ClientWrapper::ClientWrapper(const ClientOptions &p_options)
-    : m_options(p_options), m_unfinishedJobCount(0), m_isWaitingFinish(false)
+    : m_options(p_options), m_unfinishedJobCount(0), m_isWaitingFinish(false), m_spinCountOfConnection(0)
 {
-    m_client.reset(new SPTAG::Socket::Client(GetHandlerMap(), p_options.m_socketThreadNum, 30));
+    m_client.reset(new SPTAG::Socket::Client(GetHandlerMap(), p_options.m_socketThreadNum, 30, p_options.m_authToken,
+                                             p_options.m_maxPacketBodySize));
     m_client->SetEventOnConnectionClose(std::bind(&ClientWrapper::HandleDeadConnection, this, std::placeholders::_1));
 
     m_connections.reserve(m_options.m_threadNum);
@@ -22,6 +23,11 @@ ClientWrapper::ClientWrapper(const ClientOptions &p_options)
         if (SPTAG::ErrorCode::Socket_FailedResolveEndPoint == errCode)
         {
             SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Unable to resolve remote address.\n");
+            return;
+        }
+        if (SPTAG::ErrorCode::Socket_AuthenticationFailed == errCode)
+        {
+            SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Authentication failed when connecting to remote server.\n");
             return;
         }
 
@@ -41,6 +47,23 @@ void ClientWrapper::SendQueryAsync(const Socket::RemoteQuery &p_query, Callback 
 {
     if (!bool(p_callback))
     {
+        return;
+    }
+
+    if (m_connections.empty())
+    {
+        Socket::RemoteSearchResult result;
+        result.m_status = Socket::RemoteSearchResult::ResultStatus::FailedNetwork;
+        p_callback(std::move(result));
+        return;
+    }
+
+    const std::size_t estSize = p_query.EstimateBufferSize();
+    if (estSize > m_options.m_maxPacketBodySize)
+    {
+        Socket::RemoteSearchResult result;
+        result.m_status = Socket::RemoteSearchResult::ResultStatus::FailedExecute;
+        p_callback(std::move(result));
         return;
     }
 
@@ -72,11 +95,17 @@ void ClientWrapper::SendQueryAsync(const Socket::RemoteQuery &p_query, Callback 
     packet.Header().m_connectionID = c_invalidConnectionID;
     packet.Header().m_packetType = PacketType::SearchRequest;
     packet.Header().m_processStatus = PacketProcessStatus::Ok;
+    packet.Header().m_bodyLength = static_cast<std::uint32_t>(estSize);
+    if (!packet.AllocateBuffer(packet.Header().m_bodyLength))
+    {
+        Socket::RemoteSearchResult result;
+        result.m_status = Socket::RemoteSearchResult::ResultStatus::FailedExecute;
+        p_callback(std::move(result));
+        return;
+    }
+
     packet.Header().m_resourceID = m_callbackManager.Add(std::make_shared<Callback>(std::move(p_callback)),
                                                          p_options.m_searchTimeout, std::move(timeoutCallback));
-
-    packet.Header().m_bodyLength = static_cast<std::uint32_t>(p_query.EstimateBufferSize());
-    packet.AllocateBuffer(packet.Header().m_bodyLength);
     p_query.Write(packet.Body());
     packet.Header().WriteBuffer(packet.HeaderBuffer());
 
@@ -152,26 +181,44 @@ const ClientWrapper::ConnectionPair &ClientWrapper::GetConnection()
 
 void ClientWrapper::SearchResponseHanlder(Socket::ConnectionID p_localConnectionID, Socket::Packet p_packet)
 {
+    const bool validFraming =
+        (p_packet.Header().m_processStatus == PacketProcessStatus::Ok &&
+         p_packet.Header().m_bodyLength > 0 &&
+         p_packet.Header().m_bodyLength <= m_options.m_maxPacketBodySize &&
+         nullptr != p_packet.Body() && nullptr != p_packet.BodyEnd());
+
+    Socket::RemoteSearchResult result;
+    bool parseFailed = false;
+    if (!validFraming)
+    {
+        result.m_status = Socket::RemoteSearchResult::ResultStatus::FailedExecute;
+        if (p_packet.Header().m_processStatus == PacketProcessStatus::Ok)
+        {
+            parseFailed = true;
+        }
+    }
+    else if (result.Read(p_packet.Body(), p_packet.BodyEnd(), m_options.m_maxIndexCount,
+                         m_options.m_maxResultCount) != p_packet.BodyEnd())
+    {
+        SPTAGLIB_LOG(Helper::LogLevel::LL_Error, "Rejected malformed SearchResponse from server connection %u.\n",
+                     p_localConnectionID);
+        result.m_status = Socket::RemoteSearchResult::ResultStatus::FailedExecute;
+        result.m_allIndexResults.clear();
+        parseFailed = true;
+    }
+
+    if (parseFailed && nullptr != m_client)
+    {
+        m_client->CloseConnection(p_localConnectionID);
+    }
+
     std::shared_ptr<Callback> callback = m_callbackManager.GetAndRemove(p_packet.Header().m_resourceID);
     if (nullptr == callback)
     {
         return;
     }
 
-    if (p_packet.Header().m_processStatus != PacketProcessStatus::Ok || 0 == p_packet.Header().m_bodyLength)
-    {
-        Socket::RemoteSearchResult result;
-        result.m_status = Socket::RemoteSearchResult::ResultStatus::FailedExecute;
-
-        (*callback)(std::move(result));
-    }
-    else
-    {
-        Socket::RemoteSearchResult result;
-        result.Read(p_packet.Body());
-        (*callback)(std::move(result));
-    }
-
+    (*callback)(std::move(result));
     DecreaseUnfnishedJobCount();
 }
 
@@ -188,7 +235,9 @@ void ClientWrapper::HandleDeadConnection(Socket::ConnectionID p_cid)
             while (c_invalidConnectionID == conn.first)
             {
                 conn.first = m_client->ConnectToServer(m_options.m_serverAddr, m_options.m_serverPort, errCode);
-                if (SPTAG::ErrorCode::Socket_FailedResolveEndPoint == errCode)
+                if (SPTAG::ErrorCode::Socket_FailedResolveEndPoint == errCode ||
+                    SPTAG::ErrorCode::Socket_AuthenticationFailed == errCode ||
+                    SPTAG::ErrorCode::Socket_FailedConnectToEndPoint == errCode)
                 {
                     break;
                 }
